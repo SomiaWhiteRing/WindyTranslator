@@ -11,7 +11,7 @@ import uuid
 from core.api_clients.deepseek import CompletionResult
 from core.error_reports import issue_signature, validation_kind
 from core.tasks import translation_protocol as protocol
-from core.utils import text_processing
+from core.utils import control_tokens, text_processing
 
 log = logging.getLogger(__name__)
 
@@ -171,6 +171,7 @@ def validate_item(item, transport, raw, config, wolf_mappings=(), trace=None):
         missing = source.count("\n") - processed.count("\n")
         if missing <= trailing:
             processed += "\n" * missing
+    processed = control_tokens.restore_structural_line_end_padding(source, processed)
     if trace is not None:
         trace.update(repaired=repaired, processed=processed)
     if source.count("\n") != processed.count("\n"):

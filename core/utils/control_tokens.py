@@ -256,6 +256,44 @@ def validate_restored_text(
     return True, ""
 
 
+def restore_structural_line_end_padding(original: str, translated: str) -> str:
+    """Restore omitted horizontal padding after an unchanged line-end control group."""
+    source_lines, lines = original.split("\n"), translated.split("\n")
+    if len(source_lines) != len(lines):
+        return translated
+
+    padding_chars = " \t\u3000"
+    profile = default_profile()
+    changed = False
+    for index, (source, target) in enumerate(zip(source_lines, lines)):
+        if not source or source[-1] not in padding_chars or not target or target[-1].isspace():
+            continue
+        trimmed = source.rstrip(padding_chars)
+        group = _edge_group(trimmed, profile, leading=False, structural_only=True)
+        if not group or not target.endswith(group):
+            continue
+        if _edge_group(target, profile, leading=False, structural_only=True) == group:
+            lines[index] += source[len(trimmed):]
+            changed = True
+    if not changed:
+        return translated
+
+    candidate = "\n".join(lines)
+    if not validate_restored_text(original, candidate, profile=profile)[0]:
+        return translated
+
+    # Compare adjacency by token occurrence, not by substring. A second copy
+    # of a group must not hide a split or newly joined first copy.
+    def adjacency(line):
+        tokens = [token for token in iter_token_occurrences(line, profile, include_quotes=False)
+                  if _is_structural_occurrence(token)]
+        return [left.end == right.start for left, right in zip(tokens, tokens[1:])]
+
+    if any(adjacency(source) != adjacency(target) for source, target in zip(source_lines, lines)):
+        return translated
+    return candidate
+
+
 def restore_blank_control_lines(original: str, translated: str) -> str:
     """Restore source layout only on blank lines with identical control tokens."""
     source_lines, lines = original.split("\n"), translated.split("\n")

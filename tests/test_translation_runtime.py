@@ -89,3 +89,51 @@ def test_actual_workflow_saves_partial_then_resumes_without_retranslation(monkey
     client = Client([])
     translate.run_translate(str(game), str(works), cfg, {}, queue.Queue())
     assert not client.calls
+
+
+@pytest.mark.parametrize("padding", [" ", "\t", "\u3000", " \t\u3000 "])
+@pytest.mark.parametrize("final_blank_lines", ["", "\n\n"])
+def test_batch_restores_omitted_padding_after_line_end_control_group(padding, final_blank_lines):
+    source = rf"揺れる\.\^　廻る\.\^　振れる\.\^{padding}" + "\n" + r"切ない気持ち\|\^" + final_blank_lines
+    raw = "摇曳[[C0]]　旋转[[C1]]　摆动[[C2]]\n伤感的心情[[C3]]"
+    expected = rf"摇曳\.\^　旋转\.\^　摆动\.\^{padding}" + "\n" + r"伤感的心情\|\^" + final_blank_lines
+    client = Client([output([{"id": 1, "text": raw + final_blank_lines}])])
+    saved = {}
+    cfg = config(_checkpoint_translation=lambda f, results: saved.update(results))
+
+    translate_batch([item(source)], [], [], [], client, cfg)
+    assert len(client.calls) == 1
+    assert saved[source]["text"] == expected
+    assert saved[source]["status"] == "success"
+
+
+@pytest.mark.parametrize("target", [
+    r"译文\.\^" + "\t",
+    r"译文\.\^" + "\u3000",
+    r"译文\.\^可见文本",
+    r"译文\.",
+    r"译文\^\.",
+    r"译文\.\^\^",
+    r"译文\.\^" + "\n",
+])
+def test_line_end_padding_leaves_non_candidates_and_control_errors_unchanged(target):
+    from core.utils.control_tokens import restore_structural_line_end_padding
+
+    assert restore_structural_line_end_padding(r"原文\.\^" + "\u3000", target) == target
+
+
+def test_line_end_padding_does_not_hide_a_split_repeated_control_group():
+    from core.utils.control_tokens import restore_structural_line_end_padding
+
+    source = r"前\.\^中\.\^后\.\^" + "\u3000"
+    target = r"译\.\^中\.插入\^后\.\^"
+    assert restore_structural_line_end_padding(source, target) == target
+
+
+def test_validate_item_rejects_text_after_padded_control_group():
+    from core.tasks.translation_runtime import validate_item
+
+    source = r"原文\.\^" + "\u3000"
+    result, reason = validate_item(item(source), protocol.encode(source), "译文[[C0]]多余文本", config())
+    assert result is None
+    assert reason
