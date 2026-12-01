@@ -352,19 +352,18 @@ class WorldDictConfigWindow(tk.Toplevel):
         thread.start()
 
     def _test_connection_thread(self, provider, api_url, api_key, model):
-        provider_display = self.provider_display_map.get(provider, provider)
         try:
             if provider == PROVIDER_GEMINI:
                 client = gemini.GeminiClient(api_key)
             else:
                 client = deepseek.DeepSeekClient(base_url=api_url, api_key=api_key)
             success, message = client.test_connection(model)
-            self.after(0, lambda: self._test_connection_result(success, message))
         except ConnectionError as exc:
-            self.after(0, lambda: self._test_connection_result(False, f"客户端初始化失败: {exc}"))
+            success, message = False, f"客户端初始化失败: {exc}"
         except Exception as exc:
             log.exception("世界观字典连接测试线程发生意外错误。")
-            self.after(0, lambda: self._test_connection_result(False, f"测试时发生意外错误: {exc}"))
+            success, message = False, f"测试时发生意外错误: {exc}"
+        self.after(0, self._test_connection_result, success, message)
 
     def _test_connection_result(self, success, message):
         if not self.winfo_exists():
@@ -729,12 +728,12 @@ class TranslateConfigWindow(tk.Toplevel):
         try:
             client = deepseek.DeepSeekClient(base_url=api_url, api_key=api_key)
             success, message = client.test_connection(model)
-            self.after(0, lambda: self._test_connection_result(success, message))
-        except ConnectionError as e:
-             self.after(0, lambda: self._test_connection_result(False, f"客户端初始化失败: {e}"))
-        except Exception as e:
+        except ConnectionError as exc:
+            success, message = False, f"客户端初始化失败: {exc}"
+        except Exception as exc:
             log.exception("翻译API连接测试线程发生意外错误。")
-            self.after(0, lambda: self._test_connection_result(False, f"测试时发生意外错误: {e}"))
+            success, message = False, f"测试时发生意外错误: {exc}"
+        self.after(0, self._test_connection_result, success, message)
 
     def _test_connection_result(self, success, message):
         """Handle connection test result."""

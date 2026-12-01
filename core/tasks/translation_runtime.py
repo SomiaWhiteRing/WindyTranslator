@@ -210,6 +210,7 @@ def translate_batch(items, context, characters, entities, client, config, file_n
     retry_failed_only = config.get("retry_failed_items_only", False)
     reasoning_exhaustions = Counter()
     failures = {}
+    line_retry_keys = set()
     review_drafts = {}
     reports = config.get("_error_reports")
     history = deque(maxlen=8)
@@ -289,7 +290,11 @@ def translate_batch(items, context, characters, entities, client, config, file_n
             mappings.append(mapping)
         feedback = [{"id": i + 1, **failures[item["original_json_key"]]}
                     for i, item in enumerate(pending) if item["original_json_key"] in failures] if retry_failed_only else []
-        messages = protocol.build_messages(pending, transports, context, characters, entities, config, feedback)
+        source_lines = None
+        if len(pending) == 1 and batch_key[0] in line_retry_keys:
+            source_lines = transports[0].text.split("\n")
+        messages = protocol.build_messages(pending, transports, context, characters, entities, config, feedback,
+                                           source_lines=source_lines)
         request_number = session.begin_request()
         request_budget["used"] += 1
         kwargs = dict(temperature=config.get("temperature", 0.7), timeout=config.get("request_timeout", 120),
@@ -354,7 +359,8 @@ def translate_batch(items, context, characters, entities, client, config, file_n
             continue
         transient_retries = 0
         batch_attempts[batch_key] += 1
-        records, parse_error = protocol.parse_records(response.content, set(range(1, len(pending) + 1)))
+        records, parse_error = protocol.parse_records(response.content, set(range(1, len(pending) + 1)),
+                                                      source_lines=source_lines)
         successes, remainder, issues = {}, [], {}
         traces = []
         for i, item in enumerate(pending):
@@ -366,6 +372,8 @@ def translate_batch(items, context, characters, entities, client, config, file_n
                 successes[key] = result
             else:
                 failures[key] = {"reason": reason}
+                if "\n" in transports[i].text and validation_kind(reason) == "line-count":
+                    line_retry_keys.add(key)
                 if i + 1 in records:
                     failures[key]["previous_translation"] = records[i + 1]
                 issues[i + 1] = reason

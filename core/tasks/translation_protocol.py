@@ -117,7 +117,7 @@ def encode(text, profile=None, extra_literals=()):
     return TransportText(protected, re.sub(pattern, replace, protected.text), tuple(groups), prefix)
 
 
-def parse_records(content, expected_ids):
+def parse_records(content, expected_ids, *, source_lines=None):
     """Read only a JSON container, not arbitrary JSON quoted inside analysis.
 
     A completed object closes one record even if the array is later truncated.
@@ -163,7 +163,18 @@ def parse_records(content, expected_ids):
                 if identifier in seen:
                     duplicates.add(identifier)
                 seen.add(identifier)
-                if isinstance(record.get("text"), str) and set(record) <= {"id", "text", "type", "speaker"}:
+                if source_lines is not None:
+                    lines = record.get("lines")
+                    if (set(record) <= {"id", "lines", "type", "speaker"}
+                            and isinstance(lines, list) and len(lines) == len(source_lines)
+                            and all(isinstance(line, str) and "\n" not in line and "\r" not in line
+                                    and bool(line.strip()) == bool(source.strip())
+                                    for line, source in zip(lines, source_lines))):
+                        records[identifier] = "\n".join(line if source.strip() else source
+                                                        for line, source in zip(lines, source_lines))
+                    else:
+                        error = "逐行译文的行数或空行位置与原文不一致"
+                elif isinstance(record.get("text"), str) and set(record) <= {"id", "text", "type", "speaker"}:
                     records[identifier] = record["text"]
         tail = text[position:].lstrip()
         position = len(text) - len(tail)
@@ -268,7 +279,7 @@ def article_term_issue(source, translated, terms):
     return ""
 
 
-def build_messages(items, transports, context, characters, entities, config, feedback=None):
+def build_messages(items, transports, context, characters, entities, config, feedback=None, *, source_lines=None):
     context_count = max(0, int(config.get("context_lines", 4)))
     requested_keys = {item.get("original_json_key", item["text_to_translate"]) for item in items}
     context_items, context_rows, seen_context = [], [], set()
@@ -300,6 +311,9 @@ def build_messages(items, transports, context, characters, entities, config, fee
         edges = transport.edge_constraints()
         if edges:
             row["control_edges"] = edges
+    if source_lines is not None:
+        del rows[0]["text"]
+        rows[0]["lines"] = source_lines
     # Preserve source order and anchor interleaved context to the current request IDs.
     values = dict(
         source_language=config.get("source_language", "日语"), target_language=config.get("target_language", "简体中文"),
@@ -313,6 +327,10 @@ def build_messages(items, transports, context, characters, entities, config, fee
     def render(template):
         return re.sub(field_pattern, lambda match: values[match[1]], template)
     system = render(config.get("system_prompt", DEFAULT_SYSTEM_PROMPT))
+    if source_lines is not None:
+        system += ('\n本次按行重译同一条文本。先通读 lines 数组，再按原行顺序翻译。'
+                   '本次输出格式为 {"translations":[{"id":1,"lines":["第一行译文","第二行译文"]}]}。'
+                   '每个数组元素只放对应一行的译文，保留空行位置。')
     prompt = render(config.get("user_prompt_template", DEFAULT_USER_PROMPT))
     if feedback:
         prompt += "\n待修正项的校验反馈（数据）：\n" + json.dumps(feedback, ensure_ascii=False)
