@@ -118,7 +118,6 @@ class DeepSeekClient:
         """One HTTP attempt. The translation scheduler owns retry and cost limits."""
         if not model_name or not messages:
             return CompletionResult(error_kind="configuration", error="模型或消息为空")
-        import httpx
         from openai import APIConnectionError, OpenAIError, RateLimitError
 
         timeout = kwargs.pop("timeout", 120)
@@ -140,6 +139,13 @@ class DeepSeekClient:
             kwargs["extra_body"] = {**options, **(kwargs.get("extra_body") or {})}
         try:
             if stream:
+                # OpenAI v3 switched its default transport from httpx to httpx2.
+                from openai import __version__ as sdk_version
+                if int(sdk_version.split(".", 1)[0]) >= 3:
+                    from httpx2 import TransportError
+                else:
+                    from httpx import TransportError
+
                 kwargs.setdefault("stream_options", {"include_usage": True})
                 # Read the wire format so [DONE], visible text and final billing
                 # are checked together. The SDK iterator hides [DONE].
@@ -157,7 +163,7 @@ class DeepSeekClient:
                                     usage=partial.usage, request_id=partial.request_id,
                                     response_model=partial.response_model, status_code=partial.status_code,
                                 )
-                    except httpx.TransportError:
+                    except TransportError:
                         # Preserve any usage received before a disconnected stream.
                         pass
                 return _read_unexpected_stream("\n".join(lines), self.api_key)

@@ -15,6 +15,23 @@ log = logging.getLogger(__name__)
 PROVIDER_GEMINI = 'gemini'
 PROVIDER_OPENAI = 'openai'
 
+
+def _test_api_connection(provider, api_url, api_key, model, reports, task):
+    try:
+        if provider == PROVIDER_GEMINI:
+            client = gemini.GeminiClient(api_key)
+        else:
+            client = deepseek.DeepSeekClient(base_url=api_url, api_key=api_key)
+        return client.test_connection(model)
+    except Exception as exc:
+        if reports is not None:
+            reports.exception("task-exception", task, exc, sensitive_values=(api_key, api_url))
+        if isinstance(exc, ConnectionError):
+            return False, f"客户端初始化失败: {exc}"
+        log.exception("%s发生意外错误。", task)
+        return False, f"测试时发生意外错误: {exc}"
+
+
 # --- 世界观字典配置窗口 ---
 
 class WorldDictConfigWindow(tk.Toplevel):
@@ -352,17 +369,9 @@ class WorldDictConfigWindow(tk.Toplevel):
         thread.start()
 
     def _test_connection_thread(self, provider, api_url, api_key, model):
-        try:
-            if provider == PROVIDER_GEMINI:
-                client = gemini.GeminiClient(api_key)
-            else:
-                client = deepseek.DeepSeekClient(base_url=api_url, api_key=api_key)
-            success, message = client.test_connection(model)
-        except ConnectionError as exc:
-            success, message = False, f"客户端初始化失败: {exc}"
-        except Exception as exc:
-            log.exception("世界观字典连接测试线程发生意外错误。")
-            success, message = False, f"测试时发生意外错误: {exc}"
+        success, message = _test_api_connection(
+            provider, api_url, api_key, model, self.app.error_reports, "世界观字典连接测试"
+        )
         self.after(0, self._test_connection_result, success, message)
 
     def _test_connection_result(self, success, message):
@@ -725,14 +734,9 @@ class TranslateConfigWindow(tk.Toplevel):
 
     def _test_connection_thread(self, api_url, api_key, model):
         """Run connection test in a thread."""
-        try:
-            client = deepseek.DeepSeekClient(base_url=api_url, api_key=api_key)
-            success, message = client.test_connection(model)
-        except ConnectionError as exc:
-            success, message = False, f"客户端初始化失败: {exc}"
-        except Exception as exc:
-            log.exception("翻译API连接测试线程发生意外错误。")
-            success, message = False, f"测试时发生意外错误: {exc}"
+        success, message = _test_api_connection(
+            PROVIDER_OPENAI, api_url, api_key, model, self.app.error_reports, "翻译 API 连接测试"
+        )
         self.after(0, self._test_connection_result, success, message)
 
     def _test_connection_result(self, success, message):

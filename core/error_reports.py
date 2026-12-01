@@ -89,7 +89,7 @@ class ErrorReports:
         self.closed = True
         self.wake.set()
 
-    def exception(self, kind, task, exc):
+    def exception(self, kind, task, exc, sensitive_values=()):
         self.capture(
             kind,
             task,
@@ -98,6 +98,7 @@ class ErrorReports:
                 "exception": type(exc).__name__,
                 "stack": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
             },
+            sensitive_values=sensitive_values,
         )
 
     def capture(self, kind, task, evidence, sensitive_values=()):
