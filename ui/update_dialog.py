@@ -142,7 +142,8 @@ class UpdateController:
             self._workspace = installer.prepare_update(
                 self.app.executable_dir, self.result, self.build_info.get("applicationBuildId", ""),
                 updates.download_update,
-                lambda value, label: self.messages.put(("progress", (value, label), True)))
+                lambda value, label: self.messages.put(("progress", (value, label), True)),
+                delta=updates.download_delta)
             helper = installer.start_helper(self._workspace)
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline:

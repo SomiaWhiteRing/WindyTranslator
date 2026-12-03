@@ -149,31 +149,36 @@ def prepare_backups(workspace, install, old, new, manifest_hash):
             raise InstallError("备份校验失败，未替换程序文件。")
 
 
+def package_entries(archive):
+    entries = archive.infolist()
+    if len(entries) > MAX_FILES * 2:
+        raise InstallError("更新包文件数量过多。")
+    seen, files, total = set(), [], 0
+    for entry in entries:
+        # PowerShell Compress-Archive may use backslashes; normalize before validation.
+        name = entry.filename.replace("\\", "/").rstrip("/")
+        safe_name(name)
+        if not name.startswith("WindyTranslator/") and name != "WindyTranslator":
+            raise InstallError("请选择 WindyTranslator 完整发行 ZIP。")
+        if name.casefold() in seen:
+            raise InstallError("更新包包含重复文件。")
+        seen.add(name.casefold())
+        mode = entry.external_attr >> 16
+        if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR) or entry.flag_bits & 1:
+            raise InstallError("更新包包含链接或加密文件。")
+        if entry.is_dir() or entry.filename.endswith("\\"):
+            continue
+        relative = managed_name(name.removeprefix("WindyTranslator/"))
+        total += entry.file_size
+        if total > MAX_UNPACKED or entry.file_size > MAX_UNPACKED:
+            raise InstallError("更新包解压后过大。")
+        files.append((entry, relative))
+    return files, total
+
+
 def extract_package(package_path, staged, build_id, progress):
     with zipfile.ZipFile(package_path) as archive:
-        entries = archive.infolist()
-        if len(entries) > MAX_FILES * 2:
-            raise InstallError("更新包文件数量过多。")
-        seen, files, total = set(), [], 0
-        for entry in entries:
-            # PowerShell Compress-Archive may use backslashes; normalize before validation.
-            name = entry.filename.replace("\\", "/").rstrip("/")
-            safe_name(name)
-            if not name.startswith("WindyTranslator/") and name != "WindyTranslator":
-                raise InstallError("请选择 WindyTranslator 完整发行 ZIP。")
-            if name.casefold() in seen:
-                raise InstallError("更新包包含重复文件。")
-            seen.add(name.casefold())
-            mode = entry.external_attr >> 16
-            if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR) or entry.flag_bits & 1:
-                raise InstallError("更新包包含链接或加密文件。")
-            if entry.is_dir() or entry.filename.endswith("\\"):
-                continue
-            relative = managed_name(name.removeprefix("WindyTranslator/"))
-            total += entry.file_size
-            if total > MAX_UNPACKED or entry.file_size > MAX_UNPACKED:
-                raise InstallError("更新包解压后过大。")
-            files.append((entry, relative))
+        files, total = package_entries(archive)
         if shutil.disk_usage(staged.parent).free < total * 2 + 128 * 1024**2:
             raise InstallError("磁盘空间不足，请清理空间后重试。")
         done = 0
@@ -198,7 +203,7 @@ def extract_package(package_path, staged, build_id, progress):
     return new
 
 
-def prepare_update(install, info, build_id, download, progress):
+def prepare_update(install, info, build_id, download, progress, *, delta=None):
     install = Path(install).resolve()
     if os.name != "nt" or not getattr(sys, "frozen", False):
         raise InstallError("源码运行不支持替换程序，请使用完整 Windows 安装包。")
@@ -209,11 +214,13 @@ def prepare_update(install, info, build_id, download, progress):
     try:
         staged = workspace / "staged"
         staged.mkdir()
-        package = workspace / "update.zip"
-        download(info, package, progress=lambda received, total: progress(80 * received / total, "正在下载更新…"), build_id=build_id,
-                 phase=lambda: progress(85, "正在校验更新…"))
-        progress(90, "正在准备新版…")
-        new = extract_package(package, staged, info.artifact.build_id, progress)
+        new = delta(info, staged, old, build_id, progress) if delta and info.artifact.file_index_url else None
+        if new is None:
+            package = workspace / "update.zip"
+            download(info, package, progress=lambda received, total: progress(80 * received / total, "正在下载更新…"), build_id=build_id,
+                     phase=lambda: progress(85, "正在校验更新…"))
+            progress(90, "正在准备新版…")
+            new = extract_package(package, staged, info.artifact.build_id, progress)
         prepare_backups(workspace, install, old["files"], new["files"], old_manifest_hash)
         progress(98, "正在准备重启…")
         helper = workspace / HELPER

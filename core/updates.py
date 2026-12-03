@@ -1,6 +1,6 @@
 """Website-only update discovery and verified package downloads (no installation)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 from http.client import HTTPException
 import json
@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -15,6 +16,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 import zipfile
+import zlib
 
 
 DEFAULT_SITE_URL = "https://viprpg.org"
@@ -95,7 +97,7 @@ class _SiteRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open(site_url, url, accept, timeout):
+def _open(site_url, url, accept, timeout, *, byte_range=None):
     _site_link(url, site_url)
     request = Request(url, headers={
         "User-Agent": "WindyTranslator-Updater/1",
@@ -103,9 +105,11 @@ def _open(site_url, url, accept, timeout):
         "Accept-Encoding": "identity",
         "Cache-Control": "no-cache",
     })
+    if byte_range:
+        request.add_header("Range", byte_range)
     try:
         response = build_opener(_SiteRedirectHandler(site_url)).open(request, timeout=timeout)
-        if response.status != 200:
+        if response.status != (206 if byte_range else 200):
             response.close()
             raise UpdateError("网站返回了不完整的响应，请重新尝试。")
         return response
@@ -141,6 +145,7 @@ class Artifact:
     size: int
     sha256: str
     build_id: str
+    file_index_url: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -191,7 +196,8 @@ def parse_manifest(data, site_url, build_id=""):
     if not re.fullmatch(r"[0-9a-f]{64}", sha256):
         raise UpdateError("更新包缺少有效的 SHA-256 校验信息。")
     artifact = Artifact(_text(raw, "id"), _site_link(_text(raw, "url", 4096), site_url), filename, size, sha256,
-                        _text(raw, "applicationBuildId", 200))
+                        _text(raw, "applicationBuildId", 200),
+                        raw["fileIndexUrl"] if isinstance(raw.get("fileIndexUrl"), str) else "")
     comparison, installed_version = "unknown", ""
     installed = data.get("installedRelease")
     if installed is not None:
@@ -234,13 +240,96 @@ def check_update(site_url, build_id="", cancel=None):
     return parse_manifest(data, site_url, build_id)
 
 
-def download_update(info, destination, cancel=None, progress=None, build_id="", phase=None):
+def _check_selection(info, build_id, cancel=None):
     if info.status != "available" or info.artifact is None:
         raise UpdateError("请先检查并选择可用的更新版本。")
     # Recheck withdrawal and recommendation changes before opening a local file.
     fresh = check_update(info.site_url, build_id, cancel)
     if fresh.status != "available" or (fresh.release_id, fresh.sequence, fresh.artifact) != (info.release_id, info.sequence, info.artifact):
         raise UpdateError("网站推荐版本已变更或暂停，请重新检查更新。")
+
+
+def download_delta(info, staged, old, build_id, progress):
+    """Stage only changed ZIP members. An unavailable delta leaves a clean full-package fallback."""
+    from core import update_install as installer
+
+    _check_selection(info, build_id)
+    artifact = info.artifact
+    try:
+        with _open(info.site_url, artifact.file_index_url, "application/json", 15) as response:
+            index = json.loads(response.read(4097))
+        directory = index["directoryOffset"]
+        if (index["schemaVersion"] != 1 or index["archiveSha256"] != artifact.sha256
+                or index["applicationBuildId"] != artifact.build_id or type(directory) is not int
+                or not 0 < directory < artifact.size or artifact.size - directory > 8 * 1024**2 + 65557):
+            raise ValueError("Invalid ZIP index")
+
+        # Keep the original ZIP offsets. Only the directory and the selected members
+        # are populated, so zipfile can decode standard local headers and data descriptors.
+        with tempfile.TemporaryFile(dir=staged.parent) as package:
+            def fetch(start, end):
+                if not 0 <= start < end <= artifact.size:
+                    raise ValueError("Invalid ZIP range")
+                byte_range = f"{start}-{end - 1}"
+                with _open(info.site_url, artifact.url, "application/zip", 20,
+                           byte_range="bytes=" + byte_range) as response:
+                    if (response.headers.get("Content-Range") != f"bytes {byte_range}/{artifact.size}"
+                            or response.headers.get("Content-Encoding", "identity").lower() != "identity"):
+                        raise ValueError("Unexpected ZIP range response")
+                    package.seek(start)
+                    while package.tell() < end:
+                        chunk = response.read(min(256 * 1024, end - package.tell()))
+                        if not chunk:
+                            raise EOFError("Incomplete ZIP range")
+                        package.write(chunk)
+
+            fetch(directory, artifact.size)
+            with zipfile.ZipFile(package) as archive:
+                entries, _ = installer.package_entries(archive)
+                by_name = {name: entry for entry, name in entries}
+                offsets = sorted(entry.header_offset for entry in archive.infolist())
+                ends = dict(zip(offsets, offsets[1:] + [directory]))
+
+                def stage(name):
+                    entry = by_name[name]
+                    fetch(entry.header_offset, ends[entry.header_offset])
+                    target = installer.contained(staged, name)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    with archive.open(entry) as source, target.open("xb") as output:
+                        shutil.copyfileobj(source, output, 256 * 1024)
+
+                manifest = installer.MANIFEST
+                metadata = "_internal/build-info.json"
+                if by_name[manifest].file_size > installer.MAX_MANIFEST or by_name[metadata].file_size > 16384:
+                    raise ValueError("Oversized package metadata")
+                stage(manifest)
+                installer.verify_file(staged / manifest, manifest, index["manifestSha256"])
+                stage(metadata)
+                new = installer.load_manifest(staged)
+                files = new["files"]
+                if (new["applicationBuildId"] != artifact.build_id or by_name.keys() != files.keys() | {manifest}
+                        or any(by_name[name].file_size != item["size"] for name, item in files.items())):
+                    raise ValueError("ZIP and file manifest differ")
+                installer.verify_file(staged / metadata, metadata, files[metadata]["sha256"])
+                changed = [name for name in files if name != metadata and files[name] != old["files"].get(name)]
+                total = sum(by_name[name].compress_size for name in changed)
+                done = 0
+                for name in changed:
+                    stage(name)
+                    installer.verify_file(staged / name, name, files[name]["sha256"])
+                    done += by_name[name].compress_size
+                    progress(90 * done / max(1, total), "正在下载更新…")
+                return new
+    except (UpdateError, OSError, HTTPException, ValueError, EOFError, KeyError, TypeError,
+            zipfile.BadZipFile, zlib.error, RuntimeError, installer.InstallError) as error:
+        log.info("差量更新不可用，回退完整 ZIP：%s", error)
+        shutil.rmtree(staged)
+        staged.mkdir()
+        return None
+
+
+def download_update(info, destination, cancel=None, progress=None, build_id="", phase=None):
+    _check_selection(info, build_id, cancel)
     destination = Path(destination).absolute()
     if destination.suffix.lower() != ".zip":
         raise UpdateError("请将更新包保存为 ZIP 文件。")
