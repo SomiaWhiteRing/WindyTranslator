@@ -283,7 +283,7 @@ class DeepSeekClient:
         result = self.complete(model_name, messages, max_tokens=2048, temperature=0.2)
         if result.retry_with_stream:
             result = self.complete(model_name, messages, max_tokens=2048, temperature=0.2, stream=True)
-        records, error = parse_records(result.content, {1})
+        records, record_errors, error = parse_records(result.content, {1})
         if records.get(1) and result.finish_reason != "length":
             return True, "连接和翻译格式检查成功"
-        return False, result.error or f"接口响应未通过格式检查: {error or result.finish_reason}"
+        return False, result.error or f"接口响应未通过格式检查: {record_errors.get(1) or error or result.finish_reason}"

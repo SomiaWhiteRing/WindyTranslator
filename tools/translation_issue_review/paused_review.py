@@ -75,7 +75,7 @@ def _legacy_failures(directory, summary, sources, translated):
             continue  # Old fragment logs can lack the enclosing source key.
         draft = None
         if protocol and response and not meta.get("wolf_codes"):
-            records, _ = protocol.parse_records(response, {identifier})
+            records, _, _ = protocol.parse_records(response, {identifier})
             if identifier in records:
                 transport = protocol.encode(meta.get("text_to_translate", key))
                 ok, restored, _ = transport.restore(records[identifier])

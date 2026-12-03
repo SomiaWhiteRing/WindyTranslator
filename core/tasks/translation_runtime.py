@@ -359,29 +359,35 @@ def translate_batch(items, context, characters, entities, client, config, file_n
             continue
         transient_retries = 0
         batch_attempts[batch_key] += 1
-        records, parse_error = protocol.parse_records(response.content, set(range(1, len(pending) + 1)),
-                                                      source_lines=source_lines)
+        records, record_errors, parse_error = protocol.parse_records(
+            response.content, set(range(1, len(pending) + 1)), source_lines=source_lines)
         successes, remainder, issues = {}, [], {}
         traces = []
         for i, item in enumerate(pending):
             key = item["original_json_key"]
             attempts[key] += 1
             trace = {}
-            result, reason = validate_item(item, transports[i], records[i + 1], config, mappings[i], trace) if i + 1 in records else (None, parse_error or response.error or "缺少该条译文")
+            raw = records.get(i + 1)
+            if raw is None:
+                result = None
+                reason = record_errors.get(i + 1) or parse_error or response.error or "缺少该条译文"
+            else:
+                result, reason = validate_item(item, transports[i], raw, config, mappings[i], trace)
             if result is not None:
                 successes[key] = result
             else:
                 failures[key] = {"reason": reason}
-                if "\n" in transports[i].text and validation_kind(reason) == "line-count":
+                merged_lines = raw is not None and raw.count("\n") < transports[i].text.count("\n")
+                if merged_lines or ("\n" in transports[i].text and validation_kind(reason) == "line-count"):
                     line_retry_keys.add(key)
-                if i + 1 in records:
-                    failures[key]["previous_translation"] = records[i + 1]
+                if raw is not None:
+                    failures[key]["previous_translation"] = raw
                 issues[i + 1] = reason
                 review_drafts[key] = trace.get("restored")
                 if reports and reports.enabled:
                     traces.append(dict(trace, id=i+1, original=key, type=item.get("original_marker"),
                                        speaker=item.get("speaker_id"), transport=transports[i].text,
-                                       raw=records.get(i+1), reason=reason))
+                                       raw=raw, reason=reason))
                 remainder.append(item)
         if traces:
             failed_requests += 1

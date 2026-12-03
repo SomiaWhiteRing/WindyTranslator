@@ -122,6 +122,7 @@ def parse_records(content, expected_ids, *, source_lines=None):
 
     A completed object closes one record even if the array is later truncated.
     Duplicate IDs invalidate all occurrences; incomplete strings never get repaired.
+    Return translations by ID, errors by ID, and any error in the JSON container.
     """
     text = content.strip()
     if text.startswith("```"):
@@ -129,7 +130,7 @@ def parse_records(content, expected_ids, *, source_lines=None):
         text = re.sub(r"\s*```$", "", text)
     start = re.match(r'\s*\{\s*"translations"\s*:\s*\[', text)
     if not start:
-        return {}, "响应缺少 translations JSON 数组"
+        return {}, {}, "响应缺少 translations JSON 数组"
     def unique_fields(pairs):
         result = {}
         for key, value in pairs:
@@ -139,7 +140,9 @@ def parse_records(content, expected_ids, *, source_lines=None):
         return result
     decoder = json.JSONDecoder(object_pairs_hook=unique_fields)
     position = start.end()
-    records, seen, duplicates = {}, set(), set()
+    records, record_errors, seen = {}, {}, set()
+    payload_field = "lines" if source_lines is not None else "text"
+    allowed_fields = {"id", payload_field, "type", "speaker", "line_count", "control_edges"}
     error = ""
     while True:
         tail = text[position:].lstrip()
@@ -161,21 +164,25 @@ def parse_records(content, expected_ids, *, source_lines=None):
             identifier = record.get("id")
             if type(identifier) is int and identifier in expected_ids:
                 if identifier in seen:
-                    duplicates.add(identifier)
-                seen.add(identifier)
-                if source_lines is not None:
+                    records.pop(identifier, None)
+                    record_errors[identifier] = "编号重复"
+                elif extra_fields := record.keys() - allowed_fields:
+                    record_errors[identifier] = "JSON 条目含有不支持的字段：" + "、".join(sorted(extra_fields))
+                elif source_lines is not None:
                     lines = record.get("lines")
-                    if (set(record) <= {"id", "lines", "type", "speaker"}
-                            and isinstance(lines, list) and len(lines) == len(source_lines)
+                    if (isinstance(lines, list) and len(lines) == len(source_lines)
                             and all(isinstance(line, str) and "\n" not in line and "\r" not in line
                                     and bool(line.strip()) == bool(source.strip())
                                     for line, source in zip(lines, source_lines))):
                         records[identifier] = "\n".join(line if source.strip() else source
                                                         for line, source in zip(lines, source_lines))
                     else:
-                        error = "逐行译文的行数或空行位置与原文不一致"
-                elif isinstance(record.get("text"), str) and set(record) <= {"id", "text", "type", "speaker"}:
+                        record_errors[identifier] = "逐行译文的行数或空行位置与原文不一致"
+                elif isinstance(record.get("text"), str):
                     records[identifier] = record["text"]
+                else:
+                    record_errors[identifier] = "JSON 条目缺少字符串类型的 text 字段"
+                seen.add(identifier)
         tail = text[position:].lstrip()
         position = len(text) - len(tail)
         if tail.startswith(","):
@@ -183,11 +190,7 @@ def parse_records(content, expected_ids, *, source_lines=None):
         elif not tail.startswith("]"):
             error = "响应截断或条目分隔无效"
             break
-    for identifier in duplicates:
-        records.pop(identifier, None)
-    if duplicates:
-        error = "编号重复"
-    return records, error
+    return records, record_errors, error
 
 
 def pack_batches(items, max_items=32):
