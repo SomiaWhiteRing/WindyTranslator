@@ -291,7 +291,13 @@ def _apply_translations_to_file(file_path, translations_for_this_file):
                 if isinstance(translation_metadata_obj, dict) and "text" in translation_metadata_obj:
                     translated_message_text = translation_metadata_obj["text"]
                     if translated_message_text is not None and translated_message_text.strip() != "":
-                        if message_block_original_text.endswith("\n") and not translated_message_text.endswith("\n"):
+                        if original_marker_type == "StringPicture":
+                            # Trailing blank lines determine the picture's height.
+                            # Restore this occurrence's suffix, including the block
+                            # separator, even when an older JSON trimmed it away.
+                            suffix = message_block_original_text[len(message_key_for_lookup):]
+                            new_lines.append(translated_message_text.rstrip("\r\n") + suffix)
+                        elif message_block_original_text.endswith("\n") and not translated_message_text.endswith("\n"):
                             new_lines.append(translated_message_text + "\n")
                         elif not message_block_original_text.endswith("\n") and translated_message_text.endswith("\n"):
                             new_lines.append(translated_message_text.rstrip("\n"))
