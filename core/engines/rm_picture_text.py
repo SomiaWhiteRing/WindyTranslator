@@ -5961,10 +5961,21 @@ def stage_pictures(
         else {}
     )
     missing = chars - glyphs_out.keys()
-    if missing:
-        raise ValueError(f"Missing EasyRPG picture glyphs: {''.join(sorted({k[-1] for k in missing}))}")
     outputs = []
     for filename, regions in grouped.items():
+        for region, text in regions:
+            missing_here = render_characters([(region, text)]) & missing if missing else ()
+            if missing_here:
+                absent = "".join(sorted({key[-1] for key in missing_here}))
+                error = PictureLayoutError(region, 1, 0, f"目标字体缺少字符：{absent}")
+                if on_overflow is None:
+                    raise error
+                on_overflow(error)
+                break
+        else:
+            missing_here = ()
+        if missing_here:
+            continue
         changed = any(
             r["text"] != s or r["picture_id"] in placements for r, s in regions
         )

@@ -751,7 +751,7 @@ class RPGTranslatorApp:
             self.main_window.progress_panel.picture_focus = (game_path, picture_warnings[0][0])
             if task_succeeded and not has_problem:
                 self.update_status(f"导入完成，{len(picture_warnings)} 张图片待修正")
-            summary = f"本次导入跳过了 {len(picture_warnings)} 张文字超出可用区域的图片，已保留当前图片文件。"
+            summary = f"本次导入跳过了 {len(picture_warnings)} 张无法回绘的图片，已保留当前图片文件。"
             self.log_message(f"{summary}请到「翻译进度 → 图片翻译」修改后重新导入。", "warning")
 
     def _replace_message_queue_arg(self, args, replacement_queue):
