@@ -81,9 +81,11 @@ jobs:
             $zipName = "$env:APP_NAME-windows-sha-$shortSha.zip"
           }
           if (Test-Path $zipName) { Remove-Item -Force $zipName }
-          Push-Location "dist"
-          Compress-Archive -Path "$env:APP_NAME" -DestinationPath "..\\$zipName" -Force
-          Pop-Location
+          $distRoot = (Resolve-Path -LiteralPath "dist/$env:APP_NAME").Path
+          $zipPath = Join-Path $PWD.Path $zipName
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $distRoot, $zipPath, [System.IO.Compression.CompressionLevel]::SmallestSize, $true
+          )
           $packageSize = (Get-Item -LiteralPath $zipName).Length
           Write-Host "Distribution size: $packageSize bytes"
           $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipName).Path)
