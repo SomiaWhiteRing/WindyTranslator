@@ -62,8 +62,8 @@ def _ensure_app_user_model_id():
 
 
 def _show_toast(title):
-    from winsdk.windows.data.xml.dom import XmlDocument
-    from winsdk.windows.ui.notifications import ToastNotification, ToastNotificationManager
+    from winrt.windows.data.xml.dom import XmlDocument
+    from winrt.windows.ui.notifications import ToastNotification, ToastNotificationManager
 
     escaped_title = html.escape(title)
     xml = XmlDocument()

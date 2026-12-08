@@ -84,13 +84,21 @@ jobs:
           Push-Location "dist"
           Compress-Archive -Path "$env:APP_NAME" -DestinationPath "..\\$zipName" -Force
           Pop-Location
-          python scripts/package_manifest.py --verify-zip $zipName
-          if ($LASTEXITCODE -ne 0) { throw "ZIP verification failed." }
           $packageSize = (Get-Item -LiteralPath $zipName).Length
+          Write-Host "Distribution size: $packageSize bytes"
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipName).Path)
+          try {
+            $archive.Entries | Sort-Object CompressedLength -Descending | Select-Object -First 12 | ForEach-Object {
+              Write-Host ("{0,10} bytes  {1}" -f $_.CompressedLength, $_.FullName)
+            }
+          } finally {
+            $archive.Dispose()
+          }
           if ($packageSize -gt 95000000) {
             throw "Distribution exceeds the 95 MB download limit: $packageSize bytes."
           }
-          Write-Host "Distribution size: $packageSize bytes"
+          python scripts/package_manifest.py --verify-zip $zipName
+          if ($LASTEXITCODE -ne 0) { throw "ZIP verification failed." }
           "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Upload artifact

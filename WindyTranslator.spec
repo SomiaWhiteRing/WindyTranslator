@@ -34,8 +34,8 @@ a = Analysis(
         'rubymarshal.classes',
         'rubymarshal.constants',
         'rubymarshal.utils',
-        'winsdk.windows.data.xml.dom',
-        'winsdk.windows.ui.notifications',
+        'winrt.windows.data.xml.dom',
+        'winrt.windows.ui.notifications',
         'pythoncom',
         'win32com.shell.shell',
         'win32com.shell.shellcon',
@@ -50,6 +50,9 @@ a = Analysis(
         # Not used by this app; excluding avoids PyInstaller failing on
         # incomplete Qt plugin installations in the global environment.
         'PyQt5',
+        # Picture translation reads PNG, BMP and XYZ; don't bundle libavif.
+        'PIL.AvifImagePlugin',
+        'PIL._avif',
     ],
     noarchive=False,
     optimize=0,

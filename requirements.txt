@@ -3,7 +3,8 @@ google-genai
 google-api-core
 openai
 rubymarshal==1.2.10
-winsdk
+winrt-Windows.Data.Xml.Dom==3.2.1
+winrt-Windows.UI.Notifications==3.2.1
 pywin32
 openpyxl>=3.1,<4
 Pillow>=10
