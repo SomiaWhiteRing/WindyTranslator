@@ -9,9 +9,8 @@ from core.tasks.translation_progress import ProgressProject
 from core.engines.picture_blocks import PICTURE_TYPES
 
 
-def picture_type_filter(parent, changed, *, include_text=False, initial="picture"):
-    choices = {"all": "全部文本"} if include_text else {}
-    choices.update({"picture": "全部图片", **PICTURE_TYPES})
+def picture_type_filter(parent, changed, *, initial="picture"):
+    choices = {"picture": "全部图片", **PICTURE_TYPES}
     box = ttk.Combobox(parent, values=list(choices.values()), state="readonly", width=10)
     box.set(choices[initial])
     box.bind("<<ComboboxSelected>>", lambda _: changed(tuple(choices)[box.current()]))
@@ -73,7 +72,6 @@ class TranslationProgress(ttk.Frame):
         self.generation = 0
         self.loading = None
         self.selected, self.drafts = set(), {}
-        self.subtype = "all"
         self.visible, self.stats, self.index = [], {}, {}
         self.focus_index = 0
         self.fault = ""
@@ -92,15 +90,12 @@ class TranslationProgress(ttk.Frame):
                                         command=lambda: self.app.start_task("configure_deepseek"))
         entry, self.query = search_box(bar, "查找文件、地图名、原文或译文……", self.filter)
         entry.grid(row=0, column=0, sticky="nsew")
-        self.type_box = picture_type_filter(bar, self.change_type, include_text=True, initial="all")
-        self.type_box.grid(row=0,column=1,padx=(5,0))
-        self.type_box.grid_remove()
         self.extract = ttk.Button(bar, text="补充提取…", padding=(5, 0), command=self.choose_types)
-        self.extract.grid(row=0, column=2, padx=5, sticky="ns")
+        self.extract.grid(row=0, column=1, padx=5, sticky="ns")
         self.submit = ttk.Button(bar, text="提交翻译", padding=(5, 0), command=self.submit_files)
-        self.submit.grid(row=0, column=3, sticky="ns")
+        self.submit.grid(row=0, column=2, sticky="ns")
         self.pictures = ttk.Button(bar, text="图片翻译", padding=(5,0), command=self.open_pictures)
-        self.pictures.grid(row=0,column=4,padx=(5,0),sticky="ns")
+        self.pictures.grid(row=0,column=3,padx=(5,0),sticky="ns")
         bind_tooltip(self.extract, "补充未导出的文本")
         bind_tooltip(self.submit, "将选中的条目提交翻译")
         bind_tooltip(self.pictures, "翻译由文本构成的图片")
@@ -144,8 +139,6 @@ class TranslationProgress(ttk.Frame):
         generation = self.generation
         if path != self.path:
             self.path = path
-            self.subtype = "all"
-            self.type_box.current(0)
             self.last_request = None
             self.show_fault(path, "")
             self.selected.clear()
@@ -195,25 +188,10 @@ class TranslationProgress(ttk.Frame):
         threading.Thread(target=worker, daemon=True).start()
         self.after(30, ready)
 
-    def change_type(self, subtype):
-        self.subtype = subtype
-        self.selected.clear()
-        self.table.yview_moveto(0)
-        self.recount()
-
     def recount(self):
         self.stats, self.index, self.pairs = {}, {}, {}
         p = self.project
-        if p and p.has_picture_entries:
-            self.type_box.grid()
-        else:
-            self.type_box.grid_remove()
-            self.subtype = "all"
-            self.type_box.current(0)
         for name, pairs in (p.groups.items() if p else ()):
-            if self.subtype != "all":
-                pairs = [(f,k) for f,k in pairs if p.source[f][k].get("picture_id")
-                         and (self.subtype == "picture" or p.source[f][k].get("picture_type") == self.subtype)]
             if not pairs:
                 continue
             self.pairs[name] = pairs
@@ -236,11 +214,6 @@ class TranslationProgress(ttk.Frame):
         eligible = {k for k in self.visible if self.stats[k][0] < self.stats[k][2]}
         chosen = eligible & self.selected
         count = f"已选 {len(chosen)} 个文件"
-        if self.subtype != "all" and self.project and self.project.picture_files:
-            files = self.project.picture_files
-            images = {files[ident] for group in self.visible for f,k in self.pairs[group]
-                      if (ident := self.project.source[f][k].get("picture_id")) in files}
-            count = f"{len(images)}张图片 · {count}"
         self.count.configure(text=count)
         self.all_var.set(int(bool(eligible and eligible == chosen)))
         self.all.state(["alternate" if chosen and chosen != eligible else "!alternate",
@@ -338,7 +311,6 @@ class TranslationProgress(ttk.Frame):
         path, warnings = self.picture_warnings
         self.picture_editor = PictureTranslationDialog(self, self.app.get_output_profile(self.path)["target_encoding"],
             target_language_code(self.app.config.get("translate_config", {})), focus,
-            subtype=self.subtype if self.subtype in PICTURE_TYPES else "picture",
             import_warnings=warnings if path == self.path else None)
         self.picture_focus = None
 
