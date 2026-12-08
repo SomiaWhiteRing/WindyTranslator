@@ -14,7 +14,7 @@ from core.engines import picture_blocks
 from core.external import easyrpg, rpgrewriter
 from core.tasks.json_creation import _extract_strings_from_file
 from core.tasks.json_release import _extract_marker_type, _is_multiline_block_marker
-from core.utils import output_mode, rpg_rt_ini
+from core.utils import output_mode
 from core.utils.file_system import write_json_atomic
 
 _EVENT = re.compile(r"^\*{3,}(?:Event|Troop|Common|Entry)\s*(\d+)\*{3,}", re.IGNORECASE)
@@ -221,6 +221,8 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
     work = output_mode.project_settings_path(game, works_dir).parent
     source_json = work / "untranslated" / "translation.json"
     live, origin = game / "StringScripts", game / "StringScripts_Origin"
+    if not any(origin.rglob("*.txt")):
+        raise ValueError("缺少 StringScripts_Origin 原文脚本，已停止补扫；请先恢复原文备份。")
     encoding = easyrpg.resolve_game_encoding(str(game), source_encoding)
     message_queue.put(("status", "正在为旧工程补扫图片文字…"))
     work.mkdir(parents=True, exist_ok=True)
@@ -267,28 +269,11 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
             )
             if code:
                 raise RuntimeError(error or f"RPGRewriter 导出失败 ({code})")
-            ini = game / "RPG_RT.ini"
-            complete_tree_missing = not any(origin.rglob("*.txt")) and not any(
-                live.rglob("*.txt")
-            )
-            if (
-                complete_tree_missing
-                and export_scope.get("game_title", True)
-                and ini.is_file()
-            ):
-                title = rpg_rt_ini.get_game_title(rpg_rt_ini.read_ini(ini, encoding)[0])
-                if title is not None:
-                    (fresh / "title.txt").write_text(
-                        f"#GameTitle#\n{title}\n", encoding="utf-8"
-                    )
             overlays = []
-            for target, fallback in ((origin, live), (live, origin)):
+            for target in (origin, live):
                 overlay = stage / (target.name + ".merged")
-                if not any(target.rglob("*.txt")):
-                    # Recover a missing script tree from its sibling, or from
-                    # the isolated export when only the Work JSON remains.
-                    base = fallback if any(fallback.rglob("*.txt")) else fresh
-                    shutil.copytree(base, overlay)
+                if target == live and not any(live.rglob("*.txt")):
+                    shutil.copytree(origin, overlay)
                 overlays.append(overlay)
             for candidate in package.rglob("*"):
                 if not candidate.is_file() or candidate.suffix == ".txt":
