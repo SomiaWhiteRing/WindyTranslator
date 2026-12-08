@@ -5924,6 +5924,27 @@ def check_picture_base(game, filename, original):
         raise ValueError(f"{filename}：图片在导出后已被修改")
 
 
+def backup_picture_originals(game, works_dir, originals):
+    """Keep the first scanned originals separately from mutable StringScripts."""
+    from hashlib import blake2s
+    from core.utils.output_mode import project_key, project_settings_path
+
+    project = blake2s(project_key(game).encode("utf-8"), digest_size=8).hexdigest()
+    backup = project_settings_path(game, works_dir).parent / "PictureText" / project / "original"
+    for source in originals.rglob("*"):
+        if source.is_file():
+            target = backup / source.relative_to(originals)
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temporary = target.with_name(target.name + ".windy-copy")
+                try:
+                    shutil.copyfile(source, temporary)
+                    temporary.replace(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    return backup
+
+
 def stage_pictures(
     scripts,
     translations,
@@ -5932,16 +5953,22 @@ def stage_pictures(
     font_language=None,
     *,
     on_overflow=None,
+    import_pictures=True,
+    backup=None,
 ):
-    if not translations:
-        return []
     folder = scripts / "PictureText"
-    assets, atlases = load_layout(folder)
+    previous = scripts.parent / "StringScripts_Origin" / "PictureText" / "rendered"
+    old_pictures = {path.relative_to(previous).as_posix() for path in previous.rglob("*") if path.is_file()}
+    if not import_pictures:
+        translations = {}
+    if not translations and not old_pictures:
+        return []
+    assets, atlases = load_layout(folder) if translations else ({}, [])
     from core.engines.picture_blocks import editor_settings
 
-    settings = editor_settings(folder)
+    settings = editor_settings(folder) if translations else {}
     fitted = set(settings.get("fit_width", ()))
-    placements = load_placements(folder)
+    placements = load_placements(folder) if translations else {}
     grouped = defaultdict(list)
     for key, values in translations.items():
         region = assets[key]
@@ -5952,6 +5979,9 @@ def stage_pictures(
                 f"{filename}: conflicting translations for shared PictureText"
             )
         grouped[filename].append((region, next(iter(changed), region["text"])))
+    for filename in sorted(old_pictures - grouped.keys()):
+        _validate_resource_name(filename)
+        grouped[filename] = []
     chars = set().union(*(render_characters(regions) for regions in grouped.values()))
     glyphs_out = (
         query_picture_glyphs(
@@ -5976,27 +6006,25 @@ def stage_pictures(
             missing_here = ()
         if missing_here:
             continue
-        changed = any(
-            r["text"] != s or r["picture_id"] in placements for r, s in regions
-        )
-        previous = (
-            scripts.parent
-            / "StringScripts_Origin"
-            / "PictureText"
-            / "rendered"
-            / filename
-        )
-        fit = filename in fitted and regions[0][0].get("kind") == "banner"
-        if not changed and not fit and not previous.exists():
+        changed = any(r["text"] != text for r, text in regions)
+        fit = changed and filename in fitted and regions[0][0].get("kind") == "banner"
+        if not changed and filename not in old_pictures:
             continue
-        data = (folder / "original" / filename).read_bytes()
+        original = folder / "original" / filename
+        if not original.is_file():
+            original = scripts.parent / "StringScripts_Origin" / "PictureText" / "original" / filename
+        if not original.is_file() and backup is not None:
+            original = backup / filename
+        if not original.is_file() and not changed:
+            continue
+        data = original.read_bytes()
         try:
             check_picture_base(scripts.parent, filename, data)
-        except ValueError:
+        except (FileNotFoundError, ValueError):
             if changed:
                 raise
             continue
-        if changed or fit:
+        if changed:
             try:
                 rendered = render_asset(
                     data,

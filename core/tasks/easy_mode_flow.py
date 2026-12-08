@@ -74,7 +74,7 @@ def run_easy_flow(
         "args": [game_path],
         "kwargs": dict(source_encoding=source_encoding, target_encoding=target_encoding,
                        message_queue=message_queue, output_mode=output_mode,
-                       font_language=target_language_code(translate_config)),
+                       font_language=target_language_code(translate_config), works_dir=works_dir),
     }
 
     # 将最后两步加入

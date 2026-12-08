@@ -57,7 +57,7 @@ def _commit_import_files(changes, staged):
         raise
 
 
-def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, failed_previews=None, ini_temp_path=None):
+def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, failed_previews=None, ini_temp_path=None, works_dir=None, import_pictures=True):
     lmt_path = Path(game_path) / "RPG_RT.lmt"
     legacy = output_mode == "legacy"
     transcode = str(source_encoding) != str(target_encoding)
@@ -92,9 +92,13 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             log.warning("跳过图片：%s", error)
             message_queue.put(("picture_overflow", (error.picture_id, str(error))))
 
+        backup = None
+        if works_dir:
+            origins = Path(game_path) / "StringScripts_Origin" / "PictureText" / "original"
+            backup = rm_picture_text.backup_picture_originals(Path(game_path), works_dir, origins)
         pictures = rm_picture_text.stage_pictures(
             scripts_path, picture_texts, staging_path, target_encoding, font_language,
-            on_overflow=warn_overflow,
+            on_overflow=warn_overflow, import_pictures=import_pictures, backup=backup,
         )
         if errors and failed_previews is not None:
             folder = scripts_path / "PictureText"
@@ -182,7 +186,7 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
         return result
 
 
-def run_import(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None):
+def run_import(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, works_dir=None, import_pictures=True):
     """
     执行将 StringScripts 文本导入回游戏文件的流程。
 
@@ -290,7 +294,8 @@ def run_import(game_path, source_encoding, target_encoding, message_queue, outpu
         failures = {}
         return_code, stdout, stderr = _import_game_data(
             game_path, source_encoding, target_encoding, message_queue, output_mode, font_language,
-            failed_previews=failures, ini_temp_path=ini_temp_path)
+            failed_previews=failures, ini_temp_path=ini_temp_path,
+            works_dir=works_dir, import_pictures=import_pictures)
 
 
         if return_code == 0:

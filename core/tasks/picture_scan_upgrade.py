@@ -364,6 +364,7 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
                     shutil.copy2(target, backup)
                 os.replace(staged, target)
                 installed.append((staged, target, backup))
+            rm_picture_text.backup_picture_originals(game, works_dir, package / "original")
             output_mode.record_picture_scan_locked(game, works_dir, encoding, True)
         except Exception:
             for staged, target, backup in reversed(installed):

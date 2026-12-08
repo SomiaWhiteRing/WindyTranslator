@@ -430,11 +430,26 @@ class RPGTranslatorApp:
             else:
                 return
         elif task_name == 'import':
+            import_pictures = True
+            if detected and detected.engine == "rm200x" and task_payload != "auto_import":
+                path = Path(current_game_path)
+                package = path / "StringScripts_Origin" / "PictureText"
+                if (path / "StringScripts/PictureText/layout.json").is_file() or (package / "layout.json").is_file():
+                    import_pictures = messagebox.askyesnocancel(
+                        "导入图片译文",
+                        "是：导入图片译文，没译文的图片恢复原图。\n"
+                        "否：不导入图片译文，恢复原图。\n"
+                        "两种方式都会导入普通文本。",
+                        parent=self.root,
+                    )
+                    if import_pictures is None:
+                        return
             task_func = import_task.run_import
             task_args = [current_game_path]
             task_kwargs = dict(source_encoding=source_encoding, target_encoding=target_encoding,
                                message_queue=self.message_queue, output_mode=project_output_mode,
-                               font_language=cfg.target_language_code(translate_config))
+                               font_language=cfg.target_language_code(translate_config),
+                               works_dir=self.works_dir, import_pictures=import_pictures)
         elif task_name == 'apply_wolf_fonts':
             from core.engines import wolf
 
@@ -848,7 +863,7 @@ class RPGTranslatorApp:
             return
 
         self.log_message("释放 JSON 完成，已启用自动导入，开始执行第 7 步。", "normal")
-        self.start_task('import', mode=mode, game_path=game_path)
+        self.start_task('import', mode=mode, game_path=game_path, task_payload="auto_import")
 
     def _process_messages(self):
         """处理来自后台任务的消息队列。"""

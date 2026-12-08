@@ -151,6 +151,8 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
 
             if return_code == 0:
                 if picture_data.is_dir():
+                    if works_dir:
+                        rm_picture_text.backup_picture_originals(Path(game_path), works_dir, picture_data / "original")
                     destination = Path(string_scripts_path_cleanup) / "PictureText"
                     destination.mkdir(parents=True, exist_ok=True)
                     for item in picture_data.iterdir():
