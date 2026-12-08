@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time # 用于短暂等待
 from pathlib import Path
+from core.error_reports import PictureDiagnostics
 from core.external import easyrpg, rpgrewriter
 from core.utils import file_system
 from core.utils import rpg_rt_ini
@@ -124,8 +125,12 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
 
             if not picture_ready:
                 try:
-                    rm_picture_text.prepare(Path(game_path), picture_data, source_encoding,
-                                            inventory_scripts=inventory_scripts)
+                    with PictureDiagnostics("scan", message_queue) as diagnostics:
+                        rm_picture_text.prepare(
+                            Path(game_path), picture_data, source_encoding,
+                            inventory_scripts=inventory_scripts,
+                            on_issue=diagnostics.record,
+                        )
                     picture_ready = True
                 except rm_picture_text.PictureFrameIndexError as exc:
                     return_code, stdout, stderr = exc.result

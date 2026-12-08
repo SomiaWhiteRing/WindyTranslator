@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.engines import picture_blocks
+from core.error_reports import PictureDiagnostics
 from core.external import easyrpg, rpgrewriter
 from core.tasks.json_creation import _extract_strings_from_file
 from core.tasks.json_release import _extract_marker_type, _is_multiline_block_marker
@@ -248,7 +249,11 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
                 ignore=shutil.ignore_patterns("rendered", "editor.json", "*.txt"),
             )
             break
-        rm_picture_text.prepare(game, package, encoding, extend=True, stop_event=stop)
+        with PictureDiagnostics("rescan", message_queue) as diagnostics:
+            rm_picture_text.prepare(
+                game, package, encoding, extend=True, stop_event=stop,
+                on_issue=diagnostics.record,
+            )
         if stop is not None and stop.is_set():
             return False
         if (package / "layout.json").is_file():

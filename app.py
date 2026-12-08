@@ -35,7 +35,7 @@ from core.utils import output_mode
 from core.external import easyrpg
 from core.utils.task_control import exclusive_work, WorkBusyError
 from core.updates import load_build_info, UpdateError
-from core.error_reports import ErrorReports, failed_tool
+from core.error_reports import ErrorReports, ReportedPictureError, failed_tool
 from ui.update_dialog import UpdateController
 
 log = logging.getLogger(__name__) # 获取 logger 实例
@@ -84,10 +84,10 @@ class TaskMessageProxy:
         elif msg_type == "error":
             if self.reports and self.reports.enabled and not self.has_problem and not self.stop_event.is_set():
                 # Translation pauses have structured reports at their owning failure site.
-                if not str(content).startswith("翻译已暂停") and not any(
+                exc = sys.exc_info()[1]
+                if not isinstance(exc, ReportedPictureError) and not str(content).startswith("翻译已暂停") and not any(
                     word in str(content).lower() for word in ("api key", "api 配置", "额度不足", "已取消")
                 ):
-                    exc = sys.exc_info()[1]
                     self.reports.capture("task-error", self.task, dict(task=self.task, message=str(content),
                         stack="".join(traceback.format_exception(type(exc), exc, exc.__traceback__)) if exc else None,
                         project=self.report_project, events=list(self.events), tool=failed_tool.get()))

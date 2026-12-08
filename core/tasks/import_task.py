@@ -6,6 +6,7 @@ import json
 import shutil
 import tempfile
 from pathlib import Path
+from core.error_reports import PictureDiagnostics
 from core.external import easyrpg, rpgrewriter
 from core.utils import rpg_rt_ini, text_processing
 from core.utils.message_widths import query_font_slots, query_widths
@@ -57,7 +58,7 @@ def _commit_import_files(changes, staged):
         raise
 
 
-def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, failed_previews=None, ini_temp_path=None, works_dir=None, import_pictures=True):
+def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, failed_previews=None, ini_temp_path=None, works_dir=None, import_pictures=True, on_picture_issue=None):
     lmt_path = Path(game_path) / "RPG_RT.lmt"
     legacy = output_mode == "legacy"
     transcode = str(source_encoding) != str(target_encoding)
@@ -98,7 +99,8 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             backup = rm_picture_text.backup_picture_originals(Path(game_path), works_dir, origins)
         pictures = rm_picture_text.stage_pictures(
             scripts_path, picture_texts, staging_path, target_encoding, font_language,
-            on_overflow=warn_overflow, import_pictures=import_pictures, backup=backup,
+            on_overflow=warn_overflow, on_issue=on_picture_issue,
+            import_pictures=import_pictures, backup=backup,
         )
         if errors and failed_previews is not None:
             folder = scripts_path / "PictureText"
@@ -292,10 +294,13 @@ def run_import(game_path, source_encoding, target_encoding, message_queue, outpu
 
         # 执行导入命令
         failures = {}
-        return_code, stdout, stderr = _import_game_data(
-            game_path, source_encoding, target_encoding, message_queue, output_mode, font_language,
-            failed_previews=failures, ini_temp_path=ini_temp_path,
-            works_dir=works_dir, import_pictures=import_pictures)
+        with PictureDiagnostics("import", message_queue) as diagnostics:
+            return_code, stdout, stderr = _import_game_data(
+                game_path, source_encoding, target_encoding, message_queue, output_mode, font_language,
+                failed_previews=failures, ini_temp_path=ini_temp_path,
+                works_dir=works_dir, import_pictures=import_pictures,
+                on_picture_issue=diagnostics.record,
+            )
 
 
         if return_code == 0:

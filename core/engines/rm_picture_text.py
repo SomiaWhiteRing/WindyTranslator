@@ -24,6 +24,7 @@ import ahocorasick
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
+from core.error_reports import ReportedPictureError
 from core.engines import picture_scan_native as native_scan
 from core.engines.rm_small_text import small_regions, small_strip
 from core.engines.picture_blocks import (
@@ -4377,7 +4378,7 @@ def load_placements(folder):
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
-class PictureFrameIndexError(ValueError):
+class PictureFrameIndexError(ReportedPictureError):
     def __init__(self, status, stdout, stderr):
         self.result = (status or 1, stdout, stderr or "读取图片分帧信息失败")
         super().__init__(self.result[2])
@@ -4576,7 +4577,10 @@ def _initial_scan_jobs(files, usages, preferred, pool, limit):
     yield from jobs
 
 
-def prepare(game, folder, encoding="932", *, extend=False, stop_event=None, inventory_scripts=None):
+def prepare(
+    game, folder, encoding="932", *, extend=False, stop_event=None,
+    inventory_scripts=None, on_issue=None,
+):
     layout = {"assets": {}, "atlases": []}
     blocks = {}
     if extend and (folder / "layout.json").is_file():
@@ -4632,6 +4636,8 @@ def prepare(game, folder, encoding="932", *, extend=False, stop_event=None, inve
             (inventory_scripts / "inventory.json").unlink(missing_ok=True)
             status, stdout, error = run_rpgrewriter_command(str(game / "RPG_RT.lmt"), args)
         if status or not frame_index.is_file():
+            if on_issue is not None:
+                on_issue(None, "frame-index", exit_code=status)
             raise PictureFrameIndexError(status, stdout, error)
         for name, uses in json.loads(
             frame_index.read_text(encoding="utf-8-sig")
@@ -4684,6 +4690,8 @@ def prepare(game, folder, encoding="932", *, extend=False, stop_event=None, inve
                 uses.update(usages[stem.casefold()])
             grids = {(c, r) for c, r, _ in uses}
             if len(grids) > 1 or any(c < 0 or r < 0 for c, r in grids):
+                if on_issue is not None:
+                    on_issue(filename, "invalid-grid", grid_count=len(grids), grids=sorted(grids)[:4])
                 continue
             cols, rows = next(iter(grids), (0, 0))
             recognized = None
@@ -4697,6 +4705,8 @@ def prepare(game, folder, encoding="932", *, extend=False, stop_event=None, inve
                     measured_types[filename] = kind
                     headers[filename] = size, palette
                 if size is None:
+                    if on_issue is not None:
+                        on_issue(filename, "decode")
                     continue
             else:
                 data = path.read_bytes()
@@ -4711,6 +4721,8 @@ def prepare(game, folder, encoding="932", *, extend=False, stop_event=None, inve
                 try:
                     image = load_image(data)
                 except (UnidentifiedImageError, OSError, zlib.error):
+                    if on_issue is not None:
+                        on_issue(filename, "decode")
                     continue
                 size = image.size
             if not retry:
@@ -4719,6 +4731,9 @@ def prepare(game, folder, encoding="932", *, extend=False, stop_event=None, inve
             if cols and rows:
                 fw, fh = image.width // cols, image.height // rows
                 if not fw or not fh or image.width % cols or image.height % rows:
+                    if on_issue is not None:
+                        on_issue(filename, "grid-size", width=image.width, height=image.height,
+                                 columns=cols, rows=rows)
                     continue
                 frames = sorted({n for _, _, n in uses})
                 if 0 in frames:
@@ -5953,6 +5968,7 @@ def stage_pictures(
     font_language=None,
     *,
     on_overflow=None,
+    on_issue=None,
     import_pictures=True,
     backup=None,
 ):
@@ -5997,6 +6013,8 @@ def stage_pictures(
             missing_here = render_characters([(region, text)]) & missing if missing else ()
             if missing_here:
                 absent = "".join(sorted({key[-1] for key in missing_here}))
+                if on_issue is not None:
+                    on_issue(filename, "missing-glyph", missing_count=len(set(absent)))
                 error = PictureLayoutError(region, 1, 0, f"目标字体缺少字符：{absent}")
                 if on_overflow is None:
                     raise error
@@ -6015,12 +6033,23 @@ def stage_pictures(
             original = scripts.parent / "StringScripts_Origin" / "PictureText" / "original" / filename
         if not original.is_file() and backup is not None:
             original = backup / filename
-        if not original.is_file() and not changed:
-            continue
+        if not original.is_file():
+            if on_issue is not None:
+                on_issue(filename, "redraw-no-original" if changed else "restore-no-original")
+                if changed:
+                    raise ReportedPictureError(f"{filename}：缺少原图备份")
+            if not changed:
+                continue
         data = original.read_bytes()
         try:
             check_picture_base(scripts.parent, filename, data)
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, ValueError) as error:
+            if on_issue is not None:
+                action = "redraw" if changed else "restore"
+                reason = "source-missing" if isinstance(error, FileNotFoundError) else "source-modified"
+                on_issue(filename, f"{action}-{reason}")
+                if changed:
+                    raise ReportedPictureError(str(error)) from error
             if changed:
                 raise
             continue
@@ -6035,6 +6064,8 @@ def stage_pictures(
                     placements=placements,
                 )
             except PictureLayoutError as error:
+                if on_issue is not None:
+                    on_issue(filename, error.reason, **error.geometry)
                 if on_overflow is None:
                     raise
                 on_overflow(error)

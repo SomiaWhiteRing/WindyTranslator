@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import uuid
+from collections import Counter
 from contextlib import closing
 from contextvars import ContextVar
 from http.client import HTTPException
@@ -47,6 +48,42 @@ def issue_signature(kind, evidence):
     location = (re.split(r"[/\\]", frames[-1][0])[-1], frames[-1][1].strip()) if frames else ()
     return (kind, evidence.get("task"), entry.get("type"), entry.get("stage"), evidence.get("exception"),
             location, re.sub(r"\d+", "#", rule)[:180])
+
+
+class ReportedPictureError(ValueError):
+    """A picture error already recorded with a path-free structured report."""
+
+
+class PictureDiagnostics:
+    """Keep resource names in the local log, never in the upload envelope."""
+
+    def __init__(self, stage, message_queue):
+        self.stage = stage
+        self.reports = getattr(message_queue, "reports", None)
+        self.counts = Counter()
+        self.samples = {}
+
+    def __enter__(self):
+        return self
+
+    def record(self, filename, reason, **geometry):
+        log.warning("PictureText %s %s: %s %s", self.stage, reason, filename, geometry)
+        self.counts[reason] += 1
+        self.samples.setdefault(reason, geometry)
+
+    def __exit__(self, *_):
+        if self.counts:
+            log.info("PictureText %s issues: %s", self.stage, dict(self.counts))
+        if self.reports is not None and self.reports.enabled:
+            for reason, count in self.counts.items():
+                # These fields come from code constants and numeric measurements,
+                # not exceptions, scripts, project metadata, or filenames.
+                self.reports.capture(
+                    f"picture-{self.stage}-{reason}", "picture-text",
+                    {"task": "picture-text", "stage": self.stage, "reason": reason,
+                     "geometry": self.samples[reason]},
+                    occurrences=count,
+                )
 
 
 class ErrorReports:
@@ -90,6 +127,8 @@ class ErrorReports:
         self.wake.set()
 
     def exception(self, kind, task, exc, sensitive_values=()):
+        if isinstance(exc, ReportedPictureError):
+            return
         self.capture(
             kind,
             task,
@@ -101,25 +140,28 @@ class ErrorReports:
             sensitive_values=sensitive_values,
         )
 
-    def capture(self, kind, task, evidence, sensitive_values=()):
+    def capture(self, kind, task, evidence, sensitive_values=(), *, occurrences=1):
         if not self.enabled:
             return
         try:
-            self._save(kind, task, evidence, sensitive_values)
+            self._save(kind, task, evidence, sensitive_values, min(1000000, occurrences))
         except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
             log.warning("无法保存错误报告", exc_info=False)
 
-    def _save(self, kind, task, evidence, sensitive_values):
+    def _save(self, kind, task, evidence, sensitive_values, occurrences):
         with self.lock, closing(sqlite3.connect(self.db)) as db, db:
             if not self.enabled:
                 return
             # A new time window retains a fresh sample even for a long-running task.
             now = time.time()
             # Different failures in the same broad category need distinct evidence.
-            fingerprint = uuid.uuid5(uuid.NAMESPACE_OID, json.dumps(issue_signature(kind, evidence))).hex
+            signature = issue_signature(kind, evidence)
+            if kind.startswith("picture-"):
+                signature += (self.build["version"], self.build.get("applicationBuildId", ""))
+            fingerprint = uuid.uuid5(uuid.NAMESPACE_OID, json.dumps(signature)).hex
             bucket = f"{task}:{fingerprint}:{int(now // 600)}"
             db.execute("DELETE FROM reports WHERE window_end<=? AND n=acknowledged", (now,))
-            updated = db.execute("UPDATE reports SET n=min(1000000,n+1) WHERE bucket=?", (bucket,)).rowcount
+            updated = db.execute("UPDATE reports SET n=min(1000000,n+?) WHERE bucket=?", (occurrences, bucket)).rowcount
             if updated or db.execute("SELECT count(*) FROM reports").fetchone()[0] >= MAX_PENDING:
                 return
             secrets = {
@@ -229,7 +271,7 @@ class ErrorReports:
                 }
                 encoded = packed()
             db.execute(
-                "INSERT INTO reports(id,bucket,kind,version,build,evidence,n,window_end) VALUES(?,?,?,?,?,?,1,?)",
+                "INSERT INTO reports(id,bucket,kind,version,build,evidence,n,window_end) VALUES(?,?,?,?,?,?,?,?)",
                 (
                     uuid.uuid4().hex,
                     bucket,
@@ -237,6 +279,7 @@ class ErrorReports:
                     self.build["version"],
                     self.build.get("applicationBuildId", ""),
                     encoded,
+                    occurrences,
                     (int(now // 600) + 1) * 600,
                 ),
             )

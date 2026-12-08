@@ -10,7 +10,9 @@ PICTURE_TYPES = {"dialogue": "图片对白框", "banner": "文字横幅", "compl
 
 
 class PictureLayoutError(ValueError):
-    def __init__(self, region, line, column, message, *, char=None):
+    def __init__(self, region, line, column, message, *, char=None, reason="layout", geometry=None):
+        self.reason = reason
+        self.geometry = geometry or {}
         self.filename, self.line, self.column = region["file"], line, column
         self.picture_id = region.get("picture_id", self.filename)
         position = f"第 {line} 行" + (f"第 {column+1} 字「{char}」" if char is not None else "")
@@ -25,7 +27,9 @@ class PictureLayoutError(ValueError):
         over = "、".join(f"向{side} {amount} px" for side, amount in distances if amount > 0)
         adjustment = f"，基线已移动 {shift:+d} px" if shift else ""
         return cls(region, line, column, f"{part}超出排版范围（{over}，可用 {width}×{height} px{adjustment}）",
-                   char=char)
+                   char=char, reason="out-of-bounds",
+                   geometry={"width": width, "height": height,
+                             "overflow_px": [max(0, amount) for _, amount in distances]})
 
 
 class PictureWidthError(PictureLayoutError):
@@ -35,7 +39,8 @@ class PictureWidthError(PictureLayoutError):
             if window
             else f"译文需要 {needed} 像素，文字区域只有 {limit} 像素"
         )
-        super().__init__(region, line, column, message, char=char)
+        super().__init__(region, line, column, message, char=char, reason="width",
+                         geometry={"needed_px": needed, "limit_px": limit})
 
 
 def editor_settings(folder):
