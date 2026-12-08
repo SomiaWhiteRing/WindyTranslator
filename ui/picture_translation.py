@@ -1144,7 +1144,6 @@ class PictureTranslationDialog(tk.Toplevel):
             key: val
             for key, val in self.texts.items()
             if val != self.model.values[key]
-            or self.model.assets[key]["file"] in widths
             or (key == self.active and key in self.model.conflicts)
         }
         if self.confirmations or edits or widths or self.placements != self.model.placements:

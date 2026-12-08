@@ -368,6 +368,16 @@ class PictureTranslations:
                     rows[entry] = _reuse_translation_result(
                         row, catalog[name][entry]
                     )
+            width_rows_changed = False
+            for key, refs in self.refs.items():
+                filename = self.assets[key]["file"]
+                if filename not in widths:
+                    continue
+                for name, entry in refs:
+                    row = results.get(name, {}).get(entry)
+                    if row is not None and row.get("picture_fit_width") != widths[filename]:
+                        row["picture_fit_width"] = widths[filename]
+                        width_rows_changed = True
             settings = dict(
                 self.settings,
                 result_file=self.output.name,
@@ -400,16 +410,13 @@ class PictureTranslations:
                 raw = path.read_bytes()
                 codec = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf8"
                 changes[path] = _rewrite_picture_blocks(raw.decode(codec), values, additions).encode(codec)
-            for path, document in (
-                [
-                    (self.output, results),
-                    (self.folder / "editor.json", settings),
-                ]
-                if edits or widths
-                else []
-            ):
-                changes[path] = (
-                    json.dumps(document, ensure_ascii=False, indent=4) + "\n"
+            if edits or width_rows_changed:
+                changes[self.output] = (
+                    json.dumps(results, ensure_ascii=False, indent=4) + "\n"
+                ).encode("utf8")
+            if edits or widths:
+                changes[self.folder / "editor.json"] = (
+                    json.dumps(settings, ensure_ascii=False, indent=4) + "\n"
                 ).encode("utf8")
             originals, pending, written = {}, {}, []
             try:
