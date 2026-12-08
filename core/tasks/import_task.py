@@ -21,7 +21,43 @@ def _read_title_file(path):
     return lines[1]
 
 
-def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, failed_previews=None):
+def _commit_import_files(changes, staged):
+    """Publish staged replacements and restore files already published on failure."""
+    backups = {}
+    rollback_dir = staged / "rollback"
+    rollback_dir.mkdir()
+    for index, (target, _) in enumerate(changes):
+        backup = rollback_dir / str(index)
+        if target.exists():
+            shutil.copy2(target, backup)
+            backups[target] = backup
+        else:
+            backups[target] = None
+    applied = []
+    try:
+        for target, replacement in changes:
+            if replacement is None:
+                target.unlink()
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(replacement, target)
+            applied.append(target)
+    except OSError as error:
+        failed = []
+        for target in reversed(applied):
+            try:
+                if backups[target] is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    os.replace(backups[target], target)
+            except OSError as restore_error:
+                failed.append(restore_error)
+        if failed:
+            raise ExceptionGroup("导入写回和回滚均失败", [error, *failed])
+        raise
+
+
+def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, failed_previews=None, ini_temp_path=None):
     lmt_path = Path(game_path) / "RPG_RT.lmt"
     legacy = output_mode == "legacy"
     transcode = str(source_encoding) != str(target_encoding)
@@ -118,26 +154,31 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
         if result[0] == 0:
             if any(path.read_bytes() != content for path, content in originals.items()):
                 raise RuntimeError("导入期间游戏数据被其他程序修改，已停止写回临时导入结果。")
+            changes = []
             if staged_meta.is_file():
-                meta_path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(staged_meta, meta_path)
+                changes.append((meta_path, staged_meta))
             for filename, changed in pictures:
                 staged_picture = rm_picture_text.graphic_path(staging_path, filename)
                 target = rm_picture_text.graphic_path(Path(game_path), filename)
-                if target.read_bytes() != staged_picture.read_bytes():
-                    os.replace(staged_picture, target)
+                if not target.exists() or target.read_bytes() != staged_picture.read_bytes():
+                    changes.append((target, staged_picture))
                 baseline = Path(game_path) / "StringScripts_Origin" / "PictureText"
                 if baseline.is_dir():
                     rendered = baseline / "rendered" / filename
                     if changed:
-                        rendered.parent.mkdir(exist_ok=True, parents=True)
-                        shutil.copyfile(target, rendered)
-                    else:
-                        rendered.unlink(missing_ok=True)
+                        staged_rendered = staging_path / "rendered" / filename
+                        staged_rendered.parent.mkdir(exist_ok=True, parents=True)
+                        shutil.copyfile(staged_picture, staged_rendered)
+                        changes.append((rendered, staged_rendered))
+                    elif rendered.is_file():
+                        changes.append((rendered, None))
             for path, original_content in originals.items():
                 staged_file = staging_path / path.name
                 if staged_file.read_bytes() != original_content:
-                    os.replace(staged_file, path)
+                    changes.append((path, staged_file))
+            if ini_temp_path is not None:
+                changes.append((Path(game_path) / "RPG_RT.ini", ini_temp_path))
+            _commit_import_files(changes, staging_path)
         return result
 
 
@@ -249,13 +290,11 @@ def run_import(game_path, source_encoding, target_encoding, message_queue, outpu
         failures = {}
         return_code, stdout, stderr = _import_game_data(
             game_path, source_encoding, target_encoding, message_queue, output_mode, font_language,
-            failed_previews=failures)
+            failed_previews=failures, ini_temp_path=ini_temp_path)
 
 
         if return_code == 0:
-            if ini_temp_path is not None:
-                os.replace(ini_temp_path, ini_path)
-                ini_temp_path = None
+            ini_temp_path = None
             from core.tasks.picture_preview_cache import record_import_issues
             record_import_issues(Path(game_path), target_encoding, font_language, failures)
             message_queue.put(("log", ("success", "RPGRewriter 导入命令成功完成。")))
