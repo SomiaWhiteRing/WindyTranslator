@@ -112,7 +112,7 @@ def load_paused_entries(path, translated):
             meta = sources.get(name, {}).get(key)
             if meta is None or _already_saved(translated, name, key, meta):
                 continue
-            result = {k: meta[k] for k in ("wolf_codes", "wolf_export_schema") if k in meta}
+            result = {k: meta[k] for k in ("wolf_codes", "wolf_export_schema", "picture_id", "picture_type") if k in meta}
             result.update(original_marker=meta.get("original_marker", "UnknownMarker"), speaker_id=meta.get("speaker_id"))
             draft = failure.get("draft")
             if not isinstance(draft, str) or not draft.strip() or re.search(r"\[\[(?:C_*\d+|W\d+:[0-9a-f]+)\]\]", draft):

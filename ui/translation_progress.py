@@ -6,6 +6,16 @@ from tkinter import ttk
 
 from core.tasks.supplement import TYPES
 from core.tasks.translation_progress import ProgressProject
+from core.engines.picture_blocks import PICTURE_TYPES
+
+
+def picture_type_filter(parent, changed, *, include_text=False, initial="picture"):
+    choices = {"all": "全部文本"} if include_text else {}
+    choices.update({"picture": "全部图片", **PICTURE_TYPES})
+    box = ttk.Combobox(parent, values=list(choices.values()), state="readonly", width=10)
+    box.set(choices[initial])
+    box.bind("<<ComboboxSelected>>", lambda _: changed(tuple(choices)[box.current()]))
+    return box
 
 
 def search_box(parent, hint, changed):
@@ -56,10 +66,14 @@ class TranslationProgress(ttk.Frame):
         self.app = app
         self.enabled = True
         self.project = self.editor = None
+        self.picture_focus = None
+        self.picture_warnings = (None, {})
+        self.picture_editor = None
         self.path = ""
         self.generation = 0
         self.loading = None
         self.selected, self.drafts = set(), {}
+        self.subtype = "all"
         self.visible, self.stats, self.index = [], {}, {}
         self.focus_index = 0
         self.fault = ""
@@ -78,12 +92,18 @@ class TranslationProgress(ttk.Frame):
                                         command=lambda: self.app.start_task("configure_deepseek"))
         entry, self.query = search_box(bar, "查找文件、地图名、原文或译文……", self.filter)
         entry.grid(row=0, column=0, sticky="nsew")
+        self.type_box = picture_type_filter(bar, self.change_type, include_text=True, initial="all")
+        self.type_box.grid(row=0,column=1,padx=(5,0))
+        self.type_box.grid_remove()
         self.extract = ttk.Button(bar, text="补充提取…", padding=(5, 0), command=self.choose_types)
-        self.extract.grid(row=0, column=1, padx=5, sticky="ns")
+        self.extract.grid(row=0, column=2, padx=5, sticky="ns")
         self.submit = ttk.Button(bar, text="提交翻译", padding=(5, 0), command=self.submit_files)
-        self.submit.grid(row=0, column=2, sticky="ns")
+        self.submit.grid(row=0, column=3, sticky="ns")
+        self.pictures = ttk.Button(bar, text="图片翻译", padding=(5,0), command=self.open_pictures)
+        self.pictures.grid(row=0,column=4,padx=(5,0),sticky="ns")
         bind_tooltip(self.extract, "补充未导出的文本")
         bind_tooltip(self.submit, "将选中的条目提交翻译")
+        bind_tooltip(self.pictures, "翻译由文本构成的图片")
         header = ttk.Frame(self, height=26)
         header.grid(row=1, column=0, sticky="ew")
         self.all_var = tk.IntVar(self)
@@ -124,6 +144,8 @@ class TranslationProgress(ttk.Frame):
         generation = self.generation
         if path != self.path:
             self.path = path
+            self.subtype = "all"
+            self.type_box.current(0)
             self.last_request = None
             self.show_fault(path, "")
             self.selected.clear()
@@ -173,14 +195,32 @@ class TranslationProgress(ttk.Frame):
         threading.Thread(target=worker, daemon=True).start()
         self.after(30, ready)
 
+    def change_type(self, subtype):
+        self.subtype = subtype
+        self.selected.clear()
+        self.table.yview_moveto(0)
+        self.recount()
+
     def recount(self):
-        self.stats, self.index = {}, {}
+        self.stats, self.index, self.pairs = {}, {}, {}
         p = self.project
+        if p and p.has_picture_entries:
+            self.type_box.grid()
+        else:
+            self.type_box.grid_remove()
+            self.subtype = "all"
+            self.type_box.current(0)
         for name, pairs in (p.groups.items() if p else ()):
+            if self.subtype != "all":
+                pairs = [(f,k) for f,k in pairs if p.source[f][k].get("picture_id")
+                         and (self.subtype == "picture" or p.source[f][k].get("picture_type") == self.subtype)]
+            if not pairs:
+                continue
+            self.pairs[name] = pairs
             states = [p.state(pair) for pair in pairs]
             self.stats[name] = (states.count("done"), states.count("issue"), len(pairs),
-                                any(state == "new" and pair not in self.drafts for state, pair in zip(states, pairs)))
-            self.index[name] = "\n".join([name, p.labels[name], *(f"{f}\n{k}\n{p.translation((f,k))}"
+                                any(state == "new" and p.owner(pair) not in self.drafts for state, pair in zip(states, pairs)))
+            self.index[name] = "\n".join([name, p.labels[name], *(f"{f}\n{p.original((f,k))}\n{p.translation((f,k))}"
                                          for f, k in pairs)]).casefold()
         self.selected.intersection_update(k for k, (d, _, n, _) in self.stats.items() if d < n)
         self.filter()
@@ -195,7 +235,13 @@ class TranslationProgress(ttk.Frame):
     def controls(self):
         eligible = {k for k in self.visible if self.stats[k][0] < self.stats[k][2]}
         chosen = eligible & self.selected
-        self.count.configure(text=f"已选 {len(chosen)} 个文件")
+        count = f"已选 {len(chosen)} 个文件"
+        if self.subtype != "all" and self.project and self.project.picture_files:
+            files = self.project.picture_files
+            images = {files[ident] for group in self.visible for f,k in self.pairs[group]
+                      if (ident := self.project.source[f][k].get("picture_id")) in files}
+            count = f"{len(images)}张图片 · {count}"
+        self.count.configure(text=count)
         self.all_var.set(int(bool(eligible and eligible == chosen)))
         self.all.state(["alternate" if chosen and chosen != eligible else "!alternate",
                         "!disabled" if eligible and self.enabled else "disabled"])
@@ -203,6 +249,7 @@ class TranslationProgress(ttk.Frame):
                            else "disabled"])
         self.extract.state(["!disabled" if self.enabled and self.fault != "busy" and self.project
                             and self.project.missing else "disabled"])
+        self.pictures.state(["!disabled" if self.enabled and self.project and self.project.has_pictures else "disabled"])
         self.recover.state(["!disabled" if self.enabled else "disabled"])
         self.draw()
 
@@ -279,6 +326,22 @@ class TranslationProgress(ttk.Frame):
             self.selected.update(eligible)
         self.controls()
 
+    def open_pictures(self):
+        if not self.enabled or not self.project or not self.project.has_pictures:
+            return
+        if self.picture_editor and self.picture_editor.winfo_exists():
+            self.picture_editor.lift()
+            return
+        from core.config import target_language_code
+        from .picture_translation import PictureTranslationDialog
+        focus = self.picture_focus[1] if self.picture_focus and self.picture_focus[0] == self.path else None
+        path, warnings = self.picture_warnings
+        self.picture_editor = PictureTranslationDialog(self, self.app.get_output_profile(self.path)["target_encoding"],
+            target_language_code(self.app.config.get("translate_config", {})), focus,
+            subtype=self.subtype if self.subtype in PICTURE_TYPES else "picture",
+            import_warnings=warnings if path == self.path else None)
+        self.picture_focus = None
+
     def open_file(self, index):
         if self.editor and self.editor.winfo_exists():
             self.editor.lift()
@@ -288,13 +351,14 @@ class TranslationProgress(ttk.Frame):
             self.editor = TranslationPairs(self, self.visible[index])
 
     def submit_files(self):
-        pairs = (p for k in self.visible if k in self.selected for p in self.project.groups[k]
-                 if self.project.state(p) == "new" and p not in self.drafts)
+        pairs = (p for k in self.visible if k in self.selected for p in self.pairs[k]
+                 if self.project.state(p) == "new" and self.project.owner(p) not in self.drafts)
         self.translate(pairs)
 
     def translate(self, pairs, retry=False):
         selected = defaultdict(set)
-        for name, key in pairs:
+        for pair in pairs:
+            name, key = self.project.owner(pair)
             selected[name].add(key)
         if selected and self.enabled and not self.fault and self.path == self.app.get_game_path():
             self.last_request = (selected, retry)

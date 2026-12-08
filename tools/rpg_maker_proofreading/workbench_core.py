@@ -264,6 +264,18 @@ def parse_string_script_text(text: str) -> list[ParsedOccurrence]:
         inst = counts[marker]
         current_speaker = speaker if marker == "Message" else "SYSTEM"
         i += 1
+        if marker == "PictureText":
+            # This tool can be run standalone, outside the WindyTranslator package.
+            header = re.fullmatch(r"#PictureText# ([1-9][0-9]*) ([A-Za-z0-9_-]+)", stripped)
+            if not header:
+                raise QAError(f"无效的 PictureText 块头：{stripped}")
+            end = i + int(header[1]) + 1
+            if end > len(lines) or lines[end - 1].rstrip("\r\n") != "##":
+                raise QAError("PictureText 正文行数与块头不一致")
+            body = "\n".join(line.rstrip("\r\n") for line in lines[i:end - 1])
+            results.append(ParsedOccurrence(marker, "NARRATION", body, i, end - 1, f"{marker}:{inst}:1", "multiline"))
+            i = end
+            continue
         if marker in MULTILINE_MARKERS or marker.startswith("PluginCommand_"):
             start = i; block: list[str] = []
             while i < len(lines) and lines[i].strip() != "##":
@@ -626,7 +638,14 @@ def apply_translation_updates(updates: Mapping[str, tuple[DataRecord, str]], log
                 _, locator, _kind = rec.update_ref; occ = occs.get(locator)
                 if occ is None: raise QAError(f"TXT 找不到条目：{path} / {locator}")
                 if occ.text != rec.translated: raise QAError(f"TXT 在扫描后已改变：{path} / {locator}")
-                replacements.append((occ.start_line, occ.end_line, _format_occurrence(lines, occ, proposed))); count += 1
+                if occ.marker == "PictureText":
+                    body = normalize_newlines(proposed).split("\n")
+                    identifier = lines[occ.start_line - 1].split()[2]
+                    replacement = [f"#PictureText# {len(body)} {identifier}\n", *(s + "\n" for s in body)]
+                    replacements.append((occ.start_line - 1, occ.end_line, replacement))
+                else:
+                    replacements.append((occ.start_line, occ.end_line, _format_occurrence(lines, occ, proposed)))
+                count += 1
             for start, end, repl in sorted(replacements, reverse=True): lines[start:end] = repl
             temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
             write_text_file(temp, "".join(lines), codec, bom, newline); os.replace(temp, path)

@@ -142,7 +142,7 @@ def parse_records(content, expected_ids, *, source_lines=None):
     position = start.end()
     records, record_errors, seen = {}, {}, set()
     payload_field = "lines" if source_lines is not None else "text"
-    allowed_fields = {"id", payload_field, "type", "speaker", "line_count", "control_edges"}
+    allowed_fields = {"id", payload_field, "type", "speaker", "line_count", "control_edges", "max_width_px", "font_size_px"}
     error = ""
     while True:
         tail = text[position:].lstrip()
@@ -308,7 +308,11 @@ def build_messages(items, transports, context, characters, entities, config, fee
     chars = [entry for entry in characters if entry.get("原文") in names]
     things = [entry for entry in entities if entry.get("原文") and entry["原文"].lower() in source]
     rows = [{"id": i + 1, "text": transport.text, "type": item.get("original_marker"), "speaker": item.get("speaker_id")} for i, (item, transport) in enumerate(zip(items, transports))]
-    for row, transport in zip(rows, transports):
+    for row, transport, item in zip(rows, transports, items):
+        if "max_width_px" in item:
+            row["max_width_px"] = item["max_width_px"]
+            if "font_size_px" in item:
+                row["font_size_px"] = item["font_size_px"]
         if "\n" in row["text"]:
             row["line_count"] = row["text"].count("\n") + 1
         edges = transport.edge_constraints()
@@ -330,6 +334,8 @@ def build_messages(items, transports, context, characters, entities, config, fee
     def render(template):
         return re.sub(field_pattern, lambda match: values[match[1]], template)
     system = render(config.get("system_prompt", DEFAULT_SYSTEM_PROMPT))
+    if any("max_width_px" in row for row in rows):
+        system += "\n图片条目的 max_width_px 是每行可用像素宽度。请在此范围内简洁翻译，中文全角字通常占 font_size_px 像素（缺省 12），半角通常占其一半；控制标记原样保留。"
     if source_lines is not None:
         system += ('\n本次按行重译同一条文本。先通读 lines 数组，再按原行顺序翻译。'
                    '本次输出格式为 {"translations":[{"id":1,"lines":["第一行译文","第二行译文"]}]}。'

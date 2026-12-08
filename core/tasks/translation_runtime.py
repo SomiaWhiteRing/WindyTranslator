@@ -3,6 +3,7 @@ from collections import Counter, deque
 import json
 import hashlib
 import logging
+import re
 import os
 import threading
 import time
@@ -149,6 +150,14 @@ class TranslationSession:
 def validate_item(item, transport, raw, config, wolf_mappings=(), trace=None):
     # Import lazily: these helpers are also used by legacy line translation.
     from core.tasks.translate import _restore_wolf_transport_masks
+    source = item["text_to_translate"]
+    picture = item.get("original_marker") == "PictureText"
+    if picture:
+        # Clean the response while literal half/full spaces are still protected.
+        literals = transport.protected.placeholder_map
+        layout_tags = {tag for tag, group in transport.groups
+                       if all(literals[placeholder].isspace() for placeholder in group)}
+        raw = text_processing.clean_translation_echo(raw, source, layout_tags=layout_tags)
     ok, restored, reason = transport.restore(raw)
     if ok:
         ok, restored, reason = _restore_wolf_transport_masks(restored, wolf_mappings)
@@ -156,14 +165,14 @@ def validate_item(item, transport, raw, config, wolf_mappings=(), trace=None):
         trace["restored"] = restored
     if not ok:
         return None, reason
-    source = item["text_to_translate"]
     if source.strip() and not restored.strip():
         return None, "译文为空"
+    process_quotes = not config.get("_fragment_mode", False)
     repaired = text_processing.repair_translation_format(source, restored)
-    processed = text_processing.post_process_translation(
-        repaired, source,
-        process_quotes=not config.get("_fragment_mode", False),
-    )
+    if picture:
+        processed = text_processing.repair_translation_quotes(repaired, source) if process_quotes else repaired
+    else:
+        processed = text_processing.post_process_translation(repaired, source, process_quotes=process_quotes)
     # Post-processing historically strips final empty lines. Restore only empty
     # suffix lines explicitly present in the source; never invent text.
     trailing = len(source) - len(source.rstrip("\n"))
@@ -171,7 +180,8 @@ def validate_item(item, transport, raw, config, wolf_mappings=(), trace=None):
         missing = source.count("\n") - processed.count("\n")
         if missing <= trailing:
             processed += "\n" * missing
-    processed = control_tokens.restore_structural_line_end_padding(source, processed)
+    if not picture:
+        processed = control_tokens.restore_structural_line_end_padding(source, processed)
     if trace is not None:
         trace.update(repaired=repaired, processed=processed)
     if source.count("\n") != processed.count("\n"):
@@ -211,6 +221,8 @@ def translate_batch(items, context, characters, entities, client, config, file_n
     reasoning_exhaustions = Counter()
     failures = {}
     line_retry_keys = set()
+    width_retries = Counter()
+    max_width_retries = max(0, int(config.get("max_retries", 1)))
     review_drafts = {}
     reports = config.get("_error_reports")
     history = deque(maxlen=8)
@@ -286,10 +298,12 @@ def translate_batch(items, context, characters, entities, client, config, file_n
             source = item["text_to_translate"]
             masked, mapping = _mask_wolf_transport(source, config.get("_optional_wolf_transport_tags", ())) if config.get("_mask_wolf_transport") else (source, ())
             literals = _protected_literals_for_text(source, config.get("_protected_literals") or ())
+            if item.get("original_marker") == "PictureText":
+                literals = [*literals, *re.findall(r"[ 　]+", source)]
             transports.append(protocol.encode(masked, config.get("_control_code_profile"), literals))
             mappings.append(mapping)
-        feedback = [{"id": i + 1, **failures[item["original_json_key"]]}
-                    for i, item in enumerate(pending) if item["original_json_key"] in failures] if retry_failed_only else []
+        feedback = [{"id": i + 1, **failures[key]} for i, key in enumerate(batch_key)
+                    if key in failures and (retry_failed_only or width_retries[key])]
         source_lines = None
         if len(pending) == 1 and batch_key[0] in line_retry_keys:
             source_lines = transports[0].text.split("\n")
@@ -389,6 +403,25 @@ def translate_batch(items, context, characters, entities, client, config, file_n
                                        speaker=item.get("speaker_id"), transport=transports[i].text,
                                        raw=raw, reason=reason))
                 remainder.append(item)
+        bounds = config.get("_picture_bounds")
+        retry_width = False
+        if bounds and not config.get("_fragment_mode"):
+            fields = [(number, item) for number, item in enumerate(pending, 1)
+                      if "max_width_px" in item and item["original_json_key"] in successes]
+            layout_issues = bounds.problems([
+                (item["picture_id"], successes[item["original_json_key"]]["text"]) for _, item in fields
+            ])
+            for number, item in fields:
+                key = item["original_json_key"]
+                reason = layout_issues.get(item["picture_id"])
+                # Keep the last valid draft for the importer when its retries are exhausted.
+                if reason and width_retries[key] < max_width_retries:
+                    width_retries[key] += 1
+                    retry_width = True
+                    failures[key] = {"reason": reason, "previous_translation": records[number]}
+                    issues[number] = reason
+                    del successes[key]
+                    queue.append([item])
         if traces:
             failed_requests += 1
             history.append(dict(request=request_number, started=started, durationMs=round((time.time()-started)*1000),
@@ -398,7 +431,7 @@ def translate_batch(items, context, characters, entities, client, config, file_n
         # Normal mode accepts a batch together; the experimental mode commits
         # its successful subset before sending only the failed items again.
         # On shutdown retain valid in-flight results even if their batch is incomplete.
-        accepted = successes if retry_failed_only or not remainder or session.stop.is_set() else {}
+        accepted = successes if retry_failed_only or retry_width or not remainder or session.stop.is_set() else {}
         session.record(response, request_number, file_name, len(pending), len(accepted), issues, pending, stream=kwargs["stream"])
         completed.update(accepted)
         if accepted and checkpoint:
@@ -419,7 +452,7 @@ def translate_batch(items, context, characters, entities, client, config, file_n
         if not remainder:
             continue
         max_retries = max(0, int(config.get("max_retries", 1)))
-        if retry_failed_only:
+        if retry_failed_only or retry_width:
             exhausted = [item for item in remainder if attempts[item["original_json_key"]] >= max(2, max_retries + 2)]
             retry_items = remainder
         else:

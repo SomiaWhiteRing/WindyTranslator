@@ -4,6 +4,9 @@ import os
 import re
 import shutil
 import tempfile
+from core.engines import picture_blocks
+from contextlib import ExitStack
+from itertools import chain
 from collections import defaultdict
 from pathlib import Path
 
@@ -38,7 +41,13 @@ def fields(name, text):
     lines = text.splitlines()
     anchor = header = ""
     block = False
+    skip_to = 0
     for i, line in enumerate(lines[:-1]):
+        if i < skip_to:
+            continue
+        if not block and line.startswith("#PictureText# "):
+            _, _, skip_to = picture_blocks.read_block(lines, i)
+            continue
         if block:
             block = line != "##"
             continue
@@ -53,7 +62,7 @@ def fields(name, text):
             yield kind, anchor, header, tag[1], lines[i + 1].strip(), i
 
 
-def inventory(game, works_dir, encoding, *, rebuild=False):
+def inventory(game, works_dir, encoding, *, rebuild=False, scripts=None, export_scope=None):
     game = Path(game).resolve()
     origin = game / "StringScripts_Origin"
     if not origin.is_dir() or not (game / "RPG_RT.lmt").is_file():
@@ -66,29 +75,37 @@ def inventory(game, works_dir, encoding, *, rebuild=False):
             return cached
     encoding = easyrpg.resolve_game_encoding(str(game), encoding)
     result = {"origin": identity, "missing": {}, "maps": {}}
-    with tempfile.TemporaryDirectory(prefix="windy-extract-") as tmp:
-        stage = Path(tmp)
-        for item in game.iterdir():
-            if item.suffix.lower() in (".ldb", ".lmt", ".lmu") and item.is_file():
-                shutil.copyfile(item, stage / item.name)
-        code, _, error = rpgrewriter.export_text_command(
-            str(stage / "RPG_RT.lmt"), encoding, dict.fromkeys(TYPES, True))
-        if code:
-            raise OSError(error or f"RPGRewriter 导出失败 ({code})")
-        scripts = stage / "StringScripts"
+    with ExitStack() as stack:
+        if scripts is None:
+            stage = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="windy-extract-")))
+            for item in game.iterdir():
+                if item.suffix.lower() in (".ldb", ".lmt", ".lmu") and item.is_file():
+                    shutil.copyfile(item, stage / item.name)
+            code, _, error = rpgrewriter.export_text_command(
+                str(stage / "RPG_RT.lmt"), encoding, dict.fromkeys(TYPES, True))
+            if code:
+                raise OSError(error or f"RPGRewriter 导出失败 ({code})")
+            scripts = stage / "StringScripts"
+            documents = ((p.relative_to(scripts), p.read_text(encoding="utf-8-sig"))
+                         for p in scripts.rglob("*.txt"))
+        else:
+            documents = ((Path(name), text) for name, text in
+                         json.loads((scripts / "inventory.json").read_text("utf-8-sig")).items())
         ini = game / "RPG_RT.ini"
         if ini.is_file():
             title = rpg_rt_ini.get_game_title(rpg_rt_ini.read_ini(ini, encoding)[0])
             if title:
-                (scripts / "title.txt").write_text(f"#GameTitle#\n{title}\n", encoding="utf-8")
-        for candidate in scripts.rglob("*.txt"):
-            name = candidate.relative_to(scripts)
-            records = list(fields(name, candidate.read_text(encoding="utf-8-sig")))
+                documents = chain(documents, [(Path("title.txt"), f"#GameTitle#\n{title}\n")])
+        for name, text in documents:
+            records = list(fields(name, text))
             if not records:
                 continue
             old = origin / name
-            present = {(anchor, tag) for _, anchor, _, tag, value, _ in
-                       fields(name, old.read_text(encoding="utf-8-sig")) if value} if old.is_file() else set()
+            present = set()
+            kind = records[0][0]
+            if (export_scope is None or export_scope.get(kind, kind == "game_title")) and old.is_file():
+                present = {(anchor, tag) for _, anchor, _, tag, value, _ in
+                           fields(name, old.read_text(encoding="utf-8-sig")) if value}
             for kind, anchor, header, tag, value, _ in records:
                 if not value:
                     continue

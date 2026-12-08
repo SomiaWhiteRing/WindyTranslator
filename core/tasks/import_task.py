@@ -1,6 +1,8 @@
 # core/tasks/import_task.py
+from collections import defaultdict
 import os
 import logging
+import json
 import shutil
 import tempfile
 from pathlib import Path
@@ -19,19 +21,24 @@ def _read_title_file(path):
     return lines[1]
 
 
-def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None):
+def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, failed_previews=None):
     lmt_path = Path(game_path) / "RPG_RT.lmt"
     legacy = output_mode == "legacy"
     transcode = str(source_encoding) != str(target_encoding)
+    from core.engines import rm_picture_text
     from core.tasks.json_creation import _extract_strings_from_file
     from core.tasks.json_release import _apply_translations_to_file
 
     scripts_path = Path(game_path) / "StringScripts"
     characters = {" ", "\\"}  # Half-space and escaped backslash.
     replacements = {}
+    picture_texts = defaultdict(list)
     for path in scripts_path.rglob("*.txt"):
         changes = {}
-        for original in _extract_strings_from_file(str(path)):
+        for original, row in _extract_strings_from_file(str(path)).items():
+            if "picture_id" in row:
+                picture_texts[row["picture_id"]].append(row["text_to_translate"])
+                continue
             compatible = text_processing.apply_gbk_compatibility(original) if legacy else original
             characters.update(compatible)
             if compatible != original:
@@ -43,6 +50,30 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
     # 不临时搬走用户的脚本目录，也不将兼容化文本写回原 TXT/JSON。
     with tempfile.TemporaryDirectory(prefix=".windy-import-", dir=game_path) as temporary_dir:
         staging_path = Path(temporary_dir)
+        errors = {}
+        def warn_overflow(error):
+            errors[error.filename] = (error.picture_id, error.line, error.column, str(error))
+            log.warning("跳过图片：%s", error)
+            message_queue.put(("picture_overflow", (error.picture_id, str(error))))
+
+        pictures = rm_picture_text.stage_pictures(
+            scripts_path, picture_texts, staging_path, target_encoding, font_language,
+            on_overflow=warn_overflow,
+        )
+        if errors and failed_previews is not None:
+            folder = scripts_path / "PictureText"
+            layout = json.loads((folder / "layout.json").read_text("utf8"))["assets"]
+            from core.engines.picture_blocks import editor_settings
+            fitted = set(editor_settings(folder).get("fit_width", ()))
+            placements = rm_picture_text.load_placements(folder)
+            inputs = {name: {} for name in errors}
+            for key, region in layout.items():
+                name = region["file"]
+                if name in inputs and key in picture_texts:
+                    inputs[name][key] = next((s for s in picture_texts[key] if s != region["text"]), region["text"])
+            for name, texts in inputs.items():
+                failed_previews[name] = (texts, name in fitted,
+                                         {k: placements[k] for k in texts if k in placements}, [errors[name]])
         originals = {
             path: path.read_bytes()
             for path in Path(game_path).iterdir()
@@ -55,7 +86,8 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             if sidecar.is_file():
                 shutil.copy2(sidecar, staging_path / sidecar.name)
         staged_scripts = staging_path / "StringScripts"
-        shutil.copytree(scripts_path, staged_scripts)
+        shutil.copytree(scripts_path, staged_scripts,
+                        ignore=lambda directory,names: ("PictureText",) if Path(directory) == scripts_path else ())
         for relative_path, changes in replacements.items():
             _apply_translations_to_file(str(staged_scripts / relative_path), changes)
 
@@ -89,6 +121,19 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             if staged_meta.is_file():
                 meta_path.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(staged_meta, meta_path)
+            for filename, changed in pictures:
+                staged_picture = rm_picture_text.graphic_path(staging_path, filename)
+                target = rm_picture_text.graphic_path(Path(game_path), filename)
+                if target.read_bytes() != staged_picture.read_bytes():
+                    os.replace(staged_picture, target)
+                baseline = Path(game_path) / "StringScripts_Origin" / "PictureText"
+                if baseline.is_dir():
+                    rendered = baseline / "rendered" / filename
+                    if changed:
+                        rendered.parent.mkdir(exist_ok=True, parents=True)
+                        shutil.copyfile(target, rendered)
+                    else:
+                        rendered.unlink(missing_ok=True)
             for path, original_content in originals.items():
                 staged_file = staging_path / path.name
                 if staged_file.read_bytes() != original_content:
@@ -201,12 +246,18 @@ def run_import(game_path, source_encoding, target_encoding, message_queue, outpu
             ini_temp_path.write_bytes(ini_bytes)
 
         # 执行导入命令
-        return_code, stdout, stderr = _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language)
+        failures = {}
+        return_code, stdout, stderr = _import_game_data(
+            game_path, source_encoding, target_encoding, message_queue, output_mode, font_language,
+            failed_previews=failures)
+
 
         if return_code == 0:
             if ini_temp_path is not None:
                 os.replace(ini_temp_path, ini_path)
                 ini_temp_path = None
+            from core.tasks.picture_preview_cache import record_import_issues
+            record_import_issues(Path(game_path), target_encoding, font_language, failures)
             message_queue.put(("log", ("success", "RPGRewriter 导入命令成功完成。")))
             message_queue.put(("success", "文本已从 StringScripts 文件夹导入到游戏中。"))
             message_queue.put(("status", "文本导入完成"))

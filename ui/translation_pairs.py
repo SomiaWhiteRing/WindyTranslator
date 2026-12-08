@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from .translation_progress import search_box
+from core.engines.picture_blocks import PICTURE_TYPES
 
 
 class TranslationPairs(tk.Toplevel):
@@ -48,7 +49,7 @@ class TranslationPairs(tk.Toplevel):
         self.count.pack(side="left")
         self.retry = ttk.Button(self.batch, text="重试所选", command=lambda: self.retry_pairs(self.chosen()))
         self.retry.pack(side="right")
-        self.keep = ttk.Button(self.batch, text="保留所选原文", command=lambda: self.save({p:p[1] for p in self.chosen()}))
+        self.keep = ttk.Button(self.batch, text="保留所选原文", command=lambda: self.save({p:self.project.original(p) for p in self.chosen()}))
         self.keep.pack(side="right", padx=4)
         self.refresh()
 
@@ -68,15 +69,17 @@ class TranslationPairs(tk.Toplevel):
         self.boxes.clear()
         self.rows, self.offsets = [], [0]
         query = self.query.get().strip().casefold()
-        for pair in p.groups.get(self.group, ()):
+        for pair in self.panel.pairs.get(self.group, ()):
             name, key = pair
-            if self.only.get() and p.state(pair) == "done" and pair not in self.panel.drafts:
+            owner = p.owner(pair)
+            if self.only.get() and p.state(pair) == "done" and owner not in self.panel.drafts:
                 continue
-            value = self.panel.drafts.get(pair, p.translation(pair))
-            if query and query not in f"{name}\n{key}\n{value}\n{p.reason(pair)}".casefold():
+            value = self.panel.drafts.get(owner, p.translation(pair))
+            original = p.original(pair)
+            if query and query not in f"{name}\n{original}\n{value}\n{p.reason(pair)}".casefold():
                 continue
             self.rows.append(pair)
-            lines = max(key.count("\n"), value.count("\n")) + 1
+            lines = max(original.count("\n"), value.count("\n")) + 1
             height = 93 + min(7, lines)*20 + (31 if p.state(pair) == "issue" else 0)
             self.offsets.append(self.offsets[-1] + height + (100 if pair in self.expanded else 0))
         self.sheet.configure(scrollregion=(0, 0, 1, self.offsets[-1]))
@@ -102,7 +105,7 @@ class TranslationPairs(tk.Toplevel):
             self.batch.pack_forget()
 
     def can_retry(self, pair):
-        return not self.panel.fault and pair not in self.panel.drafts and "拒绝" not in str(self.project.reason(pair))
+        return not self.panel.fault and self.project.owner(pair) not in self.panel.drafts and "拒绝" not in str(self.project.reason(pair))
 
     def toggle_all(self):
         self.marked = set() if self.marked == self.eligible else self.eligible.copy()
@@ -120,7 +123,7 @@ class TranslationPairs(tk.Toplevel):
             self.panel.app.log_message(str(error), "error")
             return
         for pair in edits:
-            self.panel.drafts.pop(pair, None)
+            self.panel.drafts.pop(self.project.owner(pair), None)
         self.panel.recount()
         self.refresh()
 
@@ -147,6 +150,7 @@ class TranslationPairs(tk.Toplevel):
     def make_row(self, pair):
         p = self.project
         name, key = pair
+        owner = p.owner(pair)
         frame = ttk.Frame(self.sheet, padding=(5, 4), relief="groove", borderwidth=1)
         frame.columnconfigure(1, weight=4, uniform="pair")
         frame.columnconfigure(2, weight=5, uniform="pair")
@@ -163,16 +167,19 @@ class TranslationPairs(tk.Toplevel):
             ttk.Checkbutton(frame, variable=var, command=mark).grid(row=0, column=0)
         else:
             frame.grid_columnconfigure(0, minsize=25)
-        ttk.Label(frame, text=f'{name}　{p.source[name][key].get("original_marker","")}').grid(row=0, column=1, sticky="w")
+        row = p.source[name][key]
+        kind = PICTURE_TYPES.get(row.get("picture_type"), row.get("original_marker",""))
+        ttk.Label(frame, text=f'{name}　{kind}').grid(row=0, column=1, sticky="w")
         source = tk.Text(frame, wrap="word", width=1, height=1, borderwidth=0, takefocus=False)
         source.grid(row=1, column=1, sticky="nsew", padx=(0,6))
-        source.insert("1.0", key.replace(" ", "·").replace("　", "□") if self.spaces.get() else key)
+        original = p.original(pair)
+        source.insert("1.0", original.replace(" ", "·").replace("　", "□") if self.spaces.get() else original)
         source.configure(state="disabled")
         box = tk.Text(frame, wrap="word", height=1, width=1, undo=True)
         box.grid(row=1, column=2, sticky="nsew")
         self.boxes[pair] = box
         base = p.translation(pair)
-        box.insert("1.0", self.panel.drafts.get(pair, base))
+        box.insert("1.0", self.panel.drafts.get(owner, base))
         box.edit_modified(False)
         actions = ttk.Frame(frame)
         actions.grid(row=3, column=1, columnspan=2, sticky="ew", pady=2)
@@ -180,7 +187,7 @@ class TranslationPairs(tk.Toplevel):
         status.pack(side="left")
         save = ttk.Button(actions, text="保存", width=6, command=lambda: self.save({pair:box.get("1.0","end-1c")}))
         undo = ttk.Button(actions, text="撤销修改", width=9,
-                          command=lambda: (self.panel.drafts.pop(pair,None), self.panel.recount(), self.refresh()))
+                          command=lambda: (self.panel.drafts.pop(owner,None), self.panel.recount(), self.refresh()))
         save.pack(side="right")
         undo.pack(side="right")
         retry = None
@@ -189,7 +196,7 @@ class TranslationPairs(tk.Toplevel):
             reason = ttk.Label(frame, text=p.reason(pair), foreground="#83502c")
             reason.grid(row=2, column=1, columnspan=2, sticky="ew")
             for label, callback in [("上下文和尝试记录", lambda: self.show_details(pair, frame)),
-                                    ("保留原文", lambda: self.save({pair:key})),
+                                    ("保留原文", lambda: self.save({pair:original})),
                                     ("重试本条", lambda: self.retry_pairs([pair]))]:
                 button = ttk.Button(actions, text=label, command=callback)
                 button.pack(side="right", padx=2)
@@ -202,14 +209,19 @@ class TranslationPairs(tk.Toplevel):
                 return
             value = box.get("1.0", "end-1c")
             dirty = value != base
-            had_draft = pair in self.panel.drafts
+            had_draft = owner in self.panel.drafts
             if dirty:
-                self.panel.drafts[pair] = value
+                self.panel.drafts[owner] = value
             else:
-                self.panel.drafts.pop(pair, None)
+                self.panel.drafts.pop(owner, None)
             box.edit_modified(False)
+            if _ is not None and p.source[name][key].get("picture_id"):
+                for other, peer in self.boxes.items():
+                    if other != pair and p.owner(other) == owner and peer.get("1.0","end-1c") != value:
+                        peer.delete("1.0","end")
+                        peer.insert("1.0",value)
             problem = p.validate(pair, value) if dirty or state == "issue" else ""
-            manual = p.results.get(name, {}).get(key, {}).get("manual")
+            manual = p.results.get(owner[0], {}).get(owner[1], {}).get("manual")
             label = "未保存" if dirty else {"new":"未译", "issue":"待修正", "done":"手动已保存" if manual else "已译"}[state]
             if (dirty or state == "issue") and re.search(r"[ぁ-ゖァ-ヺ]", value):
                 label += "　含日语假名，请核对后保存。"
@@ -268,8 +280,8 @@ class TranslationPairs(tk.Toplevel):
         keys = list(self.project.source[name])
         j = keys.index(key)
         previous = keys[j-1] if j else ""
-        content = "\n".join(filter(None, [previous, self.project.translation((name, previous)),
-                              *self.attempts.get(pair, [str(self.project.reason(pair))])]))
+        content = "\n".join(filter(None, [self.project.original((name, previous)) if j else "", self.project.translation((name, previous)),
+                              *self.attempts.get(self.project.owner(pair), [str(self.project.reason(pair))])]))
         text = frame.details = tk.Text(frame, height=4, wrap="word")
         text.grid(row=4, column=1, columnspan=2, sticky="ew")
         text.insert("1.0", content)

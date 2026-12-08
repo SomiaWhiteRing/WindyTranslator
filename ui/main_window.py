@@ -292,6 +292,7 @@ class MainWindow:
              # self.root.after(50, lambda: self.switch_to_mode(mode))
 
     def _on_game_path_changed(self, *_args):
+        self.app._picture_scan_open_path = None
         self._rtp_detection_pending = True
         self.progress_panel.generation += 1
         self.progress_panel.loading = None
@@ -340,6 +341,8 @@ class MainWindow:
         detected = detect_game_engine(path) if path else None
         self.apply_pending_rtp(path, detected)
         self.output_mode_panel.refresh(path, detected)
+        if detected and detected.engine == "rm200x" and self.app.check_legacy_picture_scan(path, self.output_mode_panel.profile):
+            return
         self.progress_panel.refresh()
         is_wolf = bool(detected and detected.engine == "wolf")
         if not is_wolf:

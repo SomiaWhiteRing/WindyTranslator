@@ -9,6 +9,7 @@ import threading
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED, CancelledError
 from core.api_clients import deepseek
+from core.engines.picture_blocks import align_picture_results, sync_existing_picture_copies, translation_owner
 from core.utils import file_system, text_processing, default_database, control_tokens
 from core.utils.engine_detection import detect_game_engine
 from core.config import DEFAULT_WORLD_DICT_CONFIG
@@ -156,7 +157,10 @@ def _is_reusable_translation_result(result_obj, metadata_obj=None):
         isinstance(result_obj, dict)
         and result_obj.get("status") == "success"
         and isinstance(result_obj.get("text"), str)
-        and result_obj.get("text").strip() != ""
+        and (result_obj["text"].strip() != "" or (
+            result_obj.get("manual") and isinstance(metadata_obj, dict)
+            and metadata_obj.get("original_marker") == "PictureText"
+        ))
         and not (
             isinstance(metadata_obj, dict)
             and result_obj.get("original_marker") == "WOLFLogic"
@@ -181,6 +185,8 @@ def _reuse_translation_result(result_obj, metadata_obj):
     reused["failure_context"] = None
     reused["original_marker"] = metadata_obj.get("original_marker", reused.get("original_marker", "UnknownMarker"))
     reused["speaker_id"] = metadata_obj.get("speaker_id", reused.get("speaker_id"))
+    if "picture_type" in metadata_obj:
+        reused["picture_type"] = metadata_obj["picture_type"]
     if metadata_obj.get("wolf_codes"):
         reused["wolf_codes"] = list(metadata_obj["wolf_codes"])
         reused["wolf_export_schema"] = metadata_obj["wolf_export_schema"]
@@ -189,6 +195,7 @@ def _reuse_translation_result(result_obj, metadata_obj):
 
 def _save_translation_results_atomic(translated_json_path, untranslated_data, translated_data, selected_entries=None):
     """按原始顺序原子写入翻译结果，避免中途退出留下半截 JSON。"""
+    picture_results = set()
     for file_name, source_entries in untranslated_data.items():
         if selected_entries is not None and file_name not in selected_entries:
             continue
@@ -199,6 +206,13 @@ def _save_translation_results_atomic(translated_json_path, untranslated_data, tr
             if selected_entries is not None and source_text not in selected_entries[file_name]:
                 continue
             result = results.get(source_text)
+            if isinstance(result, dict) and source_metadata.get("picture_id"):
+                result["picture_id"] = source_metadata["picture_id"]
+                if "picture_type" in source_metadata:
+                    result["picture_type"] = source_metadata["picture_type"]
+                result["original_text"] = source_metadata["text_to_translate"]
+                if not source_metadata.get("picture_ref"):
+                    picture_results.add((file_name, source_text))
             if (
                 isinstance(source_metadata, dict)
                 and source_metadata.get("wolf_codes")
@@ -206,6 +220,8 @@ def _save_translation_results_atomic(translated_json_path, untranslated_data, tr
             ):
                 result["wolf_codes"] = list(source_metadata["wolf_codes"])
                 result["wolf_export_schema"] = source_metadata["wolf_export_schema"]
+    if picture_results:
+        sync_existing_picture_copies(untranslated_data, translated_data, picture_results)
     file_system.ensure_dir_exists(os.path.dirname(translated_json_path))
     reordered_results = _reorder_translation_results(untranslated_data, translated_data)
     if selected_entries is not None:
@@ -344,8 +360,15 @@ def run_translate(game_path, works_dir, translate_config, world_dict_config, mes
             message_queue.put(("warning", "未翻译的 JSON 文件为空或无效，无需翻译。")); message_queue.put(("status", "翻译跳过(无内容)")); message_queue.put(("done", None)); return
 
         existing_translated_data = _load_existing_translated_data(translated_json_path, strict=selected_entries is not None)
+        align_picture_results(untranslated_data_per_file, existing_translated_data)
         previous_issues = {}
         if selected_entries is not None:
+            owners = {}
+            for name, keys in selected_entries.items():
+                for key in keys:
+                    file_name, owner_key = translation_owner(untranslated_data_per_file, (name, key))
+                    owners.setdefault(file_name, set()).add(owner_key)
+            selected_entries = owners
             from tools.translation_issue_review.paused_review import load_paused_entries
             previous_issues = load_paused_entries(Path(translated_json_path), existing_translated_data)
             all_files_translated_data = {name: dict(rows) for name, rows in existing_translated_data.items()}
@@ -356,10 +379,10 @@ def run_translate(game_path, works_dir, translate_config, world_dict_config, mes
                 if not isinstance(existing_file_data, dict) or not isinstance(data_for_this_file, dict):
                     continue
                 existing_success_count += sum(
-                    1 for original_json_key in data_for_this_file.keys()
-                    if _is_reusable_translation_result(
+                    1 for original_json_key, metadata in data_for_this_file.items()
+                    if not metadata.get("picture_ref") and _is_reusable_translation_result(
                         existing_file_data.get(original_json_key),
-                        data_for_this_file.get(original_json_key),
+                        metadata,
                     )
                 )
             if existing_success_count > 0:
@@ -389,6 +412,17 @@ def run_translate(game_path, works_dir, translate_config, world_dict_config, mes
         current_translate_config["_error_reports"] = getattr(message_queue, "reports", None)
         current_translate_config["_report_project"] = dict(getattr(message_queue, "report_project", {}),
                                                           resumed=bool(existing_translated_data))
+        picture_folder = Path(game_path) / "StringScripts" / "PictureText"
+        if (picture_folder / "layout.json").is_file():
+            from core.config import DEFAULT_CONFIG, target_language_code
+            from core.engines import rm_picture_text as picture
+            from core.utils.output_mode import get_profile
+
+            profile = get_profile(DEFAULT_CONFIG, game_path, works_dir)
+            picture_bounds = picture.TranslationBounds(
+                picture_folder, profile["target_encoding"], target_language_code(translate_config)
+            )
+            current_translate_config["_picture_bounds"] = picture_bounds
         control_profile = control_tokens.profile_from_game(game_path)
         current_translate_config["_control_code_profile"] = control_profile
         if detected_game and detected_game.engine == "wolf":
@@ -452,6 +486,16 @@ def run_translate(game_path, works_dir, translate_config, world_dict_config, mes
 
             all_metadata_items_for_this_file = list(data_for_this_file.values())
             source_positions = {key: index for index, key in enumerate(data_for_this_file)}
+            if any(row.get("source_positions") for row in all_metadata_items_for_this_file):
+                occurrences = sorted((index,key) for key,row in data_for_this_file.items()
+                                     for index in row.get("source_positions", ()))
+                all_metadata_items_for_this_file = [data_for_this_file[key] for _,key in occurrences]
+                source_positions = {key:row["source_positions"][0] for key,row in data_for_this_file.items()
+                                    if row.get("source_positions")}
+                for key,row in data_for_this_file.items():
+                    if key not in source_positions:
+                        source_positions[key] = len(all_metadata_items_for_this_file)
+                        all_metadata_items_for_this_file.append(row)
             items_with_original_key_for_this_file = []
             prefilled_count_for_this_file = 0
             no_content_prefilled_for_this_file = 0
@@ -465,6 +509,8 @@ def run_translate(game_path, works_dir, translate_config, world_dict_config, mes
             for original_json_key, metadata_obj in data_for_this_file.items():
                 # 确保元数据对象中有一个字段存储这个原始的JSON键
                 metadata_obj['original_json_key'] = original_json_key
+                if metadata_obj.get("picture_ref"):
+                    continue
                 existing_result_obj = existing_file_translations.get(original_json_key)
                 if selected_entries is not None:
                     if original_json_key not in selected_entries.get(file_name, ()):
@@ -547,6 +593,13 @@ def run_translate(game_path, works_dir, translate_config, world_dict_config, mes
                     resumed_count_for_this_file += 1
                     continue
 
+                if metadata_obj.get("picture_id") and "_picture_bounds" in current_translate_config:
+                    width = picture_bounds.width(metadata_obj["picture_id"])
+                    if width is not None:
+                        metadata_obj["max_width_px"] = width
+                        region = picture_bounds.assets[metadata_obj["picture_id"]]
+                        if "font_size" in region:
+                            metadata_obj["font_size_px"] = region["font_size"]
                 items_with_original_key_for_this_file.append(metadata_obj)
 
             num_items_in_file = len(items_with_original_key_for_this_file)
@@ -724,7 +777,8 @@ def run_translate(game_path, works_dir, translate_config, world_dict_config, mes
                    "reason": session.reason, **session.stats,
                    "saved_success": sum(
                        result.get("status") == "success"
-                       for entries in all_files_translated_data.values() for result in entries.values()
+                       for name, entries in all_files_translated_data.items() for key, result in entries.items()
+                       if not untranslated_data_per_file.get(name, {}).get(key, {}).get("picture_ref")
                    )}
         file_system.write_json_atomic(summary_path, summary, indent=None)
         message_queue.put(("log", ("normal", f"实际请求 {session.stats['requests']} 次；输入 {session.stats['input_tokens']} / 输出 {session.stats['output_tokens']} token；拆批 {session.stats['splits']} 次。")))

@@ -1,5 +1,8 @@
 import json
 import logging
+from pathlib import Path
+from collections import Counter
+from core.engines import picture_blocks
 import os
 import shutil
 import time
@@ -251,9 +254,19 @@ def _apply_translations_to_file(file_path, translations_for_this_file):
     with open(file_path, "r", encoding="utf-8-sig") as file:
         lines = file.readlines()
 
+    picture_counts = Counter()
     i = 0
     while i < len(lines):
         line = lines[i]
+        if line.startswith("#PictureText# "):
+            identifier, original, i = picture_blocks.read_block(lines, i)
+            picture_counts[identifier] += 1
+            key = picture_blocks.entry_key(identifier, picture_counts[identifier], original)
+            row = translations_for_this_file.get(key, {})
+            value = row.get("text")
+            new_lines.append(picture_blocks.format_block(identifier, original if value is None else value))
+            applied_count += int(value is not None)
+            continue
         original_marker_type = _extract_marker_type(line)
 
         if original_marker_type is None:
@@ -524,6 +537,45 @@ def run_release_json(game_path, works_dir, selected_json_path, message_queue):
         processed_source_files_count = 0
         tasks_to_process = []
 
+        # A single edited region can occur in several maps. Distribute its one
+        # translation to each counted event block, including scripts absent from a partial JSON.
+        picture_values = {}
+        occurrences = []
+        if (Path(backup_path) / "PictureText" / "layout.json").is_file():
+            from core.tasks.json_creation import _extract_strings_from_file
+            fit_files = set(picture_blocks.editor_settings(Path(string_scripts_path) / "PictureText").get("fit_width", ()))
+            layout = json.loads((Path(backup_path) / "PictureText/layout.json").read_text(encoding="utf-8"))["assets"]
+            for script in Path(backup_path).rglob("*.txt"):
+                if b"#PictureText# " not in script.read_bytes():
+                    continue
+                name = str(script.relative_to(backup_path))
+                rows = _extract_strings_from_file(str(script))
+                picture_blocks.align_picture_results({name: rows}, {name: all_translations_per_file.get(name, {})})
+                for key, row in rows.items():
+                    identifier = row.get("picture_id")
+                    if identifier is None:
+                        continue
+                    occurrences.append((name,key,identifier))
+                    entry = all_translations_per_file.get(name, {}).get(key, {})
+                    if entry.get("picture_fit_width") is True:
+                        fit_files.add(layout[identifier]["file"])
+                    elif entry.get("picture_fit_width") is False:
+                        fit_files.discard(layout[identifier]["file"])
+                    value = entry.get("text")
+                    if value is not None and value != row["text_to_translate"]:
+                        if identifier in picture_values and picture_values[identifier] != value:
+                            raise ValueError(f"{name}: conflicting PictureText translations")
+                        picture_values[identifier] = value
+            from core.utils.output_mode import project_settings_path
+            translated = project_settings_path(game_path,works_dir).parent / "translated"
+            selected = Path(selected_json_path).resolve()
+            file_system.write_json_atomic(Path(staging_scripts_path) / "PictureText/editor.json", {
+                "fit_width": sorted(fit_files), "released": True,
+                "result_file": selected.name if selected.parent == translated.resolve() else None,
+            })
+            for name,key,identifier in occurrences:
+                if identifier in picture_values:
+                    all_translations_per_file.setdefault(name, {})[key] = {"text": picture_values[identifier]}
         for source_file_name, translations_for_this_file in all_translations_per_file.items():
             backup_source_path = os.path.join(backup_path, source_file_name)
             if not os.path.exists(backup_source_path):

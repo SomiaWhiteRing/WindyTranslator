@@ -62,6 +62,7 @@ class TaskMessageProxy:
         self.target_queue = target_queue
         self.stop_event = stop_event if stop_event is not None else threading.Event()
         self.has_problem = False
+        self.picture_warnings = []
         self.reports = reports
         self.task = task
         self.report_project = {}
@@ -78,7 +79,9 @@ class TaskMessageProxy:
             return
 
         msg_type, content = message[0], message[1]
-        if msg_type == "error":
+        if msg_type == "picture_overflow":
+            self.picture_warnings.append(content)
+        elif msg_type == "error":
             if self.reports and self.reports.enabled and not self.has_problem and not self.stop_event.is_set():
                 # Translation pauses have structured reports at their owning failure site.
                 if not str(content).startswith("翻译已暂停") and not any(
@@ -229,6 +232,25 @@ class RPGTranslatorApp:
         """获取当前游戏路径。"""
         path = self.game_path.get().strip()
         return os.path.normpath(path) if path else ""
+
+    def check_legacy_picture_scan(self, path, profile):
+        from core.tasks import picture_scan_upgrade
+        if self._closing or self.is_processing or self.current_task_thread or self.update_controller.updating:
+            return False
+        if getattr(self, "_picture_scan_open_path", None) == path:
+            return False
+        if not profile or not profile["recorded"]:
+            return False
+        self._picture_scan_open_path = path
+        if not picture_scan_upgrade.needs_scan(path, self.works_dir):
+            return False
+        self._run_task_in_thread(
+            picture_scan_upgrade.upgrade, [path, self.works_dir],
+            dict(source_encoding=profile["source_encoding"],
+                 export_scope=self.config.get("pro_mode_settings", {}).get("export_scope", {}),
+                 message_queue=self.message_queue), task_name="旧工程图片文字补扫",
+        )
+        return True
 
     def get_output_profile(self, game_path=None):
         return output_mode.get_profile(self.config, game_path or self.get_game_path(), self.works_dir)
@@ -697,17 +719,17 @@ class RPGTranslatorApp:
                 log.info(f"任务 '{task_name}' (ID: {task_id_from_kwargs_for_exception_handling if task_id_from_kwargs_for_exception_handling else 'N/A'}) 线程执行完毕，耗时: {elapsed:.2f} 秒。")
                 # All Tk calls run on the main thread, after the work lock is released.
                 self.message_queue.put(("task_finished", (
-                    task_name, mode, task_succeeded, task_message_proxy.has_problem, args[0],
+                    task_name, mode, task_succeeded, task_message_proxy.has_problem, args[0], task_message_proxy.picture_warnings,
                 )))
 
         # 启动线程
         self.current_task_thread = threading.Thread(target=wrapper, daemon=True)
         self.current_task_thread.start()
 
-    def _finish_task(self, task_name, mode, task_succeeded, has_problem, game_path):
+    def _finish_task(self, task_name, mode, task_succeeded, has_problem, game_path, picture_warnings):
         # A queued completion can arrive just before the worker returns.
         if self.current_task_thread and self.current_task_thread.is_alive():
-            self.root.after(10, lambda: self._finish_task(task_name, mode, task_succeeded, has_problem, game_path))
+            self.root.after(10, lambda: self._finish_task(task_name, mode, task_succeeded, has_problem, game_path, picture_warnings))
             return
         self.current_task_thread = None
         if self._closing:
@@ -723,6 +745,14 @@ class RPGTranslatorApp:
             self.root.after(50, lambda: self._maybe_send_completion_notification(has_problem))
         if auto_import_pending:
             self.root.after(100, lambda: self._auto_import_after_release(game_path, mode))
+        if picture_warnings or (task_succeeded and task_name in ("initialize", "export", "import", "easy_flow")):
+            self.main_window.progress_panel.picture_warnings = (game_path, dict(picture_warnings))
+        if picture_warnings:
+            self.main_window.progress_panel.picture_focus = (game_path, picture_warnings[0][0])
+            if task_succeeded and not has_problem:
+                self.update_status(f"导入完成，{len(picture_warnings)} 张图片待修正")
+            summary = f"本次导入跳过了 {len(picture_warnings)} 张文字超出可用区域的图片，已保留当前图片文件。"
+            self.log_message(f"{summary}请到「翻译进度 → 图片翻译」修改后重新导入。", "warning")
 
     def _replace_message_queue_arg(self, args, replacement_queue):
         """Replace the task's message queue argument with a tracking proxy."""
@@ -871,6 +901,8 @@ class RPGTranslatorApp:
                     # 可以在这里加一个短暂的成功状态显示，然后恢复默认
                     # self.update_status(content)
                     # self.root.after(3000, lambda: self.update_status("就绪"))
+                elif msg_type == "picture_overflow":
+                    self.log_message(f"跳过图片：{content[1]}", "warning")
                 elif msg_type == "error":
                     self.log_message(content, "error")
                     # 可以在状态栏显示错误提示

@@ -260,33 +260,35 @@ def apply_gbk_compatibility(text):
     return text
 
 
+def clean_translation_echo(text, original_text, *, layout_tags=None):
+    """Remove model-added prefixes. PictureText layout tags survive prefix cleanup."""
+    if not isinstance(original_text, str) or TRANSLATION_METADATA_ANYWHERE_RE.search(original_text):
+        return text
+    numbered = any(TRANSLATION_NUMBER_PREFIX_RE.match(line) for line in original_text.splitlines())
+    lines = text.split("\n") if layout_tags is not None else text.splitlines()
+    for i, line in enumerate(lines):
+        # A protected indent can be before the echo, between two prefixes, or after it.
+        prefix = ""
+        while True:
+            line = TRANSLATION_METADATA_PREFIX_RE.sub("", line)
+            if not numbered:
+                line = TRANSLATION_NUMBER_PREFIX_RE.sub("", line)
+            line = TRANSLATION_METADATA_PREFIX_RE.sub("", line)
+            tag = next((t for t in layout_tags if line.startswith(t)), None) if layout_tags else None
+            if tag is None:
+                break
+            prefix += tag
+            line = line[len(tag):]
+        lines[i] = prefix + line
+    return "\n".join(lines)
+
+
 def post_process_translation(text, original_text, *, process_quotes=True):
     """
-    对翻译后的、已还原 PUA 的文本进行最终的清理和格式调整。
-    分段翻译时关闭引号处理，待整条拼接完成后再调用 repair_translation_quotes。
+    对译文的控制码、模型回显及排版进行清理。分段翻译时在整条拼接后处理引号。
     """
     if not isinstance(text, str): return text
-
-    processed_text = text
-
-    # 规则 0: 清理提示词/元数据污染（仅在原文不包含这些标记时启用）
-    # - 去除 [MARKER: ...] / [FACE: ...] 回显
-    # - 去除模型自发的编号前缀（1. / 2: / 3、 等）
-    # 说明：按“逐行”清理，避免影响正文中间的合法括号内容。
-    if isinstance(original_text, str) and not TRANSLATION_METADATA_ANYWHERE_RE.search(original_text):
-        original_has_numbered_lines = any(TRANSLATION_NUMBER_PREFIX_RE.match(line or "") for line in original_text.splitlines())
-        cleaned_lines = []
-        for line in processed_text.splitlines(keepends=False):
-            cleaned = line
-            # 先移除行首元数据前缀（可能多段连续）
-            cleaned = TRANSLATION_METADATA_PREFIX_RE.sub("", cleaned)
-            # 再移除行首编号（仅当原文不含编号时）
-            if not original_has_numbered_lines:
-                cleaned = TRANSLATION_NUMBER_PREFIX_RE.sub("", cleaned)
-            # 编号之后可能紧跟元数据，再清一次
-            cleaned = TRANSLATION_METADATA_PREFIX_RE.sub("", cleaned)
-            cleaned_lines.append(cleaned)
-        processed_text = "\n".join(cleaned_lines)
+    processed_text = clean_translation_echo(text, original_text)
 
     # 规则 2–3: 引号清理和平衡只针对完整条目处理。
     if process_quotes:

@@ -25,6 +25,29 @@ def query_widths(encoding: str, characters: set[str], game_path: Path, font_lang
     return table
 
 
+def query_glyphs(encoding, characters, game_path, *, slot="default", font_language=None, size=12):
+    """Fetch advances, bearings and monochrome bitmaps from the active Kai font."""
+    codes = {ord(ch) for ch in characters} | {0x10FFFF}
+    options = ["--glyph-masks", str(slot)]
+    if size != 12:
+        options.extend(("--glyph-size", str(size)))
+    if font_language:
+        options.extend(("--font-language", font_language))
+    request = " ".join(map(str, sorted(codes)))
+    header, *rows = _query(str(encoding), game_path, request, *options).splitlines()
+    expected = (f"KAI-GLYPHS-1 {encoding} {s}" if size == 12 else f"KAI-GLYPHS-2 {encoding} {s} {size}" for s in (0, 1))
+    if header not in expected:
+        raise ValueError("Invalid EasyRPG Kai glyph table")
+    result = {}
+    for row in rows:
+        code, advance, x, y, width, height, bits = row.split(" ")
+        if len(bits) != int(width) * int(height):
+            raise ValueError("Incomplete EasyRPG Kai glyph")
+        result[chr(int(code))] = (int(advance), int(x), int(y), int(width), int(height), bits)
+    missing = result.pop(chr(0x10FFFF))
+    return {ch: glyph for ch, glyph in result.items() if glyph != missing and (glyph[-1] or ch.isspace())}
+
+
 def query_font_slots(encoding, game_path):
     return _query(encoding, game_path, "", "--message-font-slots")
 

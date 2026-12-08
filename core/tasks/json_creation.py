@@ -3,6 +3,9 @@ import os
 import re
 import json
 import logging
+from pathlib import Path
+from collections import Counter
+from core.engines import picture_blocks
 from core.engines import wolf as wolf_engine
 from core.utils import file_system, text_processing # 需要文件名清理
 from core.utils.engine_detection import detect_game_engine
@@ -30,10 +33,17 @@ def _is_multiline_block_marker(marker):
     return marker in MULTILINE_BLOCK_MARKERS or marker.startswith("PluginCommand_")
 
 
+class _ScriptEntries(dict):
+    def __init__(self):
+        super().__init__()
+        self.order = []
+
+
 def _store_extracted_string(
     strings, original, translated, marker, speaker_id,
     wolf_code=None, wolf_export_schema=None,
 ):
+    strings.order.append(original)
     metadata = strings.get(original)
     if metadata is None:
         metadata = {
@@ -117,7 +127,7 @@ def _extract_strings_from_file(file_path, require_wolf_metadata=False):
                   ...
               }
     """
-    strings_with_metadata = {}
+    strings_with_metadata = _ScriptEntries()
     current_speaker_id = DEFAULT_SPEAKER_ID
     current_line_number_for_log = 0
     current_page_for_log = "Page_Unknown_Init" 
@@ -132,11 +142,23 @@ def _extract_strings_from_file(file_path, require_wolf_metadata=False):
         with open(file_path, 'r', encoding='utf-8-sig', errors='replace') as file: # 使用 'utf-8-sig' 处理BOM
             lines = file.readlines()
 
+        picture_counts = Counter()
         i = 0
         while i < len(lines):
             current_line_number_for_log = i + 1
             line_content = lines[i]
             line_content_stripped = line_content.strip()
+
+            if line_content.startswith("#PictureText# "):
+                identifier, original, i = picture_blocks.read_block(lines, i)
+                picture_counts[identifier] += 1
+                key = picture_blocks.entry_key(identifier, picture_counts[identifier], original)
+                strings_with_metadata.order.append(key)
+                strings_with_metadata[key] = {
+                    "text_to_translate": original, "original_marker": "PictureText",
+                    "speaker_id": DEFAULT_SPEAKER_ID, "picture_id": identifier,
+                }
+                continue
 
             if line_content.startswith("@WOLF "):
                 encoded = line_content[6:].strip()
@@ -296,7 +318,10 @@ def _extract_strings_from_file(file_path, require_wolf_metadata=False):
         if require_wolf_metadata and not saw_wolf_metadata:
             raise ValueError("WOLF StringScripts 不含当前版本元数据，请重新导出翻译文本")
         log.debug(f"完成文件解析: '{os.path.basename(file_path)}'. 共提取 {len(strings_with_metadata)} 条数据.")
-        return strings_with_metadata
+        if picture_counts:
+            for index, key in enumerate(strings_with_metadata.order):
+                strings_with_metadata[key].setdefault("source_positions", []).append(index)
+        return dict(strings_with_metadata)
 
     except FileNotFoundError:
         log.error(f"读取文件失败: {file_path} 未找到。")
@@ -345,7 +370,15 @@ def run_create_json(game_path, works_dir, message_queue):
         total_extracted_entries_across_all_files = 0 # 用于统计总条目数
 
         log.info(f"开始扫描 StringScripts 目录并按文件组织数据: {string_scripts_path}")
-        for root_dir, _, files_in_dir in os.walk(string_scripts_path):
+        picture_owners = {}
+        picture_types = {}
+        layout_file = Path(string_scripts_path) / "PictureText" / "layout.json"
+        if layout_file.is_file():
+            from core.engines.rm_picture_text import picture_type_index
+            picture_types = picture_type_index(json.loads(layout_file.read_text(encoding="utf-8")), layout_file.parent / "original")
+        for root_dir, dirs, files_in_dir in os.walk(string_scripts_path):
+            dirs.sort()
+            files_in_dir.sort()
             for file_name in files_in_dir:
                 if file_name.lower().endswith('.txt'):
                     file_path = os.path.join(root_dir, file_name)
@@ -366,6 +399,13 @@ def run_create_json(game_path, works_dir, message_queue):
                     )
                     
                     if data_from_single_file: # 只有当文件中有数据时才添加
+                        for key, row in data_from_single_file.items():
+                            if "picture_id" in row:
+                                if row["picture_id"] in picture_types:
+                                    row["picture_type"] = picture_types[row["picture_id"]]
+                                owner = picture_owners.setdefault(row["picture_id"], [file_key_in_json, key])
+                                if owner != [file_key_in_json, key]:
+                                    row["picture_ref"] = owner
                         file_organized_data[file_key_in_json] = data_from_single_file
                         total_extracted_entries_across_all_files += len(data_from_single_file)
                         log.debug(f"文件 '{file_key_in_json}' 解析完成，提取 {len(data_from_single_file)} 条。")

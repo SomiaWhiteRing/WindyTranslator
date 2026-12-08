@@ -72,6 +72,8 @@ def _run_tool_mode(argv):
 
 
 if __name__ == "__main__":
+    from multiprocessing import freeze_support
+    freeze_support()
     tool_exit_code = _run_tool_mode(sys.argv)
     if tool_exit_code is not None:
         sys.exit(tool_exit_code)

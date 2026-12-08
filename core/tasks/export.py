@@ -3,6 +3,8 @@ import os
 import re
 import shutil # <--- 新增导入
 import logging
+import subprocess
+import tempfile
 import time # 用于短暂等待
 from pathlib import Path
 from core.external import easyrpg, rpgrewriter
@@ -24,6 +26,7 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
         source_encoding (str): 导出时使用的读取编码选择（如 "auto" 或 "932"）。
         message_queue (queue.Queue): 用于向主线程发送消息的队列。
     """
+    picture_temp = None
     try:
         detected = detect_game_engine(game_path)
         if detected and detected.engine == "wolf":
@@ -102,31 +105,60 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
              message_queue.put(("done", None))
              return
 
+        from core.engines import rm_picture_text
+        from core.utils.output_mode import record_picture_scan_locked
+        picture_temp = tempfile.TemporaryDirectory(prefix=".windy-picture-", dir=game_path)
+        picture_data = Path(picture_temp.name) / "PictureText"
+        inventory_scripts = Path(picture_temp.name) / "FullScopeScripts" if works_dir else None
+        picture_ready = False
         problem_files = [] # 记录移动到临时目录的文件名
         export_successful = False
         max_attempts = 50 # 最多尝试移动 50 个问题文件
         attempts = 0
 
+        if works_dir:
+            record_picture_scan_locked(game_path, works_dir, source_encoding, False)
         while not export_successful and attempts < max_attempts:
             attempts += 1
             message_queue.put(("log", ("normal", f"导出尝试 #{attempts}/{max_attempts}...")))
 
-            # --- 清理可能存在的旧 StringScripts ---
-            # 在每次尝试导出前，清理旧的 StringScripts，确保导出是全新的
-            string_scripts_path_cleanup = os.path.join(game_path, "StringScripts")
-            if os.path.exists(string_scripts_path_cleanup):
-                log.info(f"尝试导出前清理旧的 StringScripts 目录: {string_scripts_path_cleanup}")
-                if not file_system.safe_remove(string_scripts_path_cleanup):
-                    message_queue.put(("warning", f"清理旧的 StringScripts 目录失败，导出可能包含旧文件: {string_scripts_path_cleanup}"))
-                    # 不中止，但发出警告
-                else:
-                    log.info("旧的 StringScripts 目录已清理。")
-            # -----------------------------------------
+            if not picture_ready:
+                try:
+                    rm_picture_text.prepare(Path(game_path), picture_data, source_encoding,
+                                            inventory_scripts=inventory_scripts)
+                    picture_ready = True
+                except rm_picture_text.PictureFrameIndexError as exc:
+                    return_code, stdout, stderr = exc.result
 
-            # 执行导出命令
-            return_code, stdout, stderr = rpgrewriter.export_text_command(lmt_path, source_encoding, export_scope)
+            if picture_ready:
+                # --- 清理可能存在的旧 StringScripts ---
+                # 在每次尝试导出前，清理旧的 StringScripts，确保导出是全新的
+                string_scripts_path_cleanup = os.path.join(game_path, "StringScripts")
+                if os.path.exists(string_scripts_path_cleanup):
+                    log.info(f"尝试导出前清理旧的 StringScripts 目录: {string_scripts_path_cleanup}")
+                    if not file_system.safe_remove(string_scripts_path_cleanup):
+                        message_queue.put(("warning", f"清理旧的 StringScripts 目录失败，导出可能包含旧文件: {string_scripts_path_cleanup}"))
+                        # 不中止，但发出警告
+                    else:
+                        log.info("旧的 StringScripts 目录已清理。")
+                # -----------------------------------------
+
+                clean_export = not os.path.exists(string_scripts_path_cleanup)
+                index = picture_data / "blocks.json"
+                return_code, stdout, stderr = rpgrewriter.export_text_command(
+                    lmt_path, source_encoding, export_scope, picture_index=index if index.is_file() else None
+                )
 
             if return_code == 0:
+                if picture_data.is_dir():
+                    destination = Path(string_scripts_path_cleanup) / "PictureText"
+                    destination.mkdir(parents=True, exist_ok=True)
+                    for item in picture_data.iterdir():
+                        target = destination / item.name
+                        if item.is_dir() and target.is_dir():
+                            shutil.copytree(item, target, dirs_exist_ok=True)
+                        else:
+                            item.replace(target)
                 export_successful = True
                 message_queue.put(("log", ("success", "RPGRewriter 导出命令成功完成！")))
                 break # 成功则跳出循环
@@ -200,19 +232,38 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
                              message_queue.put(("warning", f"删除旧的 StringScripts_Origin 备份失败: {backup_path}，将尝试覆盖。"))
                              # 即使删除失败，copytree 可能会覆盖，所以继续尝试
 
-                    shutil.copytree(string_scripts_path, backup_path)
+                    robocopy = Path(os.environ.get("SystemRoot", "")) / "System32" / "robocopy.exe"
+                    if os.name == "nt" and robocopy.is_file() and not os.path.exists(backup_path):
+                        try:
+                            copied = subprocess.run(
+                                [str(robocopy), string_scripts_path, backup_path, "/E", "/MT:8",
+                                 "/COPY:DAT", "/DCOPY:DAT", "/R:0", "/W:0",
+                                 "/NFL", "/NDL", "/NJH", "/NJS", "/NP"],
+                                stdout=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW,
+                            ).returncode
+                        except OSError:
+                            copied = 8
+                        if copied >= 8:
+                            shutil.copytree(string_scripts_path, backup_path, dirs_exist_ok=True)
+                    else:
+                        shutil.copytree(string_scripts_path, backup_path)
                     message_queue.put(("log", ("success", "成功备份到 StringScripts_Origin。")))
                     # 备份成功不改变 export_final_status，因为它是关于导出本身的
                 except Exception as backup_err:
                     log.exception(f"备份 StringScripts 到 StringScripts_Origin 失败。")
                     message_queue.put(("warning", f"警告：导出成功，但备份原始 StringScripts 到 StringScripts_Origin 失败: {backup_err}"))
                     # 备份失败只是一个警告，导出本身还是成功的
+                else:
+                    if works_dir and not problem_files:
+                        record_picture_scan_locked(game_path, works_dir, source_encoding, True)
                 # --- 备份结束 ---
 
                 if works_dir and not problem_files and os.path.isdir(backup_path):
                     from .supplement import inventory
                     try:
-                        inventory(game_path, works_dir, source_encoding, rebuild=True)
+                        collected = inventory_scripts if (inventory_scripts / "inventory.json").is_file() else None
+                        inventory(game_path, works_dir, source_encoding, rebuild=True, scripts=collected,
+                                  export_scope=export_scope if clean_export else None)
                     except (OSError, ValueError) as error:
                         log.warning("未能记录补充提取清单：%s", error)
 
@@ -290,3 +341,7 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
                 file_system.safe_remove(temp_dir)
         except Exception as final_cleanup_err:
             log.error(f"异常处理中清理临时目录失败: {final_cleanup_err}")
+
+    finally:
+        if picture_temp is not None:
+            picture_temp.cleanup()

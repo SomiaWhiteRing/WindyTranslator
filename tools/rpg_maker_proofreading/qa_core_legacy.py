@@ -477,7 +477,7 @@ def load_json_records(json_path: Path, log: LogFn = _noop_log) -> SourceLoadResu
                     uid=uid,
                     source_kind="json",
                     file_key=safe_key,
-                    original=original,
+                    original=meta.get("original_text", original) if marker == "PictureText" else original,
                     translated=translated,
                     marker=marker,
                     speaker_id=speaker,

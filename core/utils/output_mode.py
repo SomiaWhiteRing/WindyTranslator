@@ -208,6 +208,27 @@ def _save_project_document(config, game_path, path, document, mode=None, legacy_
     return previous_document
 
 
+PICTURE_TEXT_SCAN_VERSION = 22
+
+
+def picture_scan_completed(game_path, works_dir, version=PICTURE_TEXT_SCAN_VERSION):
+    document = _read_project_document(project_settings_path(game_path, works_dir))
+    record = document.get("game_paths", {}).get(project_key(game_path), {})
+    return record.get("picture_text_scan_completed") is True and record.get("picture_text_scan_version") == version
+
+
+def record_picture_scan_locked(game_path, works_dir, encoding, completed):
+    path = project_settings_path(game_path, works_dir)
+    document = _read_project_document(path)
+    records = document.setdefault("game_paths", {})
+    if not completed and not records.get(project_key(game_path), {}).get("picture_text_scan_completed"):
+        return
+    record = records.setdefault(project_key(game_path), {"source_encoding": str(encoding)})
+    record["picture_text_scan_completed"] = completed
+    record["picture_text_scan_version"] = PICTURE_TEXT_SCAN_VERSION
+    write_json_atomic(path, document)
+
+
 def record_game_encoding_locked(game_path, works_dir, encoding):
     """在作品锁内记录游戏数据当前的编码，保留输出选项和其他工程字段。"""
     if encoding not in (*SUPPORTED_ENCODINGS, "65001"):

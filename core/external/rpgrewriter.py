@@ -182,7 +182,20 @@ def rewrite_game_data(lmt_path, rewrite_all=True, log_filename=None, *, source_e
 
     return run_rpgrewriter_command(lmt_path, args, interact_input="Y\n")
 
-def export_text_command(lmt_path, source_encoding, export_scope):
+def export_scope_args(export_scope):
+    args = []
+    for config_key, argument in (
+        ("map_names", "-mapnames"),
+        ("map_event_names", "-mapeventnames"),
+        ("switch_names", "-switchnames"),
+        ("variable_names", "-variablenames"),
+        ("common_event_names", "-commoneventnames"),
+        ("troop_names", "-troopnames"),
+    ):
+        args.extend([argument, "Y" if export_scope.get(config_key, False) else "N"])
+    return args
+
+def export_text_command(lmt_path, source_encoding, export_scope, *, picture_index=None):
     """
     执行导出文本的命令。
 
@@ -194,15 +207,9 @@ def export_text_command(lmt_path, source_encoding, export_scope):
         tuple: (return_code, stdout, stderr)
     """
     args = ["-export", "-readcode", str(source_encoding), "-filereadcode", str(source_encoding), "-miscreadcode", str(source_encoding)]
-    for config_key, argument in (
-        ("map_names", "-mapnames"),
-        ("map_event_names", "-mapeventnames"),
-        ("switch_names", "-switchnames"),
-        ("variable_names", "-variablenames"),
-        ("common_event_names", "-commoneventnames"),
-        ("troop_names", "-troopnames"),
-    ):
-        args.extend([argument, "Y" if export_scope.get(config_key, False) else "N"])
+    args.extend(export_scope_args(export_scope))
+    if picture_index is not None:
+        args.extend(["-pictureblocks", str(picture_index)])
     # 注意：这个命令不需要交互输入
     return run_rpgrewriter_command(lmt_path, args)
 
