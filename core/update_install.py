@@ -203,6 +203,10 @@ def extract_package(package_path, staged, build_id, progress):
     return new
 
 
+def installation_lock_key(install):
+    return hashlib.sha256(str(Path(install).resolve()).casefold().encode()).hexdigest()
+
+
 def prepare_update(install, info, build_id, download, progress, *, delta=None):
     install = Path(install).resolve()
     if os.name != "nt" or not getattr(sys, "frozen", False):
@@ -228,7 +232,8 @@ def prepare_update(install, info, build_id, download, progress, *, delta=None):
         shutil.copy2(contained(install, helper_name), helper)
         task = {"schemaVersion": 1, "install": str(install), "parentPid": os.getpid(),
                 "oldManifestHash": old_manifest_hash, "newManifestHash": digest(staged / MANIFEST),
-                "buildId": info.artifact.build_id, "state": "prepared"}
+                "buildId": info.artifact.build_id, "lockKey": installation_lock_key(install),
+                "state": "prepared"}
         write_json(workspace / "task.json", task)
         return workspace
     except Exception:
@@ -380,7 +385,7 @@ class InstallationLock:
         self.kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
         self.kernel.ReleaseMutex.argtypes = (wintypes.HANDLE,)
         self.kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
-        name = hashlib.sha256(str(Path(install).resolve()).casefold().encode()).hexdigest()
+        name = installation_lock_key(install)
         handle = self.kernel.CreateMutexW(None, False, "Local\\WindyInstall-" + name)
         if not handle:
             raise InstallError("无法锁定程序目录，请稍后重试。")

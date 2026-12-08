@@ -54,9 +54,11 @@ jobs:
         run: |
           python -m PyInstaller --noconfirm --clean $env:SPEC_FILE
           if ($LASTEXITCODE -ne 0) { throw "Application build failed." }
-          python -m PyInstaller --noconfirm --clean --onefile --windowed --name WindyUpdater --paths . scripts/update_helper.py
+          $csc = Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+          $updaterSource = (Resolve-Path -LiteralPath "scripts/WindyUpdater.cs").Path
+          $updaterOutput = Join-Path (Resolve-Path -LiteralPath "dist/$env:APP_NAME/_internal").Path "WindyUpdater.exe"
+          & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:System.Web.Extensions.dll /reference:System.Windows.Forms.dll "/out:$updaterOutput" $updaterSource
           if ($LASTEXITCODE -ne 0) { throw "Updater build failed." }
-          Copy-Item -LiteralPath "dist/WindyUpdater.exe" -Destination "dist/$env:APP_NAME/_internal/WindyUpdater.exe"
           Copy-Item -Path "tools" -Destination "dist/$env:APP_NAME/tools" -Recurse -Force
           python scripts/package_manifest.py "dist/$env:APP_NAME"
           if ($LASTEXITCODE -ne 0) { throw "Distribution verification failed." }

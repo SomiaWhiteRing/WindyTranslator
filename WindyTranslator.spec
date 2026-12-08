@@ -53,6 +53,9 @@ a = Analysis(
         # Picture translation reads PNG, BMP and XYZ; don't bundle libavif.
         'PIL.AvifImagePlugin',
         'PIL._avif',
+        # Task notification identity uses pythoncom/Shell, not PythonWin's MFC GUI.
+        'win32ui',
+        'pywin',
     ],
     noarchive=False,
     optimize=0,
