@@ -252,10 +252,12 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
         with PictureDiagnostics("rescan", message_queue) as diagnostics:
             rm_picture_text.prepare(
                 game, package, encoding, extend=True, stop_event=stop,
+                report_status=lambda text: message_queue.put(("status", text)),
                 on_issue=diagnostics.record,
             )
         if stop is not None and stop.is_set():
             return False
+        message_queue.put(("status", "正在更新工程并备份原图…"))
         if (package / "layout.json").is_file():
             path = package / "layout.json"
             layout = json.loads(path.read_text(encoding="utf-8"))

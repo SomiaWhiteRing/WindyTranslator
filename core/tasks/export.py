@@ -129,6 +129,7 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
                         rm_picture_text.prepare(
                             Path(game_path), picture_data, source_encoding,
                             inventory_scripts=inventory_scripts,
+                            report_status=lambda text: message_queue.put(("status", text)),
                             on_issue=diagnostics.record,
                         )
                     picture_ready = True
@@ -136,6 +137,7 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
                     return_code, stdout, stderr = exc.result
 
             if picture_ready:
+                message_queue.put(("status", f"正在导出文本 (编码: {source_encoding})..."))
                 # --- 清理可能存在的旧 StringScripts ---
                 # 在每次尝试导出前，清理旧的 StringScripts，确保导出是全新的
                 string_scripts_path_cleanup = os.path.join(game_path, "StringScripts")
@@ -157,6 +159,7 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
             if return_code == 0:
                 if picture_data.is_dir():
                     if works_dir:
+                        message_queue.put(("status", "正在备份扫描到的原图…"))
                         rm_picture_text.backup_picture_originals(Path(game_path), works_dir, picture_data / "original")
                     destination = Path(string_scripts_path_cleanup) / "PictureText"
                     destination.mkdir(parents=True, exist_ok=True)
@@ -232,6 +235,7 @@ def run_export(game_path, source_encoding, export_scope, message_queue, *, works
 
                 # --- 新增：备份 StringScripts 到 StringScripts_Origin ---
                 try:
+                    message_queue.put(("status", "正在备份原始脚本…"))
                     message_queue.put(("log", ("normal", "正在备份原始 StringScripts 到 StringScripts_Origin...")))
                     if os.path.exists(backup_path):
                         log.info(f"发现已存在的备份目录，将先删除: {backup_path}")

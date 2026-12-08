@@ -18,6 +18,8 @@ from io import BytesIO
 from itertools import chain, groupby
 from multiprocessing import current_process
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from zipfile import ZipFile
 
 import ahocorasick
@@ -4559,7 +4561,7 @@ def _scan_picture_path(path):
     return size, result, data if result else None
 
 
-def _initial_scan_jobs(files, usages, preferred, pool, limit):
+def _initial_scan_jobs(files, usages, preferred, pool, limit, on_done=None):
     # Commit results in the same order as the serial scanner. Frames share
     # column hints and variant retries depend on earlier donors, so stay local.
     jobs = deque()
@@ -4571,6 +4573,8 @@ def _initial_scan_jobs(files, usages, preferred, pool, limit):
         future = None
         if all(not cols and not rows for cols, rows, _ in uses):
             future = pool.submit(_scan_picture_path, path)
+            if on_done is not None:
+                future.add_done_callback(on_done)
         jobs.append((name, path, False, future))
         if len(jobs) >= limit:
             yield jobs.popleft()
@@ -4579,8 +4583,10 @@ def _initial_scan_jobs(files, usages, preferred, pool, limit):
 
 def prepare(
     game, folder, encoding="932", *, extend=False, stop_event=None,
-    inventory_scripts=None, on_issue=None,
+    inventory_scripts=None, report_status=None, on_issue=None,
 ):
+    if report_status is not None:
+        report_status("正在查找待扫描的图片…")
     layout = {"assets": {}, "atlases": []}
     blocks = {}
     if extend and (folder / "layout.json").is_file():
@@ -4623,6 +4629,8 @@ def prepare(
     from core.external.rpgrewriter import export_scope_args, run_rpgrewriter_command
     from core.tasks.supplement import TYPES
 
+    if report_status is not None:
+        report_status("正在读取地图中的图片引用…")
     usages = defaultdict(set)
     with tempfile.TemporaryDirectory() as tmp:
         frame_index = Path(tmp) / "frames.json"
@@ -4667,6 +4675,41 @@ def prepare(
     peers = defaultdict(list)
     alignment_changed = False
     measured_spaces, measured_types, headers = set(), {}, {}
+    total, completed, last_update = len(files), 0, 0.0
+    progress_lock = Lock()
+
+    def advance(future=None):
+        nonlocal completed, last_update
+        if future is not None and (future.cancelled() or future.exception() is not None):
+            return
+        with progress_lock:
+            if completed == total or (stop_event is not None and stop_event.is_set()):
+                return
+            completed += 1
+            now = monotonic()
+            if completed == total or now - last_update >= 0.5:
+                last_update = now
+                percent = (completed * 1000 // total) / 10
+                report_status(f"正在扫描图片：{completed:,} / {total:,}（{percent:.1f}%）")
+
+    def report_scan(jobs):
+        nonlocal completed
+        for job in jobs:
+            yield job
+            if job[3] is None:  # Local jobs count once, even if skipped or unreadable.
+                advance()
+        with progress_lock:
+            if stop_event is not None and stop_event.is_set():
+                return
+            # All results have been consumed, but the last future callback may still be pending.
+            if completed < total:
+                completed = total
+                report_status(f"正在扫描图片：{total:,} / {total:,}（100.0%）")
+            report_status("正在复核图片版面…")
+
+    if report_status is not None:
+        report_status(f"正在扫描图片：0 / {total:,}（0.0%）")
+        last_update = monotonic()
     with ExitStack() as workers:
         count = min(8, os.cpu_count() or 1)
         main = getattr(sys.modules.get("__main__"), "__file__", None)
@@ -4675,9 +4718,14 @@ def prepare(
                 and spawnable and not current_process().daemon):
             pool = workers.enter_context(ProcessPoolExecutor(count, initializer=_init_picture_worker,
                                          initargs=(game, tables, engine_fonts, window_tiles)))
-            scan = _initial_scan_jobs(files, usages, preferred, pool, 3 * count)
+            scan = _initial_scan_jobs(
+                files, usages, preferred, pool, 3 * count,
+                advance if report_status is not None else None,
+            )
         else:
             scan = ((name, path, False, None) for name, path in sorted(files.items()))
+        if report_status is not None:
+            scan = report_scan(scan)
         for filename, path, retry, future in chain(scan, pending):
             if stop_event is not None and stop_event.is_set():
                 return
