@@ -17,6 +17,7 @@ from core.engines.rm_small_text import (
     small_key_legend,
     small_misaki_shadow_grid,
     small_outlined_strip,
+    small_panel_labels,
     small_regions,
     small_shadowless_captions,
     small_shadowless_diagram_labels,
@@ -1585,12 +1586,22 @@ def recognize(
         if _check_cropped_scale and not regions and indexed is not None and min(h, w) >= 16:
             scaled = (_cropped_double_read(image, a, tables, bearings, profiles, window_tiles)
                       or _witnessed_double_core(image, a, tables, bearings, profiles, window_tiles))
-            if scaled or not reader.source_indexed or h != 16:
+            if scaled or not reader.source_indexed:
                 return scaled
-            strip = outlines._exact_double_rim_strip(a, palette, tables, bearings)
-            return (image, scale, [strip]) if strip else None
-        if original_indexed:
+            if h == 16:
+                strip = outlines._exact_double_rim_strip(a, palette, tables, bearings)
+                if strip:
+                    return image, scale, [strip]
+            else:
+                regions = small_panel_labels(a, palette, _sample_styles)
+        elif original_indexed:
             regions = reader.finish_indexed_rows(regions)
+        if not regions and reader.source_indexed and 11 <= h <= 16:
+            strip = outlines._bold_outlined_strip(a, palette, profiles)
+            if strip:
+                return image, scale, [strip]
+            if w >= 24 and np.all(a[:, 0] == a[0, 0]) and a[0, 0] != a[0, 1]:
+                regions = captions._complete_solid_rows(a, palette, tables, bearings, [])
     vertical_order = len(regions) > 1 and all(r.get("vertical") for r in regions)
     return (
         (image, scale, sorted(regions, key=lambda r: (r["y"], -r["x"] if vertical_order else r["x"])))

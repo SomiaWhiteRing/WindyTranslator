@@ -797,12 +797,13 @@ def _tight_ten_columns(mask):
 
 @lru_cache(maxsize=1)
 def _build_tight_ten_shapes():
-    """Exact clipped sidebearings for the stock ten-pixel Japanese faces."""
+    """Keep both tight strokes and unambiguous full cells from the same fonts."""
     from collections import defaultdict
     from os import environ
 
     fonts=Path(environ.get("WINDIR","C:/Windows"))/"Fonts"
     tables=defaultdict(set)
+    cells = {}
     for file,face in (("msgothic.ttc",0),("msgothic.ttc",1),("msgothic.ttc",2),("msmincho.ttc",0)):
         path=fonts/file
         if not path.is_file():
@@ -823,21 +824,25 @@ def _build_tight_ten_shapes():
             ys,xs=np.nonzero(bitmap)
             if not len(xs):
                 continue
+            if face == 0 and src.size == (10, 10):
+                key = bitmap.tobytes()
+                cells[key] = ch if cells.get(key, ch) == ch else None
             vis=bitmap[ys.min():ys.max()+1,xs.min():xs.max()+1]
             padded=np.zeros((10,vis.shape[1]),dtype=bool)
             padded[:len(vis)]=vis
             columns=tuple(map(int,_tight_ten_columns(padded)))
             tables[columns].add((ch,width))
-    return tables
+    return tables, cells
 
 
 _tight_ten_lock = Lock()
 
 
-def _tight_ten_shapes():
+def _tight_ten_shapes(*, full_cells=False):
     # Free-threaded picture workers should build this index only once.
     with _tight_ten_lock:
-        return _build_tight_ten_shapes()
+        tight, cells = _build_tight_ten_shapes()
+    return cells if full_cells else tight
 
 
 def _decode_tight_ten(key, shapes, *, outlined=False, tracked=False, key_fields=False):
@@ -901,7 +906,7 @@ def _fold_ten_columns(columns):
 def _folded_ten_shapes():
     from collections import defaultdict
     direct, loss = defaultdict(set), defaultdict(set)
-    for columns, variants in _build_tight_ten_shapes().items():
+    for columns, variants in _build_tight_ten_shapes()[0].items():
         shape = _fold_ten_columns(columns)
         if len(shape) < 2:
             continue
@@ -1102,6 +1107,113 @@ def small_key_legend(pixels, palette, tables, sample_styles):
         fields.append(_region(pixels,palette,tables,sample_styles,left,y,right-left,10,sub,bg,
                               list(parsed),None,10,bounds,"left",np.zeros_like(sub)))
     return fields if key_count >= 2 else []
+
+
+def _ten_grid(pixels, ink, bg, starts):
+    """An exact, common cell origin keeps narrow marks from splitting into punctuation."""
+    spans = []
+    for y in starts:
+        cols = np.flatnonzero(ink[y:y+10].any(0))
+        spans.append((y, int(cols[0]), int(cols[-1])+1))
+    lefts = [left for _, left, _ in spans]
+    cells = _tight_ten_shapes(full_cells=True)
+    result = []
+    for x in range(max(0, max(lefts)-9), min(lefts)+1):
+        rows = []
+        for y, _, end in spans:
+            width = (end-x+9)//10*10
+            if width < 30 or x+width > pixels.shape[1]:
+                break
+            mask = ink[y:y+10, x:x+width]
+            if not np.all(mask | (pixels[y:y+10, x:x+width] == bg)):
+                break
+            chars = [cells.get(mask[:, i:i+10].tobytes()) for i in range(0, width, 10)]
+            if not all(chars) or sum(map(has_japanese_letters, chars)) < 2:
+                break
+            rows.append((x, y, mask, [(c, i*10, 10) for i, c in enumerate(chars)]))
+        else:
+            if result:
+                return []
+            result = rows
+    return result
+
+
+def small_panel_labels(pixels, palette, sample_styles):
+    """Require repeated exact labels, either on a common grid or inside a closed rim."""
+    h, w = pixels.shape
+    if not (20 <= h <= 240 and 36 <= w <= 320):
+        return []
+    counts = np.bincount(pixels.ravel())
+    bg = int(counts.argmax())
+    flat = h < 120 and counts[bg]*4 >= 3*pixels.size
+    framed = 3 <= np.count_nonzero(counts) <= 16
+    if not (flat or framed):
+        return []
+    for pen in np.flatnonzero(counts >= 65):
+        if pen == bg:
+            continue
+        ink = pixels == pen
+        bands = np.flatnonzero(np.diff(ink.any(1), prepend=False, append=False)).reshape(-1, 2)
+        starts = [y for y, end in bands.tolist() if end-y == 9 and end < h]
+        if flat and len(starts) == len(bands) >= 2:
+            rows = []
+            for x, y, mask, letters in _ten_grid(pixels, ink, bg, starts):
+                width = mask.shape[1]
+                row = _region(pixels, palette, (), sample_styles, x, y, width, 10, mask, bg,
+                              letters, None, 10, [x, y, x+width, y+10], "left", np.zeros_like(mask))
+                if len(row["styles"]) == 1:
+                    row["source_default_style"] = next(iter(row["styles"]))
+                rows.append(row)
+            if rows:
+                return rows
+        if framed and starts:
+            rows = _outlined_menu(pixels, palette, sample_styles, ink, starts)
+            if rows:
+                return rows
+    return []
+
+
+def _outlined_menu(pixels, palette, sample_styles, ink, starts):
+    """Retain button shortcuts and demand matching paper and outline on aligned fields."""
+    groups = {}
+    for y in starts:
+        if not y:
+            continue
+        cols = np.flatnonzero(ink[y:y+9].any(0))
+        for run in np.split(cols, np.flatnonzero(np.diff(cols) > 10)+1):
+            x, end = int(run[0]), int(run[-1])+1
+            if not x or end >= pixels.shape[1] or end-x < 14:
+                continue
+            mask = ink[y-1:y+10, x-1:end+1]
+            outline = cardinal_outline(mask)
+            tile = pixels[y-1:y+10, x-1:end+1]
+            edges = np.unique(tile[outline])
+            paper = np.unique(tile[~(mask | outline)])
+            if len(edges) != 1 or len(paper) != 1 or edges[0] == paper[0]:
+                continue
+            key = tuple(_tight_ten_columns(mask[1:, 1:-1]))
+            decoded = _decode_tight_ten(key, _tight_ten_shapes(), outlined=True)
+            text = "".join(ch for ch, _, _ in decoded)
+            if len(decoded) >= 4 and re.match(r"^[A-ZＡ-Ｚ][:：]", text):
+                first = decoded[2][1]
+                decoded = [(c, dx-first, adv) for c, dx, adv in decoded[2:]]
+                x += first
+                mask, outline = mask[:, first:], outline[:, first:]
+                if mask[:, 0].any() or not np.array_equal(cardinal_outline(mask), outline):
+                    continue
+            if len(decoded) < 2 or not all(has_japanese_letters(ch) for ch, _, _ in decoded):
+                continue
+            bg, edge = int(paper[0]), int(edges[0])
+            groups.setdefault((bg, edge), []).append((x, y, end, mask, outline, decoded))
+    result = []
+    for (bg, edge), fields in groups.items():
+        for x, y, end, mask, outline, decoded in fields:
+            if not any((x == l and y != t) or (x != l and y == t) for l, t, *_ in fields):
+                continue
+            bounds = [x-1, y-1, end+1, y+10]
+            result.append(_outlined_ten_row(pixels, palette, (), sample_styles, mask, outline,
+                                            bg, edge, decoded, bounds, bounds.copy(), "left"))
+    return result
 
 
 def small_shadowless_diagram_labels(pixels,palette,tables,sample_styles):
@@ -1319,6 +1431,16 @@ def cardinal_outline(ink):
     return rim & ~ink
 
 
+def _outlined_ten_row(pixels, palette, tables, sample_styles, ink, outline, bg, edge, decoded, box, bounds, align):
+    left, top, right, bottom = box
+    letters = [(ch, dx+1 if i else 0, advance+(i == 0)) for i, (ch, dx, advance) in enumerate(decoded)]
+    row = _region(pixels, palette, tables, sample_styles, left, top, right-left, bottom-top,
+                  ink, bg, letters, edge, 10, bounds, align, outline)
+    row.pop("shadow_palette", None)
+    row["outline"] = True
+    return row
+
+
 def small_outlined_strip(pixels, palette, tables, sample_styles):
     """Read one exact 10 px text line with a closed four-neighbor outline."""
     h, w = pixels.shape
@@ -1346,12 +1468,7 @@ def small_outlined_strip(pixels, palette, tables, sample_styles):
         if not 4 <= len(decoded) <= 24 or sum(has_japanese_letters(c) for c, _, _ in decoded) < 3:
             continue
         left, right = x-1, end+1
-        letters = [(c, start+1 if i else 0, advance+(i == 0))
-                   for i, (c, start, advance) in enumerate(decoded)]
         align = "center" if abs(left-(w-right)) <= 3 else "left"
-        row = _region(pixels, palette, tables, sample_styles, left, 0, right-left, h,
-                      ink[:,left:right], bg, letters, int(edge), 10,
-                      [0 if align == "center" else left, 0, w, h], align, outline[:,left:right])
-        row.pop("shadow_palette", None)
-        row["outline"] = True
-        return row
+        bounds = [0 if align == "center" else left, 0, w, h]
+        return _outlined_ten_row(pixels, palette, tables, sample_styles, ink[:, left:right],
+                                 outline[:, left:right], bg, int(edge), decoded, [left, 0, right, h], bounds, align)

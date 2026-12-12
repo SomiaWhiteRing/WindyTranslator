@@ -1736,6 +1736,34 @@ def _solid_row(band, left, y, bg, fg, palette, tables, bearings):
     return _monochrome_field(mask[:, start:end], letters, palette, tables, bg, fg, bounds, 2)
 
 
+def _complete_solid_band(a, palette, tables, bearings, regions, bg):
+    """An object below the ink can split a 16 px cell. Verify the full 12 px band."""
+    old = regions[0]
+    x, y, w, _ = _geometry(old)
+    y += 2
+    band = a[y:y+12]
+    columns = np.flatnonzero((band != bg).any(0))
+    if not len(columns) or np.any(a[y-1, columns] != bg):
+        return regions
+    part = COLOR.sub("", old["text"])
+    rows = []
+    extended = False
+    for run in np.split(columns, np.flatnonzero(np.diff(columns) > 12) + 1):
+        left, end = int(run[0]), int(run[-1]) + 1
+        strip = band[:, left:end]
+        pen = strip[strip != bg][0]
+        row = _solid_row(strip, left, y, bg, pen, palette, tables, bearings)
+        if not row:
+            return regions
+        if left < x+w and x < end:
+            text = COLOR.sub("", row["text"])
+            if extended or text == part or not (text.startswith(part) or text.endswith(part)):
+                return regions
+            extended = True
+        rows.append(row)
+    return rows if extended else regions
+
+
 def _complete_solid_rows(a, palette, tables, bearings, regions, transparency=None):
     """Let a whole line replace a prefix or suffix, then check its immediate neighbours."""
     bg = int(np.bincount(a.ravel()).argmax())
@@ -1759,6 +1787,9 @@ def _complete_solid_rows(a, palette, tables, bearings, regions, transparency=Non
             return []
         row = _solid_row(band, 1, y, bg, pens[0], palette, tables, bearings)
         return [row] if row else []
+
+    if len(regions) == 1:
+        return _complete_solid_band(a, palette, tables, bearings, regions, bg)
 
     result = list(regions)
     for (size, fg), anchors in _observed_row_inks(a, regions).items():

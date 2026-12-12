@@ -465,8 +465,8 @@ def _explicit_source_ramps(region, original, target, reserved):
     """Measure explicitly retained source styles separately on capacity retry."""
     tags={t for row in target for c,t in row if not c.isspace()}
     source={t for row in original for c,t in row if not c.isspace()}
-    if (len(tags)<2 or not tags<=source or not region.get("ink_palette")
-            or region.get("inline_art") or not all(t in region["styles"] for t in tags)):
+    if (not tags or not tags <= source or not region.get("ink_palette") or region.get("inline_art")
+            or not all(t in region["styles"] or (t.isdecimal() and region["atlas"] is not None) for t in tags)):
         return {}
     width=region["width"]
     mask=_unpack_mask(region["ink"], count=16*width*len(original)).reshape(16*len(original),width)
@@ -509,8 +509,7 @@ def render_asset(
     try:
         return _render_asset(data, regions, atlases, target_glyphs, **options)
     except _PicturePaletteCapacityError:
-        # Retry only an otherwise unrenderable automatic palette.  A
-        # successful first pass keeps its existing colors and geometry.
+        # Only reuse measured source colours after running out of palette slots.
         if problems is not None:
             del problems[problem_count:]
         if saved_coverage is not None:
@@ -788,10 +787,10 @@ class _RegionPainter:
     def _select_colors(self):
         self.observed_ids = ()
         self.retained_ramps={}
-        if not self.surface.available and not self.automatic_style and not self.override and not self.same_letters:
+        if self.surface.reuse_palette and not self.automatic_style and not self.override and not self.same_letters:
             self.retained_ramps=_explicit_source_ramps(self.region,self.original_lines,self.target_lines,self.surface.reserved)
         self.retained_colors={tag:np.asarray([self.surface.colors[i] for i in indices],np.int32)
-                         for tag,indices in self.retained_ramps.items()} if self.surface.reuse_palette else {}
+                         for tag,indices in self.retained_ramps.items()}
         if (self.region.get("source_zero_cast_ink") and self.automatic_style and not self.override and not self.same_letters
                 and self.surface.transparent != 0 and not isinstance(self.surface.transparent, bytes)
                 and (self.surface.transparent is None or self.surface.transparent != self.region.get("shadow"))
@@ -1244,8 +1243,7 @@ class _RegionPainter:
                 self.near_colors[color] = self.surface.nearest_source_ink(color)
             index = self.near_colors[color]
         if index is None:
-            retry = ((self.automatic_style or self.retained_ramps) and not self.override
-                     and not self.same_letters and not self.surface.reuse_palette)
+            retry = not self.override and not self.same_letters and not self.surface.reuse_palette
             error = _PicturePaletteCapacityError if retry else ValueError
             raise error(f"{self.region['file']}: palette has no room for {color}")
         return index

@@ -2,6 +2,7 @@
 
 import zlib
 from collections import defaultdict
+from functools import lru_cache
 
 import numpy as np
 
@@ -11,6 +12,8 @@ from core.utils.text_processing import has_japanese_letters
 
 from .bitmap import (
     _DIAGONAL_CAST_OFFSETS,
+    _MS_MINCHO,
+    _MS_UI_GOTHIC,
     COLOR,
     _cast_shadow,
     _first_bearings,
@@ -22,6 +25,7 @@ from .bitmap import (
     _spaced_line,
     _unpack_mask,
     _unpack_pixels,
+    glyphs,
 )
 
 
@@ -461,6 +465,73 @@ def _exact_double_rim_strip(pixels, palette, tables, bearings):
                                left+2, 2, width, h-4, area, back, line,
                                None, 12, bounds, "center")
     row.pop("font_size")
+    return row
+
+
+@lru_cache(maxsize=4)
+def _bold_strokes(profile):
+    """Combine each stock glyph with a copy one pixel to its right."""
+    strokes = defaultdict(set)
+    for width, cells in glyphs(profile).items():
+        masks = np.frombuffer(b"".join(cells), np.bool_).reshape(-1, 16, width)
+        widened = np.pad(masks, ((0, 0), (0, 0), (0, 1)))
+        widened[:, :, 1:] |= masks
+        columns = widened.any(axis=1)
+        starts = columns.argmax(axis=1)
+        ends = width + 1 - columns[:, ::-1].argmax(axis=1)
+        packed = np.packbits(widened.transpose(0, 2, 1), axis=2)
+        for ch, bits, left, end in zip(cells.values(), packed, starts, ends):
+            if ch and ch.strip():
+                strokes[bits[left:end].tobytes()].add((ch, int(left), width+1))
+    return strokes
+
+
+def _bold_outlined_strip(a, palette, profiles):
+    """Require a complete rim and a unique whole-line reading in one face."""
+    h, w = a.shape
+    bg = int(a[0, 0])
+    if not 20 <= w <= 320 or np.any(a[np.ix_([0, h-1], [0, w-1])] != bg):
+        return
+    # The only colour touching the background must be the outline.
+    edge_colors = np.unique(a[cardinal_outline(a == bg)])
+    if len(edge_colors) != 1:
+        return
+    edge = int(edge_colors[0])
+    ink = (a != bg) & (a != edge)
+    if not ink.any() or ink[[0, -1]].any() or ink[:, [0, -1]].any():
+        return
+    rim = cardinal_outline(ink)
+    if not np.array_equal(rim, a == edge) or any(np.unique(line[mask]).size > 1 for line, mask in zip(a, ink)):
+        return
+    readings = {}
+    for profile in profiles:
+        if profile not in (0, 2, _MS_UI_GOTHIC, _MS_MINCHO):
+            continue
+        strokes = _bold_strokes(profile)
+        for pad in range(17-h):
+            mask = np.pad(ink, ((pad, 16-h-pad), (0, 0)))
+            hit = _spaced_line(mask, strokes, compact=True)
+            if hit and sum(has_japanese_letters(c) for c, _, _ in hit[1]) >= 2:
+                x, line = hit
+                readings.setdefault("".join(c for c, _, _ in line), (pad, x, line))
+    if len(readings) != 1:
+        return
+    pad, x, line = next(iter(readings.values()))
+    cuts = [0, *(x+dx for _, dx, _ in line[1:]), w]
+    if any(l >= r for l, r in zip(cuts, cuts[1:])):
+        return
+    letters = [(c, l, r-l) for (c, _, _), l, r in zip(line, cuts, cuts[1:])]
+    # Sample colours on the logical font baseline to keep the gradient in
+    # phase. The original glyphs and border retain their exact pixels.
+    padding = ((pad, 16-h-pad), (0, 0))
+    data = (0, 0, w, 1, [letters], np.pad(ink, padding), np.full((16, 1), bg, a.dtype), None, None)
+    row = _sample_styles(data, np.pad(a, padding, constant_values=bg), palette, ())
+    bounds = [0, 0, w, h]
+    row.update(kind="fixed", height=h, clip_top=pad, limits=bounds,
+               placement={"align": "left", "bounds": bounds.copy()}, outline=True,
+               shadow=edge, source_shadow=_pack_mask(np.pad(rim, padding)))
+    if len(row["styles"]) == 1:
+        row["source_default_style"] = next(iter(row["styles"]))
     return row
 
 

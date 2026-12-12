@@ -484,6 +484,9 @@ def _verify_source_regions(source, tables, bearings, row_profiles, regions, *, n
                     regions = captions._bounded_packed_caption_pane(pixels, palette, bearings, row) or regions
                 if upper is not None:
                     regions = [upper, *regions]
+                elif (len(regions) == 1 and regions[0] is row and row.get("uncertain")
+                      and row["height"] == 16 and row.get("shadow") is None and not row.get("clip_top")):
+                    regions = captions._complete_solid_rows(pixels, palette, tables, bearings, regions)
     if row_profiles and len(regions) >= 2:
         recovered = captions._recover_proved_source_rows(pixels, palette, tables, row_profiles, bearings, regions)
         regions.extend(r for r in recovered if not decoration._source_layer_owns_ink(pixels, r))
@@ -557,6 +560,8 @@ class _ProjectScan:
             self.known[region["file"]][key] = region
         self.assets = {}
         self.previous = self.game / "StringScripts_Origin" / "PictureText"
+        # Recompute full exports from the original, reusing IDs for unchanged fields.
+        # Only additive scans keep previous regions in self.known.
         self.prior_ids = defaultdict(dict)
         previous_layout = self.previous / "layout.json"
         if not previous_layout.is_file():
@@ -841,7 +846,7 @@ class _ProjectScan:
                 source = load_image(data)
             regions = _verify_source_regions(
                 source, self.tables, self.bearings, self.row_profiles, regions,
-                new=not self.known.get(filename) and not self.prior_ids.get(filename),
+                new=not self.known.get(filename),
                 japanese=self.japanese_source,
             )
             if not regions:
@@ -997,7 +1002,7 @@ class _ProjectScan:
                 return
             size = image.size
         if (not retry and not (cols or rows) and not self.known.get(filename)
-                and not self.prior_ids.get(filename) and 128 <= size[1] <= 1024 and size[1] % 16 == 0):
+                and 128 <= size[1] <= 1024 and size[1] % 16 == 0):
             banks = self.vertical_picture_banks
             bank = banks.get(actual.casefold())
             if bank is None and self.preferred[stem.casefold()] == path:
@@ -1040,8 +1045,7 @@ class _ProjectScan:
         # Tiny regions cannot hold a replacement at the scan scale.
         regions = [r for r in regions if r["height"] > 7]
         single = not (cols or rows or retry)
-        new_picture = (self.japanese_source and not (cols or rows)
-                       and not self.known.get(filename) and not self.prior_ids.get(filename))
+        new_picture = self.japanese_source and not (cols or rows) and not self.known.get(filename)
         if self.japanese_source and single and scale == 1 and regions:
             if image is None:
                 image = load_image(data)
@@ -1192,7 +1196,7 @@ class _ProjectScan:
             if any(0 < len(group) and all(r.get("uncertain") and r["width"] <= 20 for r in group.values())
                    for group in card_regions.values()):
                 for name, data, new_row in templates._peer_witnessed_caption_cards(cards, card_regions, self.bearings, self.stop_event):
-                    if self.known.get(name) or self.prior_ids.get(name):
+                    if self.known.get(name):
                         continue
                     for key in card_regions.get(name, ()):
                         self.assets.pop(key, None)
@@ -1210,7 +1214,7 @@ class _ProjectScan:
             for name, seen in by_file.items():
                 if self.stop_event is not None and self.stop_event.is_set():
                     return
-                if (len(seen) < 2 or self.known.get(name) or self.prior_ids.get(name)
+                if (len(seen) < 2 or self.known.get(name)
                         or any(r.get("scale", 1) != 1 or r.get("grid") for r in seen.values())):
                     continue
                 path = self.originals / name
@@ -1264,7 +1268,7 @@ class _ProjectScan:
             for key, region in self.assets.items():
                 final[region["file"]][key] = region
             for filename, added in final.items():
-                if self.japanese_source and not self.known.get(filename) and not self.prior_ids.get(filename):
+                if self.japanese_source and not self.known.get(filename):
                     source = self.originals / filename
                     rejected = set(_keyboard_cells(added, source, self.runtime_cell_shapes))
                     rejected.update(decoration._unclaimed_cast_fragments(added, source))
