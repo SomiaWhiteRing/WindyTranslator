@@ -280,6 +280,40 @@ def _witnessed_repeat(pixels, covered):
     return result
 
 
+def _unshaded_fill(a, x, y, ink, fg, peers=()):
+    """Recover only the ink. Demand agreement on every exposed background pixel."""
+    h, w = ink.shape
+    tile = a[y:y+h, x:x+w]
+    if not np.array_equal(tile == fg, ink):
+        return
+    exposed = ~ink
+    colors = np.where(exposed, tile, 255).min(1)
+    flat = (colors == np.where(exposed, tile, 0).max(1)) & exposed.any(1)
+    if flat.any() and not np.ptp(colors[flat]):
+        if flat.all():
+            return np.full_like(tile, colors[0])
+        # A line crossing into tiled scenery can have a flat top or bottom.
+        origin = max(0, x-16)
+        strip = a[y:y+h, origin:x+w+16][~flat]
+        repeat = _witnessed_repeat(strip, strip == fg)
+        if repeat is not None:
+            base = np.full_like(tile, colors[flat][0])
+            base[~flat] = repeat[:, x-origin:x+w-origin]
+            return base
+
+    # An unlettered copy of a panel may be offset horizontally in another frame.
+    result = None
+    for other in peers:
+        views = np.lib.stride_tricks.sliding_window_view(other[y:y+h], w, axis=1).transpose(1, 0, 2)
+        for plate in views[(views[:, exposed] == tile[exposed]).all(1)]:
+            if np.any(plate == fg):
+                continue
+            if result is not None and not np.array_equal(result, plate):
+                return
+            result = plate
+    return result
+
+
 def _witnessed_block_fill(lane, covered):
     """Restore color blocks from their visible edges, without guessing a hue."""
     filled = lane.copy()

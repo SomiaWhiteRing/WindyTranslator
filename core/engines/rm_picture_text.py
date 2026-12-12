@@ -500,6 +500,8 @@ def _verify_source_regions(source, tables, bearings, row_profiles, regions, *, n
                     regions = sidebar
                 elif japanese and source.mode == "P" and len(regions) >= 5:
                     regions = captions._recover_compact_caption_body(pixels, palette, bearings, regions)
+    if new and japanese and opaque and source.mode == "P":
+        regions = captions._verify_whole_words(pixels, palette, bearings, regions)
     return regions
 
 
@@ -594,6 +596,8 @@ class _ProjectScan:
         self.pending = []
 
         self.peers = defaultdict(list)
+        self.standalone = defaultdict(list)
+        self.framed_sizes = set()
         self.dialogue_files = {}
         self.alignment_changed = False
         # Worker measurements belong only to the regions actually measured.
@@ -1016,6 +1020,8 @@ class _ProjectScan:
                 uses = {(cols,rows,0)}
         if not retry:
             self.peers[size].append((filename, path))
+            if self.japanese_source and not (cols or rows) and not self.known.get(filename):
+                self.standalone[size].append((filename, path))
             if self.japanese_source and not (cols or rows) and size in ((320, 80), (320, 240)):
                 self.dialogue_files[filename] = saved if saved.is_file() else path
         regions = []
@@ -1105,10 +1111,26 @@ class _ProjectScan:
             )
         if new_picture and single and scale == 1 and image is not None:
             regions = _complete_picture_edges(image, self.tables, self.bearings, regions)
+            if regions and size not in self.framed_sizes and templates._framed_pixels(image) is not None:
+                self.framed_sizes.add(size)
         if regions:
             self.record_regions(filename, data, regions, scale, cols, rows, source=image)
 
     def recover_peers(self):
+        if self.framed_sizes:
+            existing = defaultdict(dict)
+            for key, region in self.assets.items():
+                existing[region["file"]][key] = region
+            for size in sorted(self.framed_sizes):
+                files = self.standalone[size]
+                # Only compare small sets of stills; a bank of animation frames
+                # must not trigger an all-pairs scan.
+                if not 2 <= len(files) <= 32:
+                    continue
+                for name, data, rows in templates._framed_peer_rows(
+                    files, self.originals, existing, self.bearings, self.stop_event
+                ):
+                    self.record_regions(name, data, rows, 1, fresh=existing[name])
         if len(self.dialogue_files) > 1:
             fresh = defaultdict(dict)
             for key, region in self.assets.items():

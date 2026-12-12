@@ -26,6 +26,8 @@ from .bitmap import (
     _unpack_mask,
     _unpack_pixels,
 )
+from .menus import _unshaded_fill
+from .outlines import _bold_line
 
 
 def _observed_row_inks(a, old):
@@ -1705,14 +1707,110 @@ def _monochrome_ink(a, palette):
 def _monochrome_field(mask, letters, palette, tables, bg, fg, bounds, clip):
     x, y, _, bottom = bounds
     width = mask.shape[1]
-    observed = np.where(mask, fg, bg).astype(np.uint8)
-    spec = (0, 0, width, 1, [letters], mask, np.full((16, 1), bg, np.uint8), None, "spaced")
+    paper = np.full((16, 1), bg, np.uint8) if np.isscalar(bg) else bg
+    observed = np.where(mask, fg, paper).astype(np.uint8)
+    spec = (0, 0, width, 1, [letters], mask, paper, None, "spaced")
     row = _sample_styles(spec, observed, palette, tables)
     row.update(x=x, y=y, height=bottom - y, clip_top=clip, kind="fixed", limits=bounds,
                placement={"align": "left", "bounds": bounds.copy()})
     if row["atlas"] is None and len(row["styles"]) == 1:
         row["source_default_style"] = next(iter(row["styles"]))
     return row
+
+
+def _verify_whole_words(a, palette, bearings, regions):
+    """Keep provisional fragments for layout recovery, then check both ends."""
+    candidates = (r for r in regions if r.get("uncertain") and r.get("kind") == "fixed"
+                  and not r.get("outline") and not r.get("vertical") and r["height"] <= 16
+                  and COLOR.sub("", r["text"]).isalnum())
+    result = list(regions)
+    for (size, pen), group in _observed_row_inks(a, candidates).items():
+        if size != 12:
+            continue
+        for r in group:
+            x, y, w, h = _geometry(r)
+            top = y + 2 - r.get("clip_top", 0)
+            if top < 0 or top+12 > len(a):
+                continue
+            band = a[top:top+12] == pen
+            cols = np.flatnonzero(band.any(0))
+            cuts = np.flatnonzero(np.diff(cols) > 5)
+            before, after = cuts[cols[cuts] < x], cuts[cols[cuts+1] >= x+w]
+            if not len(cols):
+                continue
+            l = min(x, int(cols[before[-1]+1] if len(before) else cols[0]))
+            end = max(x+w, int(cols[after[0]] if len(after) else cols[-1])+1)
+            if (l == x and end == x+w) or any(
+                q is not r and q["x"] < end and l < q["x"]+q["width"]
+                and q["y"] < top+12 and top < q["y"]+q["height"] for q in result
+            ):
+                continue
+            ink = band[:, l:end]
+            mask = np.pad(ink, ((2, 2), (0, 0)))
+            hit = bearings._decode_tracked(mask, "strokes")
+            if not hit:
+                # Even a single proved neighbour invalidates an isolated suffix.
+                if _adjoining_letter(mask[:, :x-l], bearings, True) or _adjoining_letter(mask[:, x+w-l:], bearings, False):
+                    result.remove(r)
+                continue
+            part = COLOR.sub("", r["text"])
+            word = "".join(c for c, _, _ in hit[1])
+            if hit[0] or not word.isalnum() or part == word or part not in word:
+                continue
+            bg = _unshaded_fill(a, l, top, ink, pen)
+            if bg is None:
+                result.remove(r)
+            else:
+                paper = np.pad(bg, ((2, 2), (0, 0)))
+                result[result.index(r)] = _monochrome_field(mask, hit[1], palette, (), paper, pen,
+                                                            [l, top, end, top+12], 2)
+    return result
+
+
+def _adjoining_letter(mask, bearings, left):
+    cols = np.flatnonzero(mask.any(0))
+    if len(cols) < 5:
+        return False
+    shape = np.packbits(mask[:, cols[0]:cols[-1]+1].T, axis=1).tobytes()
+    for w in range(5, min(12, len(shape)//2)+1):
+        key = shape[-2*w:] if left else shape[:2*w]
+        if any(has_japanese_letters(c) for c, _, _ in bearings.strokes.get(key, ())):
+            return True
+    return False
+
+
+def _plain_bold_rows(a, palette, profiles):
+    """Use blank gutters to isolate lines from taller artwork on the same fill."""
+    counts = np.bincount(a.ravel())
+    bg = int(counts.argmax())
+    if counts[bg] * 4 < a.size * 3:
+        return []
+    ink = a != bg
+    columns = np.flatnonzero(ink.any(0))
+    result = []
+    for group in np.split(columns, np.flatnonzero(np.diff(columns) > 6) + 1):
+        if len(group) < 24:
+            continue
+        start, end = int(group[0]), int(group[-1])+1
+        for y, bottom in _ink_runs(ink[:, start:end].any(1)).tolist():
+            if not 9 <= bottom-y <= 13:
+                continue
+            xs = np.flatnonzero(ink[y:bottom, start:end].any(0))
+            if np.diff(xs).max(initial=0) > 6:
+                continue
+            l, r = start + int(xs[0]), start + int(xs[-1])+1
+            mask = ink[y:bottom, l:r]
+            pens = a[y:bottom, l:r][mask]
+            if np.ptp(pens) or np.any(mask & ~np.pad(mask[:, 1:], ((0,0),(0,1)))
+                                        & ~np.pad(mask[:, :-1], ((0,0),(1,0)))):
+                continue
+            hit = _bold_line(mask, profiles)
+            if hit:
+                pad, letters = hit
+                padded = np.pad(mask, ((pad, 16-len(mask)-pad), (0, 0)))
+                result.append(_monochrome_field(padded, letters, palette, (), bg, int(pens[0]),
+                                                [l, y, r, bottom], pad))
+    return result
 
 
 def _solid_row(band, left, y, bg, fg, palette, tables, bearings):

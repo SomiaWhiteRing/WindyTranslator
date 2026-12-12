@@ -1109,7 +1109,7 @@ def small_key_legend(pixels, palette, tables, sample_styles):
     return fields if key_count >= 2 else []
 
 
-def _ten_grid(pixels, ink, bg, starts):
+def _ten_grid(ink, starts):
     """An exact, common cell origin keeps narrow marks from splitting into punctuation."""
     spans = []
     for y in starts:
@@ -1118,19 +1118,21 @@ def _ten_grid(pixels, ink, bg, starts):
     lefts = [left for _, left, _ in spans]
     cells = _tight_ten_shapes(full_cells=True)
     result = []
-    for x in range(max(0, max(lefts)-9), min(lefts)+1):
+    origins = range(max(0, max(lefts)-9), min(lefts)+1)
+    for x, step in product(origins, (10, 11)):
         rows = []
         for y, _, end in spans:
-            width = (end-x+9)//10*10
-            if width < 30 or x+width > pixels.shape[1]:
+            width = (end-x-1)//step*step + 10
+            if width < 20 or x+width > ink.shape[1]:
                 break
             mask = ink[y:y+10, x:x+width]
-            if not np.all(mask | (pixels[y:y+10, x:x+width] == bg)):
+            if end > x+width or (step > 10 and mask[:, 10::step].any()):
                 break
-            chars = [cells.get(mask[:, i:i+10].tobytes()) for i in range(0, width, 10)]
+            offsets = range(0, width, step)
+            chars = [cells.get(mask[:, i:i+10].tobytes()) for i in offsets]
             if not all(chars) or sum(map(has_japanese_letters, chars)) < 2:
                 break
-            rows.append((x, y, mask, [(c, i*10, 10) for i, c in enumerate(chars)]))
+            rows.append((x, y, mask, [(c, i, min(step, width-i)) for c, i in zip(chars, offsets)]))
         else:
             if result:
                 return []
@@ -1141,12 +1143,12 @@ def _ten_grid(pixels, ink, bg, starts):
 def small_panel_labels(pixels, palette, sample_styles):
     """Require repeated exact labels, either on a common grid or inside a closed rim."""
     h, w = pixels.shape
-    if not (20 <= h <= 240 and 36 <= w <= 320):
+    if h < 20 or w < 30:
         return []
     counts = np.bincount(pixels.ravel())
     bg = int(counts.argmax())
-    flat = h < 120 and counts[bg]*4 >= 3*pixels.size
-    framed = 3 <= np.count_nonzero(counts) <= 16
+    flat = counts[bg]*4 >= 3*pixels.size
+    framed = h <= 240 and w <= 320 and 3 <= np.count_nonzero(counts) <= 16
     if not (flat or framed):
         return []
     for pen in np.flatnonzero(counts >= 65):
@@ -1157,8 +1159,11 @@ def small_panel_labels(pixels, palette, sample_styles):
         starts = [y for y, end in bands.tolist() if end-y == 9 and end < h]
         if flat and len(starts) == len(bands) >= 2:
             rows = []
-            for x, y, mask, letters in _ten_grid(pixels, ink, bg, starts):
+            for x, y, mask, letters in _ten_grid(ink, starts):
                 width = mask.shape[1]
+                if width < 30 or not np.all(mask | (pixels[y:y+10, x:x+width] == bg)):
+                    rows = []
+                    break
                 row = _region(pixels, palette, (), sample_styles, x, y, width, 10, mask, bg,
                               letters, None, 10, [x, y, x+width, y+10], "left", np.zeros_like(mask))
                 if len(row["styles"]) == 1:

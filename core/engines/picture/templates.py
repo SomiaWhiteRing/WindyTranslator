@@ -11,7 +11,7 @@ from hashlib import sha256
 import numpy as np
 from PIL import UnidentifiedImageError
 
-from core.engines.rm_small_text import _region as _small_bitmap_region
+from core.engines.rm_small_text import _region as _small_bitmap_region, _ten_grid
 from core.utils.text_processing import has_japanese_letters
 
 from .bitmap import (
@@ -30,8 +30,97 @@ from .bitmap import (
     _unpack_pixels,
     load_image,
 )
+from .captions import _monochrome_field
 from .layout import _strip_header
-from .menus import _witnessed_repeat
+from .menus import _unshaded_fill, _witnessed_repeat
+
+
+def _overlay_lines(ink, size, bearings):
+    """Decode whole runs, without splitting at blank columns inside a character."""
+    for y in np.flatnonzero(ink.any(1)).tolist():
+        rows = ink[y:y+size]
+        if len(rows) != size or not rows[:-1].any(1).all():
+            continue
+        cols = np.flatnonzero(rows[:-1].any(0))
+        for run in np.split(cols, np.flatnonzero(np.diff(cols) > 8)+1):
+            left, end = int(run[0]), int(run[-1])+1
+            if end-left < size or rows[-1, left:end].any() or (y and ink[y-1, left:end].any()):
+                continue
+            if size == 10:
+                start = max(0, left-4)
+                for offset, _, mask, letters in _ten_grid(rows[:, start:end+5], [0]):
+                    yield start+offset, y, mask[:-1], letters
+            else:
+                mask = rows[:-1, left:end+1]
+                hit = bearings._decode_tracked(np.pad(mask, ((2, 3), (0, 0))), "strokes")
+                if hit and sum(has_japanese_letters(c) for c, _, _ in hit[1]) >= 2:
+                    offset, letters = hit
+                    yield left+offset, y, mask[:, offset:], letters
+
+
+def _frame_annotations(a, palette, peers, existing, bearings):
+    """Recover changed lettering only when the scene behind it is also known."""
+    changed = np.logical_or.reduce([a != peer for peer in peers])
+    taken = np.zeros_like(changed)
+    for r in existing:
+        x, y, w, h = _geometry(r)
+        taken[y:y+h, x:x+w] = True
+    result = []
+    for pen in np.flatnonzero(np.bincount(a[changed]) >= 30):
+        ink = a == pen
+        for size in (12, 10):
+            for x, y, mask, letters in _overlay_lines(ink, size, bearings):
+                h, w = mask.shape
+                area = np.s_[y:y+h, x:x+w]
+                if taken[area].any() or not changed[area][mask].any():
+                    continue
+                bg = _unshaded_fill(a, x, y, mask, pen, peers)
+                if bg is None:
+                    continue
+                bounds = [x, y, x+w, y+h]
+                if size == 12:
+                    pad = ((2, 3), (0, 0))
+                    row = _monochrome_field(np.pad(mask, pad), letters, palette, (),
+                                            np.pad(bg, pad), int(pen), bounds, 2)
+                else:
+                    row = _small_bitmap_region(a, palette, (), _sample_styles, x, y, w, h, mask,
+                                               bg, letters, None, size, bounds, "left", np.zeros_like(mask))
+                taken[area] = True
+                result.append(row)
+    return result
+
+
+def _framed_pixels(image):
+    if image.mode == "P" and image.info.get("transparency") is None:
+        a = np.asarray(image)
+        if not np.ptp(np.r_[a[0], a[-1], a[:, 0], a[:, -1]]) and np.count_nonzero(a == a[0, 0])*2 < a.size:
+            return a
+
+
+def _framed_peer_rows(files, originals, existing, bearings, stop_event):
+    """Compare opaque frames sharing an indexed palette and a uniform outer border."""
+    groups = defaultdict(list)
+    for name, path in files:
+        if stop_event is not None and stop_event.is_set():
+            return
+        if any(r["scale"] != 1 or r.get("grid") for r in existing.get(name, {}).values()):
+            continue
+        saved = originals / name
+        data = (saved if saved.is_file() else path).read_bytes()
+        image = load_image(data)
+        a = _framed_pixels(image)
+        if a is not None:
+            groups[bytes(image.getpalette()), a[0, 0]].append((name, data, a))
+    for (colors, _), group in groups.items():
+        if len(group) < 2 or not any(existing.get(key) for key, _, _ in group):
+            continue
+        palette = np.frombuffer(colors, np.uint8).reshape(-1, 3)
+        for name, data, a in group:
+            peers = [b for _, _, b in group if b is not a and np.count_nonzero(a != b)*4 < a.size]
+            if peers:
+                rows = _frame_annotations(a, palette, peers, existing[name].values(), bearings)
+                if rows:
+                    yield name, data, rows
 
 
 def _choice_window_cursor(a, top):

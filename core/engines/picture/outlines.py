@@ -486,6 +486,43 @@ def _bold_strokes(profile):
     return strokes
 
 
+def _word_baselines(ink):
+    """At a word space, allow one baseline change without dropping a stroke."""
+    columns = np.flatnonzero(ink.any(0))
+    gaps = columns[1:][np.diff(columns) > 4].tolist()
+    for pad in range(17-len(ink)):
+        mask = np.pad(ink, ((pad, 16-len(ink)-pad), (0, 0)))
+        yield pad, mask
+        for split in gaps:
+            for dy in (-1, 1):
+                if mask[-1 if dy > 0 else 0, split:].any():
+                    continue
+                shifted = mask.copy()
+                shifted[:, split:] = np.roll(mask[:, split:], dy, axis=0)
+                yield pad, shifted
+
+
+def _bold_line(ink, profiles):
+    """Require one reading of all strokes, including separately positioned words."""
+    w = ink.shape[1]
+    readings = {}
+    fonts = [_bold_strokes(p) for p in profiles if p in (0, 2, _MS_UI_GOTHIC, _MS_MINCHO)]
+    for pad, mask in _word_baselines(ink):
+        for strokes in fonts:
+            hit = _spaced_line(mask, strokes, compact=True)
+            if hit and sum(has_japanese_letters(c) for c, _, _ in hit[1]) >= 2:
+                x, line = hit
+                readings.setdefault("".join(c for c, _, _ in line), (pad, x, line))
+    if len(readings) != 1:
+        return
+    pad, x, line = next(iter(readings.values()))
+    cuts = [0, *(x+dx for _, dx, _ in line[1:]), w]
+    if any(l >= r for l, r in zip(cuts, cuts[1:])):
+        return
+    letters = [(c, l, r-l) for (c, _, _), l, r in zip(line, cuts, cuts[1:])]
+    return pad, letters
+
+
 def _bold_outlined_strip(a, palette, profiles):
     """Require a complete rim and a unique whole-line reading in one face."""
     h, w = a.shape
@@ -503,24 +540,10 @@ def _bold_outlined_strip(a, palette, profiles):
     rim = cardinal_outline(ink)
     if not np.array_equal(rim, a == edge) or any(np.unique(line[mask]).size > 1 for line, mask in zip(a, ink)):
         return
-    readings = {}
-    for profile in profiles:
-        if profile not in (0, 2, _MS_UI_GOTHIC, _MS_MINCHO):
-            continue
-        strokes = _bold_strokes(profile)
-        for pad in range(17-h):
-            mask = np.pad(ink, ((pad, 16-h-pad), (0, 0)))
-            hit = _spaced_line(mask, strokes, compact=True)
-            if hit and sum(has_japanese_letters(c) for c, _, _ in hit[1]) >= 2:
-                x, line = hit
-                readings.setdefault("".join(c for c, _, _ in line), (pad, x, line))
-    if len(readings) != 1:
+    hit = _bold_line(ink, profiles)
+    if not hit:
         return
-    pad, x, line = next(iter(readings.values()))
-    cuts = [0, *(x+dx for _, dx, _ in line[1:]), w]
-    if any(l >= r for l, r in zip(cuts, cuts[1:])):
-        return
-    letters = [(c, l, r-l) for (c, _, _), l, r in zip(line, cuts, cuts[1:])]
+    pad, letters = hit
     # Sample colours on the logical font baseline to keep the gradient in
     # phase. The original glyphs and border retain their exact pixels.
     padding = ((pad, 16-h-pad), (0, 0))

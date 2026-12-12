@@ -1593,7 +1593,8 @@ def recognize(
                 if strip:
                     return image, scale, [strip]
             else:
-                regions = small_panel_labels(a, palette, _sample_styles)
+                regions = (small_panel_labels(a, palette, _sample_styles)
+                           or captions._plain_bold_rows(a, palette, profiles))
         elif original_indexed:
             regions = reader.finish_indexed_rows(regions)
         if not regions and reader.source_indexed and 11 <= h <= 16:
