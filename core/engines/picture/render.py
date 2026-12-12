@@ -1,0 +1,1276 @@
+"""Lay out translated text and paint it on preserved source pixels."""
+
+import struct
+import zlib
+from collections import Counter, defaultdict
+from functools import lru_cache
+from io import BytesIO
+from itertools import chain
+
+import numpy as np
+from PIL import Image
+
+from core.engines.picture_blocks import PictureLayoutError, PictureWidthError
+from core.utils.message_widths import query_glyphs
+from core.utils.text_processing import has_japanese_letters
+
+from .bitmap import (
+    _DIAGONAL_CAST_OFFSETS,
+    COLOR,
+    _cast_shadow,
+    _geometry,
+    _glyph_pixels,
+    _indexed,
+    _plain_lines,
+    _styled_lines,
+    _unpack_mask,
+    _unpack_pixels,
+    load_image,
+)
+from .layout import (
+    checked_placement,
+    default_placement,
+    is_fitted_strip,
+    load_layout,
+    load_placements,
+    placement_limits,
+)
+
+
+class TranslationBounds:
+    """Use the import renderer and the project's saved placement for fixed fields."""
+    def __init__(self, folder, originals, encoding, language):
+        from core.engines.picture_blocks import editor_settings
+        self.folder = folder
+        self.originals = originals
+        self.assets, self.atlases = load_layout(folder)
+        self.placements = load_placements(folder)
+        self.fit = set(editor_settings(folder).get("fit_width", ()))
+        self.encoding, self.language = encoding, language
+
+    def width(self, key):
+        r = self.assets.get(key)
+        if r is None or (r["kind"] == "banner" and r["file"] in self.fit):
+            return None
+        bounds = (self.placements[key]["bounds"] if key in self.placements
+                  else r["center_layout"]["bounds"] if "center_layout" in r
+                  else r.get("text_space", default_placement(r)["bounds"]))
+        return bounds[2] - bounds[0]
+
+    def problems(self, entries):
+        if not entries:
+            return {}
+        chars = set().union(*(render_characters([(self.assets[key], text)]) for key, text in entries))
+        glyphs = query_picture_glyphs(self.encoding, chars, self.folder.parent.parent,
+                              font_language=self.language) if chars else {}
+        issues = {}
+        for key, text in entries:
+            r = self.assets[key]
+            if render_characters([(r, text)]) - glyphs.keys():
+                continue
+            data = (self.originals / r["file"]).read_bytes()
+            try:
+                render_asset(data, [(r, text)], self.atlases, glyphs, placements=self.placements)
+            except PictureLayoutError as error:
+                issues[key] = str(error)
+        return issues
+
+
+def glyph_key(region, char):
+    return (region["font_size"], char) if "font_size" in region else char
+
+
+@lru_cache(maxsize=8192)
+def _glyph_bounds(glyph):
+    _, dx, dy, width, height, bits = glyph
+    yy, xx = np.nonzero(np.frombuffer(bits.encode(), np.uint8).reshape(height, width) == 49)
+    if xx.size:
+        return (dx + int(xx.min()), dy + int(yy.min()), dx + int(xx.max()) + 1, dy + int(yy.max()) + 1)
+    return None
+
+
+def query_picture_glyphs(encoding, keys, game, font_language=None):
+    sizes = defaultdict(set)
+    for key in keys:
+        size, char = key if isinstance(key, tuple) else (12, key)
+        sizes[size].add(char)
+    glyphs = {}
+    for size, chars in sizes.items():
+        table = query_glyphs(encoding, chars, game, size=size, font_language=font_language)
+        glyphs.update({(size, c) if size != 12 else c: mask for c, mask in table.items()})
+    return glyphs
+
+
+def _inline_styled_lines(region, text):
+    art=region.get("inline_art")
+    if not art:
+        default = region.get("source_default_style", "0")
+        if (default == "0" and region.get("atlas") is None and region.get("ink_palette")
+                and not COLOR.search(text)):
+            source = region.get("text", "")
+            tags = set(COLOR.findall(source))
+            if COLOR.match(source) and len(tags) == 1:
+                measured = next(iter(tags))
+                if measured.startswith("#") and measured in region.get("styles", {}):
+                    default = measured
+        return _styled_lines(text, default)
+    if any(0xE000<=ord(c)<0xE100 for c in text):
+        raise PictureLayoutError(region,1,0,"图案占位符无效")
+    for n in range(len(art)):
+        token=f"⟦{n+1}⟧"
+        if text.count(token)!=1:
+            raise PictureLayoutError(region,1,0,f"必须保留一处图案占位符 {token}")
+        text=text.replace(token,chr(0xE000+n))
+    if "⟦" in text or "⟧" in text:
+        raise PictureLayoutError(region,1,0,"图案占位符无效")
+    return _styled_lines(text,region.get("source_default_style","0"))
+
+
+@lru_cache(maxsize=4096)
+def _upscale_picture_glyph(glyph, scale, baseline):
+    advance,dx,dy,w,h,bits=glyph
+    pixels=np.frombuffer(bits.encode("ascii"),np.uint8).reshape(h,w)
+    expanded=pixels.repeat(scale,0).repeat(scale,1)
+    return (advance*scale,dx*scale,(dy+baseline)*scale-baseline,w*scale,h*scale,
+            expanded.tobytes().decode("ascii"))
+
+
+def _source_inline_glyphs(region, canvas, normal):
+    art=region.get("inline_art")
+    if not art:
+        return normal,{}
+    x,y=region["x"],region["y"]
+    background=_unpack_pixels(region["background"]).reshape(16,-1)
+    glyphs=dict(normal)
+    sprites={}
+    for n,(start,width) in enumerate(art):
+        ch=chr(0xE000+n)
+        raw=canvas[y:y+16,x+start:x+start+width]
+        if raw.shape!=(16,width):
+            raise PictureLayoutError(region,1,0,"原图图案超出范围")
+        sprites[ch]=raw
+        backing=background if background.shape[1]==1 else background[:,start:start+width]
+        bits=np.where(raw!=backing,49,48).astype(np.uint8).tobytes().decode("ascii")
+        glyphs[glyph_key(region,ch)]=(width,0,-2,width,16,bits)
+    return glyphs,sprites
+
+
+def render_characters(regions):
+    chars = set()
+    for region, text in regions:
+        if text != region["text"]:
+            try:
+                lines = _inline_styled_lines(region,text)
+            except PictureLayoutError:
+                # Invalid art markers are a per-image drawing error. Do
+                # not let one unfinished translation abort glyph probing.
+                continue
+            if _plain_lines(lines) != _plain_lines(_inline_styled_lines(region,region["text"])):
+                chars.update(glyph_key(region,ch) for line in lines for ch,_ in line
+                             if not (region.get("inline_art") and 0xE000<=ord(ch)<0xE100))
+    return chars
+
+
+def _resize_strip(canvas, r, width):
+    # Work on the erased window, including its top and bottom borders. Keep
+    # both end caps and splice source columns; never stretch letters/corners.
+    x, y, w, h = _geometry(r)
+    clean = canvas.copy()
+    clean[y : y + h, x : x + w] = _unpack_pixels(r["background"]).reshape(h, -1)
+    mid = clean[:, x : x + w]
+    if width < w:
+        drop = w - width
+
+        def seam(i):
+            # Where the removed span joins, compare the two overlapping columns.
+            if i == 0 or i == width:
+                return (mid.shape[0] + 1, 0)
+            return (
+                np.count_nonzero(mid[:, i - 1] != mid[:, i + drop - 1])
+                + np.count_nonzero(mid[:, i] != mid[:, i + drop]),
+                abs(2 * i - width),
+            )
+
+        cut = min(range(width + 1), key=seam)
+        mid = np.concatenate((mid[:, :cut], mid[:, cut + drop :]), axis=1)
+    elif width > w:
+        # Pick the shortest best-matching horizontal repeat, e.g. 1 for
+        # a flat fill, >1 for a tiled or dithered frame.
+        periods = range(1, min(32, w // 2) + 1)
+        period = min(periods, key=lambda n: np.mean(mid[:, n:] != mid[:, :-n]), default=1)
+        at = max(period, w // 2)
+        tile = mid[:, at - period : at]
+        fill = np.take(tile, np.arange(width - w) % period, axis=1)
+        mid = np.concatenate((mid[:, :at], fill, mid[:, at:]), axis=1)
+    return np.concatenate((clean[:, :x], mid, clean[:, x + w :]), axis=1)
+
+
+def _right_aligned_rows(region, lines, glyphs, width, wrap, row_indent, use_source_edge):
+    """Wrap and position using the same visible extents, including explicit blanks."""
+    margins = []
+    if use_source_edge:
+        sw = region["width"]
+        packed = _unpack_pixels(region["ink"])
+        n = len(region["advances"])
+        mask = np.unpackbits(packed)[:n*16*sw].reshape(n, 16, sw)
+        clip = region.get("clip_top", 0)
+        pitch = region.get("row_pitch", 16)
+        for i, line in enumerate(_styled_lines(region["text"])):
+            row_top = i * pitch - clip
+            visible = mask[i, max(0, -row_top):max(0, region["height"] - row_top)]
+            columns = np.flatnonzero(visible.any(axis=0))
+            tail = 0
+            for j in range(len(line) - 1, -1, -1):
+                if not line[j][0].isspace():
+                    break
+                tail += region["advances"][i][j]
+            margins.append(max(0, sw - 1 - int(columns[-1]) - tail) if columns.size else 0)
+
+    rows = []
+    for li, line in enumerate(lines):
+        start = 0
+        while True:
+            i = len(rows)
+            anchor = width - (margins[i] if i < len(margins) else 0)
+            pen = right = tail = 0
+            left = None
+            stop = start
+            for ch, _ in line[start:]:
+                glyph = glyphs[glyph_key(region, ch)]
+                bounds = _glyph_bounds(glyph)
+                near = pen + bounds[0] if bounds else pen
+                next_left = near if left is None else min(left, near)
+                next_right = max(right, pen + bounds[2]) if bounds else right
+                next_tail = 0 if bounds else tail + glyph[0]
+                if wrap and stop > start and anchor - next_right - next_tail + next_left < row_indent(i):
+                    break
+                left, right, tail = next_left, next_right, next_tail
+                pen += glyph[0]
+                stop += 1
+            rows.append((li, start, stop, anchor - right - tail))
+            if stop == len(line):
+                break
+            start = stop
+    return rows
+
+
+def _protect_margin(region, x, y, width, height, allowed):
+    for row, start, stop in region.get("margin_obstacles", ()):
+        left, right = max(x, start), min(x + width, stop)
+        if y <= row < y + height and left < right:
+            if allowed is None:
+                allowed = np.ones((height, width), dtype=bool)
+            allowed[row-y, left-x:right-x] = False
+    return allowed
+
+
+def _fit_baseline_on_background(region, rows, lines, widths, glyphs, pixels, painted, bg,
+                                x, y, width, height, pitch, clip, *, transparency=None):
+    """Test the actual glyph pixels when an entire neighbouring scanline isn't blank."""
+    scale = region["scale"]
+    frame_height = pixels.shape[0] // scale // region.get("grid", (1, 1))[1]
+    frame_top = region["y"] // frame_height * frame_height
+    bounds = region["placement"]["bounds"]
+    top = max(frame_top, bounds[1] - 2)
+    bottom = min(frame_top + frame_height, bounds[3] + 2)
+    if not top <= y < y + height <= bottom:
+        return None
+    allowed = np.ones((bottom - top, width), dtype=bool)
+    columns = np.clip(np.arange(x, x + width) - region["x"], 0, bg.shape[1] - 1)
+    # A cropped backing row can still contain somebody else's visible
+    # outline. Equal palette indices alone don't establish a blank margin.
+    paint = set()
+    if region["shadow"] is not None:
+        paint.add(region["shadow"])
+    for key in ("ink_palette", "source_shadow_colors", "shadow_palette"):
+        if region.get(key):
+            paint.update(zlib.decompress(bytes.fromhex(region[key])))
+    _, verified_top, _, verified_bottom = region.get("text_space", region.get("limits", bounds))
+    if isinstance(transparency, int):
+        transparent_ids = (transparency,)
+    elif isinstance(transparency, bytes):
+        transparent_ids = tuple(i for i, alpha in enumerate(transparency) if alpha < 255)
+    else:
+        transparent_ids = ()
+    for py in chain(range(top, y), range(y + height, bottom)):
+        edge = bg[0 if py < y else -1, columns]
+        strip = pixels[py*scale:(py+1)*scale, x*scale:(x+width)*scale]
+        same = (strip == edge.repeat(scale)).reshape(scale, width, scale).all((0, 2))
+        if transparent_ids and not verified_top <= py < verified_bottom:
+            # Matching invisible indices only establish that a pixel is empty,
+            # not that this crop is permitted to make it visible.
+            same &= ~np.isin(edge, transparent_ids)
+        allowed[py-top] = same & ~np.isin(edge, tuple(paint))
+    # A stepped paragraph may wrap around a portrait. Keep that indentation
+    # on the destination scanline even when a baseline crosses into the next row.
+    insets = region["placement"].get("row_indents", ())
+    if insets:
+        row_top = region["y"] - region.get("clip_top", 0)
+        for py in range(top, bottom):
+            i = min(max(0, (py - row_top) // pitch), len(insets) - 1)
+            if insets[i]:
+                allowed[py-top, :max(0, region["x"] + insets[i] - x)] = False
+    for dx, dy in region.get("preserved_pixels", ()):
+        px, py = region["x"] + dx - x, region["y"] + dy - top
+        if 0 <= py < len(allowed) and 0 <= px < width:
+            allowed[py, px] = False
+
+    _protect_margin(region, x, top, width, bottom-top, allowed)
+    strokes_x, strokes_y = [], []
+    for row, (li, start, stop, pos) in enumerate(rows):
+        for (ch, _), advance in zip(lines[li][start:stop], widths[li][start:stop]):
+            _, dx, dy, gw, gh, bits = glyphs[glyph_key(region, ch)]
+            sy, sx = np.nonzero(np.frombuffer(bits.encode(), np.uint8).reshape(gh, gw) == 49)
+            strokes_x.append(pos + dx + sx)
+            offset = 0 if "font_size" in region else 2
+            strokes_y.append(y - top + row * pitch - clip + offset + dy + sy)
+            pos += advance
+    xx, yy = np.concatenate(strokes_x), np.concatenate(strokes_y)
+    if xx.min() < 0 or xx.max() >= width:
+        return None
+    for shift in (0, -1, 1, -2, 2):
+        sy = yy + shift
+        if sy.min() < 0 or sy.max() >= len(allowed) or not allowed[sy, xx].all():
+            continue
+        if painted is not None and (painted[top + sy, x + xx] == 2).any():
+            continue
+        return top, clip + top - y - shift, allowed
+    return None
+
+
+def _source_uses_only_zero_ink(region, cells, *, cast=False):
+    """Verify index zero is the original visible ink, never the restored fill."""
+    if (region.get("vertical") or region.get("row_pitch", 16) != 16
+            or (region.get("shadow") is not None and not cast) or region.get("spills")
+            or not region.get("ink") or not region.get("ink_palette") or not region.get("background")):
+        return False
+    x, y, w, h = _geometry(region)
+    clip = region.get("clip_top", 0)
+    if (len(region.get("advances", ())) != 1 or not 0 <= clip < clip + h <= 16
+            or not 0 <= x < x + w <= cells.shape[1] or not 0 <= y < y + h <= len(cells)):
+        return False
+    if h < 16 and sum(has_japanese_letters(c) for c in COLOR.sub("", region.get("text", ""))) < 3:
+        # Do not make isolated marks or possible art fragments writable
+        # merely because their clipped mask happens to use index zero.
+        return False
+    ink = zlib.decompress(bytes.fromhex(region["ink_palette"]))
+    if not ink or any(ink):
+        return False
+    packed = _unpack_pixels(region["ink"])
+    backing = _unpack_pixels(region["background"])
+    if packed.size * 8 < 16 * w or backing.size not in (16, 16 * w):
+        return False
+    footprint = np.unpackbits(packed, count=16*w).reshape(16,w)[clip:clip+h].astype(bool)
+    visible = cells[y:y+h,x:x+w]
+    fill = np.broadcast_to(backing.reshape(16,-1)[clip:clip+h], visible.shape)
+    # Unrendered baseline padding is not pasted. A zero inside the real
+    # crop, or a mismatch to exposed backing, is a different matter.
+    owned = footprint
+    if cast:
+        shade = region.get("shadow")
+        if shade in (None, 0):
+            return False
+        projected = _cast_shadow(footprint)
+        real = visible == shade
+        owned = footprint | projected
+        preserved = region.get("preserved_pixels", ())
+        if preserved:
+            # A witnessed isolated left-edge pixel is retained, not reused
+            # as ink or inferred as part of the replacement shadow.
+            if len(preserved) != 1:
+                return False
+            px, py = preserved[0]
+            if px != 0 or not 0 <= py < h or owned[py, px] or not real[py, px]:
+                return False
+            real[py, px] = False
+            owned[py, px] = True
+        if not np.array_equal(real, projected):
+            return False
+    return (footprint.sum() == len(ink) and np.array_equal(footprint, visible == 0)
+            and not np.any(fill == 0) and np.array_equal(fill[~owned], visible[~owned]))
+
+
+def _observed_palette_style(region, lines, reserved, *, allow_atlas=False):
+    """Select the dominant measured foreground ramp, never another run's colors."""
+    if not region.get("ink_palette") or region.get("source_default_style"):
+        return None
+    styles = Counter(style for row in lines for char, style in row if not char.isspace())
+    if not styles:
+        return None
+    style, count = styles.most_common(1)[0]
+    split_default = False
+    measured_aliases = ()
+    if count * 2 <= styles.total():
+        if not allow_atlas:
+            return None
+        # On the capacity retry, punctuation around a caption need not
+        # outvote the measured color of the letters themselves.
+        letters = Counter(tag for row in lines for ch, tag in row if ch.isalnum())
+        if not letters:
+            return None
+        style, count = letters.most_common(1)[0]
+        if count * 2 <= letters.total():
+            # A quantized screenshot can split the nominal default ramp
+            # between its System tag and its measured hexadecimal tag.
+            split_default = region["atlas"] is not None and letters["0"] >= 2
+            if not split_default:
+                # Two quantized tags may describe the same measured ramp.
+                # Decide from measured foreground indices, not the labels
+                # or synthesized tiles, and only on the capacity retry.
+                tags=tuple(styles)
+                if len(tags)!=2 or any(tag not in region["styles"] for tag in tags):
+                    return None
+                measured_aliases=tags
+                style=tags[0]
+    if (not split_default and style not in region["styles"]
+            and (not allow_atlas or region["atlas"] is None or not style.isdecimal())):
+        return None
+    width = region["width"]
+    shape = (len(lines) * 16, width)
+    bits = _unpack_pixels(region["ink"])
+    ink = np.unpackbits(bits)[:shape[0] * width].reshape(shape)
+    indices = np.zeros_like(ink)
+    indices[ink != 0] = _unpack_pixels(region["ink_palette"])
+    observed = defaultdict(set)
+    for row, (line, advances) in enumerate(zip(lines, region["advances"])):
+        pos = 0
+        for (_, tag), width in zip(line, advances):
+            if (tag == style or tag in measured_aliases
+                    or (split_default and (tag == "0" or tag in region["styles"]))):
+                y, x = _glyph_pixels(ink, row, pos, width, region["spills"])
+                observed[tag].update(indices[16 * row + y, pos + x].tolist())
+            pos += width
+    if measured_aliases:
+        first,second=(observed[k]-reserved for k in measured_aliases)
+        if len(first&second)>=5 and (first<=second or second<=first) and abs(len(first)-len(second))<=1:
+            return style,sorted(first|second)
+        return None
+    if split_default:
+        default_ids = observed["0"] - reserved
+        if len(default_ids) < 3:
+            return None
+        aliases = [tag for tag, ids in observed.items()
+                   if tag.startswith("#") and tag in region["styles"]
+                   and default_ids <= ids - reserved
+                   and (letters["0"] + letters[tag]) * 2 > letters.total()]
+        if len(aliases) != 1:
+            return None
+        style = aliases[0]
+    if ids := sorted(observed[style] - reserved):
+        return style, ids
+    return None
+
+
+def _explicit_source_ramps(region, original, target, reserved):
+    """Measure explicitly retained source styles separately on capacity retry."""
+    tags={t for row in target for c,t in row if not c.isspace()}
+    source={t for row in original for c,t in row if not c.isspace()}
+    if (len(tags)<2 or not tags<=source or not region.get("ink_palette")
+            or region.get("inline_art") or not all(t in region["styles"] for t in tags)):
+        return {}
+    width=region["width"]
+    mask=_unpack_mask(region["ink"], count=16*width*len(original)).reshape(16*len(original),width)
+    colors=np.zeros_like(mask)
+    colors[mask!=0]=_unpack_pixels(region["ink_palette"])
+    out={tag:set() for tag in tags}
+    for y,(line,advances) in enumerate(zip(original,region["advances"])):
+        start=0
+        for (char,tag),width in zip(line,advances):
+            if tag in out and not char.isspace():
+                yy,xx=_glyph_pixels(mask,y,start,width,region["spills"])
+                out[tag].update(colors[16*y+yy,start+xx].tolist())
+            start+=width
+    candidates={tag:sorted(ids-reserved) for tag,ids in out.items()}
+    return candidates if all(candidates.values()) else {}
+
+
+class _PicturePaletteCapacityError(ValueError):
+    pass
+
+
+def render_asset(
+    data,
+    regions,
+    atlases,
+    target_glyphs,
+    *,
+    fit_width=False,
+    problems=None,
+    redraw_source=False,
+    placements=None,
+    _coverage=None,
+    _as_image=False,
+):
+    """Paint changed regions from the same original raster on every import."""
+    options = dict(fit_width=fit_width, problems=problems, redraw_source=redraw_source,
+                   placements=placements, _coverage=_coverage, _as_image=_as_image)
+    problem_count = len(problems) if problems is not None else 0
+    saved_coverage = _coverage.copy() if _coverage is not None else None
+    try:
+        return _render_asset(data, regions, atlases, target_glyphs, **options)
+    except _PicturePaletteCapacityError:
+        # Retry only an otherwise unrenderable automatic palette.  A
+        # successful first pass keeps its existing colors and geometry.
+        if problems is not None:
+            del problems[problem_count:]
+        if saved_coverage is not None:
+            _coverage[:] = saved_coverage
+        return _render_asset(data, regions, atlases, target_glyphs, **options,
+                             _reuse_measured_palette=True)
+
+
+def _render_local_palettes(original, regions, atlases, target_glyphs, placements, redraw_source, problems, _as_image):
+    """Composite independently indexed patches over a source with more than 256 colours."""
+    composed = original.copy()
+    coverage = np.zeros((original.height, original.width), np.uint8)
+    for region, text in regions:
+        key = region.get("picture_id")
+        if text == region["text"] and not redraw_source and key not in placements:
+            continue
+        scale = region["scale"]
+        ox, oy, right, bottom = placement_limits(region)
+        ox, oy = min(ox, region["x"]), min(oy, region["y"])
+        right = max(right, region["x"] + region["width"])
+        bottom = max(bottom, region["y"] + region["height"])
+        box = (ox * scale, oy * scale, right * scale, bottom * scale)
+        source = original.crop(box)
+        if key in placements:
+            l, t, r, b = checked_placement(region, placements[key], original.size)["bounds"]
+            new_x, new_y = min(ox, l), min(oy, t)
+            right, bottom = max(right, r), max(bottom, b)
+            expanded = (new_x*scale, new_y*scale, right*scale, bottom*scale)
+            if expanded != box:
+                # Preserve the recognised local palette. In the extended area
+                # only composited strokes are pasted onto the original artwork.
+                tile_image = Image.new(source.mode, ((right-new_x)*scale, (bottom-new_y)*scale),
+                                       source.getpixel((0, 0)))
+                tile_image.paste(source, ((ox-new_x)*scale, (oy-new_y)*scale))
+                source = tile_image
+                ox, oy, box = new_x, new_y, expanded
+        if not _as_image:
+            tile = BytesIO()
+            source.save(tile, format="PNG")
+        local = {**region, "x": region["x"] - ox, "y": region["y"] - oy}
+        # This local palette patch lies wholly within the source frame.
+        local.pop("grid", None)
+
+        def relative(box, origin_x=ox, origin_y=oy):
+            l, t, r, b = box
+            return [l - origin_x, t - origin_y, r - origin_x, b - origin_y]
+
+        overrides = {}
+        if "placement" in region:
+            local["placement"] = {
+                **region["placement"],
+                "bounds": relative(region["placement"]["bounds"]),
+            }
+            local["limits"] = relative(region["limits"])
+            if "text_space" in region:
+                local["text_space"] = relative(region["text_space"])
+        if "center_layout" in region:
+            local["center_layout"] = {**region["center_layout"], "bounds": relative(region["center_layout"]["bounds"])}
+        if key in placements:
+            overrides[key] = {**placements[key], "bounds": relative(placements[key]["bounds"])}
+        local_coverage = np.zeros((bottom - oy, right - ox), np.uint8)
+        result = render_asset(
+            source if _as_image else tile.getvalue(),
+            [(local, text)],
+            atlases,
+            target_glyphs,
+            problems=problems,
+            redraw_source=redraw_source,
+            placements=overrides,
+            _coverage=local_coverage,
+            _as_image=_as_image,
+        )
+        patch = result if _as_image else load_image(result)
+        changed = np.any(np.asarray(patch) != np.asarray(source), axis=2)
+        marks = local_coverage.repeat(scale, axis=0).repeat(scale, axis=1)
+        prior = coverage[box[1]:box[3], box[0]:box[2]]
+        if ((prior == 2) & (marks == 2)).any():
+            error = PictureLayoutError(region, 1, 0, "文字与相邻区域重叠")
+            if problems is None:
+                raise error
+            problems.append((region, 1, 0, str(error)))
+        visible = ((prior == 0) & changed) | ((marks != 0) & (marks >= prior))
+        composed.paste(patch, box, Image.fromarray(visible))
+        np.maximum(prior, marks, out=prior)
+    if _as_image:
+        return composed
+    out = BytesIO()
+    composed.save(out, format=original.format)
+    return out.getvalue()
+
+
+class _IndexedCanvas:
+    """Shared pixels, editable palette and stroke ownership for one image."""
+
+    def __init__(self, image, original, regions, atlases, target_glyphs, placements,
+                 fit_width, redraw_source, problems, coverage, reuse_palette):
+        self.image, self.original = image, original
+        self.regions, self.atlases, self.target_glyphs = regions, atlases, target_glyphs
+        self.placements, self.redraw_source = placements, redraw_source
+        self.problems, self.reuse_palette = problems, reuse_palette
+        self.pixels = np.array(image)
+        self.scale = regions[0][0]["scale"]
+        self.sample_phase = regions[0][0].get("sample_phase")
+        if self.sample_phase:
+            dx, dy, pad = self.sample_phase
+            physical = self.pixels[dy:, dx:]
+            self.original_cells = np.pad(physical[::2, ::2], pad, constant_values=self.pixels[0, 0])
+        else:
+            self.original_cells = self.pixels[::self.scale, ::self.scale]
+        self.canvas = self.original_cells.copy()
+        self.colors = list(zip(*[iter(image.getpalette())] * 3))
+        self.used = set(np.unique(self.pixels).tolist())
+        self.transparent = image.info.get("transparency")
+        self.reserved = {0} | ({self.transparent} if isinstance(self.transparent, int) else set())
+        if isinstance(self.transparent, bytes):
+            self.reserved.update(i for i, alpha in enumerate(self.transparent) if alpha != 255)
+        self.lookup = {rgb: i for i, rgb in enumerate(self.colors) if i not in self.reserved}
+        self.available = [i for i in range(255, 0, -1) if i not in self.used and i not in self.reserved]
+        self.can_fit = fit_width and is_fitted_strip(original.size, [r for r, _ in regions])
+        # Occupancy distinguishes decorative shadow (1) from foreground ink (2).
+        self.painted = coverage
+        if self.painted is None and len(regions) > 1:
+            self.painted = np.zeros(self.canvas.shape, np.uint8)
+        self.ink_indices = None
+
+    def finish(self, data, _as_image):
+        pixels, image = self.pixels, self.image
+        for region, text in self.regions:
+            saved = region.get("preserved_pixels", ())
+            if text == region["text"]:
+                saved = (*saved, *region.get("template_pixels", ()))
+            for dx, dy in saved:
+                x, y = region["x"] + dx, region["y"] + dy
+                self.canvas[y, x] = self.original_cells[y, x]
+        if self.sample_phase:
+            dx, dy, pad = self.sample_phase
+            physical = pixels[dy:, dx:]
+            expanded = self.canvas[pad:-pad, pad:-pad].repeat(2, 0).repeat(2, 1)
+            changed = (self.canvas != self.original_cells)[pad:-pad, pad:-pad].repeat(2, 0).repeat(2, 1)
+            output = pixels.copy()
+            h, w = physical.shape
+            np.copyto(output[dy:, dx:], expanded[:h, :w], where=changed[:h, :w])
+            pixels = output
+        elif self.scale == 2 and not self.can_fit:
+            # Update only changed native cells: leave separately drawn high-
+            # resolution pixels untouched and preserve a partial edge cell.
+            changed = self.canvas != pixels[::2, ::2]
+            expanded = self.canvas.repeat(2, 0).repeat(2, 1)[:image.height, :image.width]
+            mask = changed.repeat(2, 0).repeat(2, 1)[:image.height, :image.width]
+            pixels = np.where(mask, expanded, pixels)
+        else:
+            pixels = self.canvas.repeat(self.scale, 0).repeat(self.scale, 1)
+        if pixels.shape[::-1] != image.size:
+            resized = Image.new("P", pixels.shape[::-1])
+            resized.info.update(image.info)
+            image = resized
+        else:
+            image = image.copy()
+        image.frombytes(pixels.tobytes())
+        image.putpalette(bytes(v for color in self.colors for v in color))
+        if _as_image:
+            return image if self.original.mode == "P" else image.convert(self.original.mode)
+        if data.startswith(b"XYZ1"):
+            palette = bytes(image.getpalette()).ljust(768, b"\x00")
+            return (
+                b"XYZ1"
+                + struct.pack("<HH", *image.size)
+                + zlib.compress(palette + image.tobytes())
+            )
+        out = BytesIO()
+        if self.original.mode != "P":
+            image = image.convert(self.original.mode)
+        image.save(out, format=self.original.format or "PNG")
+        return out.getvalue()
+
+    def palette_index(self, color):
+        index = self.lookup.get(color)
+        if index is None:
+            if not self.available:
+                return None
+            index = self.available.pop()
+            if index < len(self.colors) and self.lookup.get(self.colors[index]) == index:
+                del self.lookup[self.colors[index]]
+            self.colors.extend([(0, 0, 0)] * max(0, index + 1 - len(self.colors)))
+            self.colors[index] = color
+            self.lookup[color] = index
+        elif index in self.available:
+            self.available.remove(index)
+        return index
+
+    def nearest_source_ink(self, color):
+        if self.ink_indices is None:
+            self.ink_indices = {
+                i for row, _ in self.regions if "ink_palette" in row
+                for i in zlib.decompress(bytes.fromhex(row["ink_palette"]))
+                if i in self.used and i not in self.reserved
+            }
+        rgb = np.asarray(color, np.int16)
+        matches = defaultdict(list)
+        for index in self.ink_indices:
+            distance = int(np.abs(rgb - self.colors[index]).max())
+            if distance <= 6:
+                matches[distance].append(index)
+        if matches and len(best := matches[min(matches)]) == 1:
+            return best[0]
+        return None
+
+
+class _RegionPainter:
+    """Lay out and paint one field against the immutable source raster."""
+
+    def __init__(self, surface, region, text):
+        self.surface = surface
+        self.region, self.text = region, text
+        self.override = surface.placements.get(region.get("picture_id"))
+
+    def paint(self):
+        if not self._prepare_text():
+            return
+        self._select_colors()
+        self._measure()
+        background = None if self.surface.can_fit else self._restore_background()
+        self._place()
+        desired, shadow_end = self._wrap()
+        self._align(desired, shadow_end)
+        self._fit_strokes(background)
+        if (self.surface.can_fit and self.text == self.region["text"]
+                and self.w == self.region["width"] and not self.surface.redraw_source):
+            return True
+        self._begin_paint()
+        if self.same_letters:
+            self._read_source_ink()
+        for visual_row, (line, start, stop, pos) in enumerate(self.rows[:self.line_count]):
+            self._paint_row(visual_row, line, start, stop, pos)
+        self._finish_paint()
+
+    def _prepare_text(self):
+        self.near_colors = {}
+        self.automatic_style = COLOR.search(self.text) is None
+        if (
+            self.text == self.region["text"]
+            and not self.surface.can_fit
+            and not self.surface.redraw_source
+            and not self.override
+        ):
+            return False
+        self.x, self.y, self.w, self.h = (self.region[k] for k in ("x", "y", "width", "height"))
+        if (self.surface.reuse_palette and self.automatic_style and not self.override
+                and not self.surface.redraw_source and self.surface.transparent is None
+                and self.region.get("clip_top") and self.region.get("shadow") is not None):
+            # A clipped foreground can have a sampled shade even when no
+            # actual pixel outside the exact zero-index ink differs from fill.
+            no_shadow = dict(self.region, shadow=None)
+            if _source_uses_only_zero_ink(no_shadow, self.surface.original_cells):
+                self.region = no_shadow
+                self.region.pop("source_shadow", None)
+                self.region.pop("shadow_palette", None)
+                self.region.pop("source_shadow_colors", None)
+        self.original_lines = _inline_styled_lines(self.region,self.region["text"])
+        self.target_lines = _inline_styled_lines(self.region,self.text)
+        self.glyphs,self.sprites = _source_inline_glyphs(self.region,self.surface.original_cells,self.surface.target_glyphs)
+        if self.region.get("vertical") and self.text != self.region["text"]:
+            self.target_lines = [[glyph] for row in self.target_lines for glyph in row] or [[]]
+        self.same_letters = _plain_lines(self.original_lines) == _plain_lines(self.target_lines)
+        if not self.same_letters and self.region.get("target_pixel_scale") == 2:
+            baseline = 0 if "font_size" in self.region else 2
+            self.glyphs = {key:_upscale_picture_glyph(mask,2,baseline)
+                            for key,mask in self.glyphs.items()}
+        if self.same_letters and self.automatic_style and not (self.surface.can_fit or self.surface.redraw_source or self.override):
+            # With no explicit recolor request, unchanged lettering keeps its
+            # existing source glyph pixels even if the style tags were omitted.
+            return False
+        return True
+
+    def _select_colors(self):
+        self.observed_ids = ()
+        self.retained_ramps={}
+        if not self.surface.available and not self.automatic_style and not self.override and not self.same_letters:
+            self.retained_ramps=_explicit_source_ramps(self.region,self.original_lines,self.target_lines,self.surface.reserved)
+        self.retained_colors={tag:np.asarray([self.surface.colors[i] for i in indices],np.int32)
+                         for tag,indices in self.retained_ramps.items()} if self.surface.reuse_palette else {}
+        if (self.region.get("source_zero_cast_ink") and self.automatic_style and not self.override and not self.same_letters
+                and self.surface.transparent != 0 and not isinstance(self.surface.transparent, bytes)
+                and (self.surface.transparent is None or self.surface.transparent != self.region.get("shadow"))
+                and _source_uses_only_zero_ink(self.region, self.surface.original_cells, cast=True)):
+            # Preserve the source meaning of slot zero, including native
+            # pictures which explicitly turn that colour key on or off.
+            self.observed_ids = (0,)
+            self.observed_rgb = np.asarray([self.surface.colors[0]], np.int32)
+        elif (not self.surface.available or self.surface.reuse_palette) and self.automatic_style and not self.override and not self.same_letters:
+            observed = _observed_palette_style(self.region, self.original_lines, self.surface.reserved,
+                                               allow_atlas=self.surface.reuse_palette)
+            if (observed is None and self.surface.reuse_palette and self.surface.transparent is None
+                    and _source_uses_only_zero_ink(self.region, self.surface.original_cells)):
+                # Reuse the original ink index; never reclaim or recolor its palette slot.
+                observed = _observed_palette_style(self.region, self.original_lines, self.surface.reserved - {0}, allow_atlas=True)
+            if observed:
+                style, self.observed_ids = observed
+                self.observed_rgb = np.asarray([self.surface.colors[i] for i in self.observed_ids], np.int32)
+                self.target_lines = [[(char, style) for char, _ in row] for row in self.target_lines]
+
+    def _measure(self):
+        self.widths = [
+            [
+                self.region["advances"][li][n] if self.same_letters else self.glyphs[glyph_key(self.region, ch)][0]
+                for n, (ch, _) in enumerate(line)
+            ]
+            for li, line in enumerate(self.target_lines)
+        ]
+        self.clip_top = self.region.get("clip_top", 0)
+        self.pitch = self.region.get("row_pitch", 16)
+        self.source_baselines = self.region.get("source_baselines")
+        self.line_count = (
+            len(self.region["advances"]) if self.pitch != 16 or self.source_baselines else (self.clip_top + self.h + 15) // 16
+        )
+        self.source_line_count = self.line_count
+        self.source_width = self.w
+
+    def _restore_background(self):
+        bg = _unpack_pixels(self.region["background"]).reshape(self.line_count * 16, -1)
+        if self.source_baselines:
+            bg = _unpack_pixels(self.region["source_background"]).reshape(self.h, -1)
+        elif self.pitch != 16:
+            bg = np.concatenate(
+                [
+                    bg[i * 16 + self.clip_top : i * 16 + self.clip_top + self.pitch]
+                    for i in range(self.line_count - 1)
+                ]
+                + [bg[(self.line_count - 1) * 16 + self.clip_top :]]
+            )
+            bg = bg[:self.h]
+        else:
+            bg = bg[self.clip_top : self.clip_top + self.h]
+        left, right = self.x, self.x + self.w
+        if "limits" in self.region:
+            left = max(left, self.region["limits"][0])
+            right = min(right, self.region["limits"][2])
+        target = self.surface.canvas[self.y:self.y+self.h, left:right]
+        restore = np.broadcast_to(bg, (self.h, self.w))[:, left-self.x:right-self.x]
+        if self.surface.painted is None:
+            target[:] = restore
+        else:
+            # An adjacent translated glyph may use a verified blank edge row.
+            np.copyto(target, restore, where=self.surface.painted[self.y:self.y+self.h, left:right] == 0)
+        return bg
+
+    def _place(self):
+        self.placement = None
+        automatic = self.region.get("center_layout") or self.region.get("placement")
+        if not self.surface.can_fit and (self.override or (automatic and not self.same_letters)):
+            self.placement = (
+                checked_placement(self.region, self.override, self.surface.original.size) if self.override else automatic
+            )
+            self.x, self.y, right, bottom = self.placement["bounds"]
+            self.w, self.h = right - self.x, bottom - self.y
+            capacity = (self.h + self.clip_top + self.pitch - 1) // self.pitch
+            self.line_count = capacity if self.override and not self.same_letters else min(self.source_line_count, capacity)
+        if self.placement and self.placement["align"] == "center" and "center_layout" in self.region:
+            for line, metrics, prefix in zip(self.target_lines, self.widths, self.region["center_layout"].get("source_padding", ())):
+                if prefix and "".join(ch for ch, _ in line).startswith(prefix):
+                    metrics[:len(prefix)] = [0] * len(prefix)
+        self.auto_space = self.region.get("text_space") if self.placement and not self.override and not self.same_letters and "center_layout" not in self.region else None
+        if self.auto_space:
+            # Preserve the alignment anchor when exposing the verified side margins.
+            self.x, right = self.auto_space[0], self.auto_space[2]
+            self.w = right - self.x
+        self.visible_width = not self.surface.can_fit and not self.same_letters and (
+            self.placement is None or self.placement["align"] in ("left", "right")
+        )
+
+    def _wrap(self):
+        # Physical rows retain offsets into the editable text so validation can
+        # highlight the exact suffix even after several soft line breaks.
+        wrap = not self.same_letters and self.line_count > 1 and not self.surface.can_fit
+        insets = self.region.get("placement", {}).get("row_indents", ())
+        def row_indent(index):
+            if self.same_letters and (offsets := self.region.get("source_line_offsets")) and index < len(offsets):
+                return offsets[index]
+            if not insets or self.same_letters or index >= len(insets) or not insets[index]:
+                return 0
+            return max(0, self.region["x"] + insets[index] - self.x)
+        self.right_aligned = self.placement and self.placement["align"] == "right" and not self.same_letters
+        self.rows = []
+        desired = shadow_end = 0
+        if self.right_aligned:
+            self.rows = _right_aligned_rows(self.region, self.target_lines, self.glyphs, self.w, wrap, row_indent,
+                                       use_source_edge=not self.override)
+        else:
+            for li, line in enumerate(self.target_lines):
+                start = 0
+                pos = indent = row_indent(len(self.rows))
+                for letter, (ch, _) in enumerate(line):
+                    adv = self.widths[li][letter]
+                    left, right = 0, adv
+                    if not self.same_letters and (wrap or self.surface.can_fit or self.visible_width):
+                        bounds = _glyph_bounds(self.glyphs[glyph_key(self.region, ch)])
+                        if bounds:
+                            left = min(0, bounds[0])
+                            right = bounds[2] if self.visible_width else max(adv, bounds[2])
+                            if self.surface.can_fit and self.region["shadow"] is not None:
+                                shadow_end = max(shadow_end, pos + bounds[2] + 1)
+                    if wrap and letter > start and pos + right > self.w:
+                        self.rows.append((li, start, letter, indent))
+                        start, pos = letter, 0
+                    if wrap and letter == start:
+                        indent = pos = row_indent(len(self.rows)) - left
+                    desired = max(desired, pos + right)
+                    pos += adv
+                self.rows.append((li, start, len(line), indent))
+        return desired, shadow_end
+
+    def _align(self, desired, shadow_end):
+        if len(self.rows) > self.line_count:
+            message = f"译文排版后需要 {len(self.rows)} 行，文字区域最多容纳 {self.line_count} 行"
+            last_line = None
+            for li, start, _, _ in self.rows[self.line_count:]:
+                if li != last_line:
+                    error = PictureLayoutError(self.region, li + 1, start, message,
+                                               char=self.target_lines[li][start][0] if self.target_lines[li] else None)
+                    if self.surface.problems is None:
+                        raise error
+                    self.surface.problems.append((self.region, li + 1, start, str(error)))
+                    last_line = li
+        if self.surface.can_fit:
+            limit = 320 // self.surface.scale - 16
+            if desired > limit:
+                li = max(range(len(self.widths)), key=lambda n: sum(self.widths[n]))
+                col = next(
+                    (
+                        i
+                        for i, total in enumerate(np.cumsum(self.widths[li]))
+                        if total > limit
+                    ),
+                    max(0, len(self.widths[li]) - 1),
+                )
+                error = PictureWidthError(
+                    self.region,
+                    li + 1,
+                    col,
+                    (desired + 16) * self.surface.scale,
+                    320,
+                    window=True,
+                )
+                if self.surface.problems is None:
+                    raise error
+                self.surface.problems.append((self.region, li + 1, col, str(error)))
+            self.w = min(max(desired, shadow_end), limit)
+            self.surface.canvas = _resize_strip(self.surface.canvas, self.region, self.w)
+        if self.placement and not self.right_aligned and self.placement["align"] != "left":
+            for i, (li, start, stop, indent) in enumerate(self.rows):
+                spare = max(0, self.w - sum(self.widths[li][start:stop]) - indent)
+                self.rows[i] = li, start, stop, indent + (spare // 2 if self.placement["align"] == "center" else spare)
+        self.outline = self.region.get("outline", False) and not self.same_letters
+        if self.outline and self.placement and self.placement["align"] == "left":
+            self.rows = [(li, start, stop, pos + 1) for li, start, stop, pos in self.rows]
+
+    def _fit_strokes(self, bg):
+        self.allowed_pixels = None
+        self.baseline_shift = 0
+        if self.placement and not self.same_letters:
+            # A tightly cropped source line may have shorter ascenders than
+            # its translation. Only the ink needs to fit the verified rectangle.
+            upper, lower = None, None
+            for visual_row, (li, start, stop, _) in enumerate(self.rows[:self.line_count]):
+                for ch, _ in self.target_lines[li][start:stop]:
+                    bounds = _glyph_bounds(self.glyphs[glyph_key(self.region, ch)])
+                    if bounds:
+                        base_y = visual_row * self.pitch + (0 if "font_size" in self.region else 2)
+                        first = base_y + bounds[1] - int(self.outline)
+                        last = base_y + bounds[3] + int(self.outline)
+                        upper = first if upper is None else min(upper, first)
+                        lower = last if lower is None else max(lower, last)
+            if upper is not None:
+                original_clip = self.clip_top
+                if lower - self.h > upper and self.auto_space:
+                    # Prefer the original frame. Borrow at most two verified
+                    # rows only when the strokes need them.
+                    top, bottom = self.auto_space[1], self.auto_space[3]
+                    self.clip_top -= self.y - top
+                    self.y, self.h = top, bottom - top
+                if lower - self.h <= upper:
+                    self.clip_top = min(upper, max(self.clip_top, lower - self.h))
+                elif not self.override and self.region.get("placement") and self.region.get("kind") == "fixed":
+                    fit = _fit_baseline_on_background(
+                        self.region, self.rows[:self.line_count], self.target_lines, self.widths, self.glyphs, self.surface.pixels,
+                        self.surface.painted, bg, self.x, self.y, self.w, self.h, self.pitch, self.clip_top, transparency=self.surface.transparent
+                    )
+                    if fit is not None:
+                        self.y, self.clip_top, self.allowed_pixels = fit
+                        self.h = len(self.allowed_pixels)
+                self.baseline_shift = self.y - self.placement["bounds"][1] + original_clip - self.clip_top
+        if self.placement and not self.override and self.allowed_pixels is None:
+            self.allowed_pixels = _protect_margin(self.region, self.x, self.y, self.w, self.h, None)
+
+    def _begin_paint(self):
+        self.rect = self.surface.canvas[self.y:self.y+self.h, self.x:self.x+self.w]
+        self.touched = np.zeros(self.rect.shape, np.uint8) if self.surface.painted is not None or self.outline else None
+        self.prior = self.surface.painted[self.y:self.y+self.h, self.x:self.x+self.w] if self.surface.painted is not None else None
+        self.check_overlap = self.prior is not None and (self.prior == 2).any()
+        self.first_contact = None
+
+    def mark_strokes(self, py, px, line, column, char):
+        self.touched[py, px] = 2
+        if self.check_overlap and self.first_contact is None:
+            hits = np.flatnonzero(self.prior[py, px] == 2)
+            if hits.size:
+                j = hits[0]
+                self.first_contact = (line, column, char, self.x + int(px[j]), self.y + int(py[j]))
+
+    def draw_shadow(self, py, px, color):
+        if self.allowed_pixels is not None or self.check_overlap:
+            free = self.allowed_pixels[py, px] if self.allowed_pixels is not None else np.ones(py.shape, bool)
+            if self.check_overlap:
+                free &= self.prior[py, px] != 2
+            py, px = py[free], px[free]
+            if not np.isscalar(color):
+                color = color[free]
+        if self.outline:
+            free = self.touched[py, px] != 2
+            py, px = py[free], px[free]
+        self.rect[py, px] = color
+        if self.touched is not None:
+            self.touched[py, px] = np.maximum(self.touched[py, px], 1)
+
+    def _read_source_ink(self):
+        bits = _unpack_pixels(self.region["ink"])
+        self.source_cell_height = self.region.get("source_cell_height", 16)
+        self.source_ink = np.unpackbits(bits)[: self.source_line_count * self.source_cell_height * self.source_width].reshape(
+            -1, self.source_width
+        )
+        self.original_shadow = None
+        if self.region["shadow"] is not None and "source_shadow" in self.region:
+            raw = zlib.decompress(bytes.fromhex(self.region["source_shadow"]))
+            self.original_shadow = np.unpackbits(np.frombuffer(raw, np.uint8))[
+                : self.source_ink.size
+            ].reshape(self.source_ink.shape)
+        self.shadow_colors = None
+        if "source_shadow_colors" in self.region:
+            self.shadow_colors = np.zeros_like(self.source_ink)
+            self.shadow_colors[self.original_shadow != 0] = _unpack_pixels(self.region["source_shadow_colors"])
+        self.source_shades = None
+        if "shadow_palette" in self.region:
+            self.source_shades = np.zeros_like(self.source_ink)
+            self.source_shades[self.source_ink != 0] = _unpack_pixels(self.region["shadow_palette"])
+        if "ink_palette" in self.region:
+            self.source_colors = np.zeros_like(self.source_ink)
+            self.source_colors[self.source_ink != 0] = _unpack_pixels(self.region["ink_palette"])
+        else:
+            # Earlier exports kept the indexed source alongside their glyph mask.
+            # Read its ink indices before repainting the erased text area.
+            ox, oy = self.region["x"], self.region["y"]
+            self.source_colors = self.surface.original_cells[
+                oy : oy + self.region["height"], ox : ox + self.source_width
+            ]
+
+    def _texture(self, arg):
+        if arg.startswith("#"):
+            texture = self.region["styles"].get(arg)
+            if texture:
+                tile = np.frombuffer(bytes.fromhex(texture), np.uint8).reshape(16, 16, 3)
+            else:
+                tile = np.broadcast_to(tuple(bytes.fromhex(arg[1:])), (16, 16, 3))
+        elif self.region["atlas"] is not None:
+            tile = self.surface.atlases[self.region["atlas"]][int(arg)]
+        else:
+            raise ValueError(f"{self.region['file']}: missing System graphic for {arg}")
+        return tile
+
+    def _source_letter(self, li, letter, pos, source_pos, baseline):
+        source_advance = self.region["advances"][li][letter]
+        yy, xx = _glyph_pixels(
+            self.source_ink, li, source_pos, source_advance, self.region["spills"], self.source_cell_height
+        )
+        if self.original_shadow is not None:
+            # The last glyph's shadow can extend past its advance.
+            end = (
+                self.source_width
+                if letter + 1 == len(self.target_lines[li])
+                else source_pos + source_advance
+            )
+            sy, sx = np.nonzero(
+                self.original_shadow[self.source_cell_height * li : self.source_cell_height * (li + 1), source_pos:end]
+            )
+            sy, sx = sy + baseline - self.clip_top, sx + pos
+            fits = (sy >= 0) & (sy < self.h) & (sx >= 0) & (sx < self.w)
+            shades = self.region["shadow"] if self.shadow_colors is None else self.shadow_colors[
+                li * self.source_cell_height + sy[fits] - baseline + self.clip_top,
+                source_pos + sx[fits] - pos,
+            ]
+            self.draw_shadow(sy[fits], sx[fits], shades)
+        return yy, xx
+
+    def _paint_row(self, visual_row, li, start, stop, pos):
+        active = None
+        baseline = self.source_baselines[li] if self.same_letters and self.source_baselines else visual_row * self.pitch
+        width_error = False
+        source_pos = 0
+        for letter in range(start, stop):
+            ch, arg = self.target_lines[li][letter]
+            if active != arg:
+                active = arg
+                tile = self._texture(arg)
+            adv = self.widths[li][letter]
+            leading_blank_outside = self.right_aligned and ch.isspace() and pos < 0
+            if (not self.same_letters or self.override) and not width_error and (
+                leading_blank_outside or (pos + adv > self.w and (not self.visible_width or ch.isspace()))
+            ):
+                needed = self.w - pos if leading_blank_outside else pos + sum(self.widths[li][letter:stop])
+                error = PictureWidthError(self.region, li + 1, letter, needed, self.w, char=ch)
+                if self.surface.problems is None:
+                    raise error
+                if not self.surface.can_fit:
+                    self.surface.problems.append((self.region, li + 1, letter, str(error)))
+                width_error = True
+            self._paint_glyph(li, letter, tile, pos, baseline, source_pos, width_error)
+            pos += adv
+            if self.same_letters:
+                source_pos += adv
+
+    def _paint_glyph(self, li, letter, tile, pos, baseline, source_pos, width_error):
+        ch, arg = self.target_lines[li][letter]
+        if self.same_letters:
+            yy, xx = self._source_letter(li, letter, pos, source_pos, baseline)
+        else:
+            _, bearing_x, bearing_y, gw, gh, bits = self.glyphs[glyph_key(self.region, ch)]
+            yy, xx = np.where(np.frombuffer(bits.encode(), np.uint8).reshape(gh, gw) == 49)
+            xx += bearing_x
+            yy += bearing_y + (0 if "font_size" in self.region else 2)
+        if not len(yy):
+            return
+        sy, sx = baseline + yy - self.clip_top, pos + xx
+        casts_shadow = self.region["shadow"] is not None and ch not in self.sprites and not (
+            self.same_letters and self.original_shadow is not None
+            or not self.same_letters and self.region.get("source_shadow_only")
+        )
+        fits = (sy >= 0) & (sx >= 0) & (sy < self.h) & (sx < self.w)
+        if not fits.all():
+            error = PictureLayoutError.pixels(
+                self.region, li+1, letter, ch, "字形", sx, sy, self.w, self.h, self.baseline_shift
+            )
+            if self.surface.problems is None:
+                raise error
+            if not width_error:
+                self.surface.problems.append((self.region, li + 1, letter, str(error)))
+        if self.allowed_pixels is not None:
+            blocked = np.flatnonzero(fits)[~self.allowed_pixels[sy[fits], sx[fits]]]
+            if blocked.size:
+                i = blocked[0]
+                error = PictureLayoutError(
+                    self.region, li + 1, letter, f"字形与保留的图像像素重叠（{self.x+sx[i]}, {self.y+sy[i]}）", char=ch
+                )
+                if self.surface.problems is None:
+                    raise error
+                self.surface.problems.append((self.region, li + 1, letter, str(error)))
+                fits[blocked] = False
+        if not fits.all():
+            sy, sx, yy, xx = sy[fits], sx[fits], yy[fits], xx[fits]
+        if casts_shadow and self.outline:
+            steps = ((-1, 0), (1, 0), (0, -1), (0, 1))
+            if self.region.get("outline") == 8:
+                steps += _DIAGONAL_CAST_OFFSETS
+            for dy, dx in steps:
+                dy, dx = sy + dy, sx + dx
+                fits = (dy >= 0) & (dy < self.h) & (dx >= 0) & (dx < self.w)
+                self.draw_shadow(dy[fits], dx[fits], self.region["shadow"])
+        elif casts_shadow:
+            dy, dx = self.region.get("shadow_offset", (1, 1))
+            fits = (sy + dy < self.h) & (sx + dx < self.w)
+            shade = self.region["shadow"]
+            if self.same_letters and self.source_shades is not None:
+                shade = self.source_shades[
+                    li * self.source_cell_height + yy[fits], source_pos + xx[fits]
+                ]
+            self.draw_shadow(sy[fits] + dy, sx[fits] + dx, shade)
+        if self.touched is not None:
+            self.mark_strokes(sy, sx, li + 1, letter, ch)
+        if ch in self.sprites or (self.same_letters and arg == self.original_lines[li][letter][1]):
+            if self.same_letters:
+                self.rect[sy, sx] = self.source_colors[li * self.source_cell_height + yy, source_pos + xx]
+            else:
+                self.rect[sy, sx] = self.sprites[ch][yy,xx]
+            return
+        tile_x = (xx + 2) if self.same_letters else (xx - bearing_x + 2)
+        tile_y = (
+            (yy + 2)
+            if self.same_letters
+            else (yy + 2 - max(0, gh + bearing_y - 12))
+        )
+        for py, px, rgb in zip(sy, sx, tile[tile_y % 16, tile_x % 16]):
+            self.rect[py, px] = self._color_index(arg, rgb)
+
+    def _color_index(self, arg, rgb):
+        color = tuple(map(int, rgb))
+        if arg in self.retained_colors:
+            key = (arg, color)
+            if key not in self.near_colors:
+                distance = np.square(self.retained_colors[arg] - rgb).sum(1)
+                self.near_colors[key] = self.retained_ramps[arg][int(distance.argmin())]
+            return self.near_colors[key]
+        if self.observed_ids:
+            if color not in self.near_colors:
+                distance = np.square(self.observed_rgb - rgb).sum(1)
+                self.near_colors[color] = self.observed_ids[int(distance.argmin())]
+            return self.near_colors[color]
+        index = self.surface.palette_index(color)
+        if index is None and self.automatic_style:
+            if color not in self.near_colors:
+                self.near_colors[color] = self.surface.nearest_source_ink(color)
+            index = self.near_colors[color]
+        if index is None:
+            retry = ((self.automatic_style or self.retained_ramps) and not self.override
+                     and not self.same_letters and not self.surface.reuse_palette)
+            error = _PicturePaletteCapacityError if retry else ValueError
+            raise error(f"{self.region['file']}: palette has no room for {color}")
+        return index
+
+    def _finish_paint(self):
+        if self.prior is not None:
+            if self.first_contact is not None:
+                line, column, char, px, py = self.first_contact
+                count = np.count_nonzero((self.prior == 2) & (self.touched == 2))
+                error = PictureLayoutError(self.region, line, column,
+                                           f"文字与相邻区域重叠 {count} px，首处 ({px}, {py})",
+                                           char=char)
+                if self.surface.problems is None:
+                    raise error
+                self.surface.problems.append((self.region, line, column, str(error)))
+            np.maximum(self.prior, self.touched, out=self.prior)
+
+
+def _render_asset(
+    data,
+    regions,
+    atlases,
+    target_glyphs,
+    *,
+    fit_width,
+    problems,
+    redraw_source,
+    placements,
+    _coverage,
+    _as_image,
+    _reuse_measured_palette=False,
+):
+    placements = placements or {}
+    # A manual box can reach an unedited neighbour. Include its glyphs in
+    # the overlap check just as the preview does.
+    if placements and any(r.get("picture_id") in placements for r, _ in regions):
+        redraw_source = True
+    original = data if isinstance(data, Image.Image) else load_image(data)
+    image = _indexed(original)
+    if image is None:
+        return _render_local_palettes(
+            original, regions, atlases, target_glyphs, placements, redraw_source, problems, _as_image
+        )
+    surface = _IndexedCanvas(
+        image, original, regions, atlases, target_glyphs, placements, fit_width,
+        redraw_source, problems, _coverage, _reuse_measured_palette,
+    )
+    for region, text in regions:
+        if _RegionPainter(surface, region, text).paint():
+            return original if _as_image else data
+    return surface.finish(data, _as_image)

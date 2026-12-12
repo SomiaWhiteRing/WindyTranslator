@@ -86,3 +86,7 @@ modules/RTPCollection/rtp-content.zip
 /output/update-build/
 /WindyUpdater.spec
 /windy-errors.sqlite
+
+# Optional local picture worker (keep out of the standard download).
+/modules/PictureScan/worker/
+!/scripts/build_picture_worker.py

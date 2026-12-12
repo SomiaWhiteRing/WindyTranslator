@@ -7,7 +7,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from core.engines import wolf
-from core.engines.picture_blocks import align_picture_results, sync_existing_picture_copies, translation_owner
+from core.engines.picture_blocks import translation_owner
 from core.tasks import supplement
 from core.tasks.translate import _is_reusable_translation_result, _reuse_translation_result
 from core.utils import control_tokens, output_mode
@@ -47,7 +47,6 @@ class ProgressProject:
         )
         if files_only or not self.readable:
             return
-        align_picture_results(self.source, self.results)
         self.has_picture_entries = any(row.get("picture_id") for rows in self.source.values() for row in rows.values())
         layout = Path(game)/"StringScripts"/"PictureText"/"layout.json"
         if self.has_picture_entries and layout.is_file():
@@ -133,7 +132,6 @@ class ProgressProject:
         edits = {self.owner(pair): value for pair, value in edits.items()}
         with exclusive_work(self.game, self.works_dir):
             results = json.loads(self.output.read_text(encoding="utf-8-sig")) if self.output.exists() else {}
-            align_picture_results(self.source, results)
             for (name, key), value in edits.items():
                 problem = self.validate((name, key), value)
                 if problem:
@@ -143,7 +141,6 @@ class ProgressProject:
                 if picture_id := self.source[name][key].get("picture_id"):
                     result.update(picture_id=picture_id, original_text=self.original((name, key)))
                 rows[key] = _reuse_translation_result(result, self.source[name][key])
-            sync_existing_picture_copies(self.source, results, edits)
             write_json_atomic(self.output, results)
             self.results = results
             for pair in edits:

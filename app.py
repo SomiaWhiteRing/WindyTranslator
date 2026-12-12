@@ -248,6 +248,7 @@ class RPGTranslatorApp:
             picture_scan_upgrade.upgrade, [path, self.works_dir],
             dict(source_encoding=profile["source_encoding"],
                  export_scope=self.config.get("pro_mode_settings", {}).get("export_scope", {}),
+                 source_language=self.config.get("translate_config", {}).get("source_language", "日语"),
                  message_queue=self.message_queue), task_name="旧工程图片文字补扫",
         )
         return True
@@ -334,18 +335,45 @@ class RPGTranslatorApp:
                 if editor and editor.winfo_exists():
                     editor.handle_apply_base_dict_result(False, "操作繁忙，任务未启动。")
             return
-
-        # --- 修改：优先使用传入的 game_path ---
         current_game_path = game_path if game_path is not None else self.get_game_path()
+        if not current_game_path and task_name not in ('configure_gemini', 'configure_deepseek', 'select_rtp'):
+            if not self._check_game_path_set(current_game_path):
+                return
+        self._dispatch_task(task_name, mode, current_game_path, task_id_for_callback, task_payload)
 
-        # --- 修改：检查路径时使用 current_game_path ---
-        if not current_game_path and task_name not in [
-            'configure_gemini', 'configure_deepseek', 'select_rtp',
-            # 'open_base_dict_editor' 是直接方法调用，不在这里处理
-        ]:
-            if not self._check_game_path_set(current_game_path): return # <--- 传递 current_game_path
+    def _select_release_json(self, current_game_path):
+        json_files = self._find_translated_json_files(current_game_path)
+        if not json_files:
+            messagebox.showerror("错误", f"在 Works/{self._get_work_subfolder(current_game_path)}/translated 目录下未找到翻译后的 JSON 文件。", parent=self.root)
+            return
+        if len(json_files) == 1:
+            return json_files[0]
+        selected_filename = self.main_window.show_file_selection_dialog(
+            "选择翻译文件",
+            "请选择要导入的翻译 JSON 文件:",
+            [os.path.basename(p) for p in json_files]
+        )
+        if not selected_filename:
+            self.log_message("取消选择翻译文件。", "warning")
+            return None
+        return os.path.join(self._get_translated_dir(current_game_path), selected_filename)
 
-        # --- 准备任务参数 ---
+    def _import_pictures(self, current_game_path, detected, task_payload):
+        if not detected or detected.engine != "rm200x" or task_payload == "auto_import":
+            return True
+        path = Path(current_game_path)
+        if not any((path / scripts / "PictureText/layout.json").is_file()
+                   for scripts in ("StringScripts", "StringScripts_Origin")):
+            return True
+        return messagebox.askyesnocancel(
+            "导入图片译文",
+            "是：导入图片译文，没译文的图片恢复原图。\n"
+            "否：不导入图片译文，恢复原图。\n"
+            "两种方式都会导入普通文本。",
+            parent=self.root,
+        )
+
+    def _dispatch_task(self, task_name, mode, current_game_path, task_id_for_callback, task_payload):
         task_func = None
         task_args = []
         task_kwargs = {}
@@ -384,12 +412,14 @@ class RPGTranslatorApp:
         elif task_name == 'rename':
             task_func = rename.run_rename
             task_args = [current_game_path, self.message_queue]
-            task_kwargs = dict(source_encoding=source_encoding, output_mode=project_output_mode)
+            task_kwargs = dict(source_encoding=source_encoding, output_mode=project_output_mode,
+                               works_dir=self.works_dir)
         elif task_name == 'export':
             task_func = export.run_export
             task_args = [current_game_path]
             task_kwargs = dict(source_encoding=source_encoding, export_scope=export_scope,
-                               message_queue=self.message_queue, works_dir=self.works_dir)
+                               message_queue=self.message_queue, works_dir=self.works_dir,
+                               source_language=translate_config.get("source_language", "日语"))
         elif task_name == 'supplement':
             task_func = supplement.run_supplement
             task_args = [current_game_path, self.works_dir, task_payload, self.message_queue]
@@ -406,44 +436,15 @@ class RPGTranslatorApp:
             if task_name == 'translate_selected':
                 task_kwargs = task_payload
         elif task_name == 'release_json':
-            json_files = self._find_translated_json_files(current_game_path) # <--- 传递 current_game_path
-            if not json_files:
-                 messagebox.showerror("错误", f"在 Works/{self._get_work_subfolder(current_game_path)}/translated 目录下未找到翻译后的 JSON 文件。", parent=self.root)
-                 return
-            selected_json_path = None
-            if len(json_files) == 1:
-                selected_json_path = json_files[0]
-            else:
-                selected_filename = self.main_window.show_file_selection_dialog(
-                    "选择翻译文件",
-                    "请选择要导入的翻译 JSON 文件:",
-                    [os.path.basename(p) for p in json_files]
-                )
-                if selected_filename:
-                    selected_json_path = os.path.join(self._get_translated_dir(current_game_path), selected_filename) # <--- 传递 current_game_path
-                else:
-                    self.log_message("取消选择翻译文件。", "warning")
-                    return
-            if selected_json_path:
-                task_func = json_release.run_release_json
-                task_args = [current_game_path, self.works_dir, selected_json_path, self.message_queue]
-            else:
+            selected_json_path = self._select_release_json(current_game_path)
+            if not selected_json_path:
                 return
+            task_func = json_release.run_release_json
+            task_args = [current_game_path, self.works_dir, selected_json_path, self.message_queue]
         elif task_name == 'import':
-            import_pictures = True
-            if detected and detected.engine == "rm200x" and task_payload != "auto_import":
-                path = Path(current_game_path)
-                package = path / "StringScripts_Origin" / "PictureText"
-                if (path / "StringScripts/PictureText/layout.json").is_file() or (package / "layout.json").is_file():
-                    import_pictures = messagebox.askyesnocancel(
-                        "导入图片译文",
-                        "是：导入图片译文，没译文的图片恢复原图。\n"
-                        "否：不导入图片译文，恢复原图。\n"
-                        "两种方式都会导入普通文本。",
-                        parent=self.root,
-                    )
-                    if import_pictures is None:
-                        return
+            import_pictures = self._import_pictures(current_game_path, detected, task_payload)
+            if import_pictures is None:
+                return
             task_func = import_task.run_import
             task_args = [current_game_path]
             task_kwargs = dict(source_encoding=source_encoding, target_encoding=target_encoding,
@@ -469,7 +470,6 @@ class RPGTranslatorApp:
                  translate_config=translate_config, message_queue=self.message_queue,
                  output_mode=project_output_mode,
              )
-        # --- 新增：手动应用基础字典任务 ---
         elif task_name == 'apply_base_dictionary_manual':
             task_func = apply_base_dictionary.run_apply_base_dictionary
             # task_id_for_callback 将通过 kwargs 传递给任务函数
@@ -482,7 +482,7 @@ class RPGTranslatorApp:
         elif task_name == 'edit_dictionary':
              self._open_dict_editor() # 直接调用内部方法
              return
-        
+
         elif task_name == 'configure_gemini':
              self._open_gemini_config() # 直接调用内部方法
              return
@@ -594,7 +594,7 @@ class RPGTranslatorApp:
         """更新轻松模式进度条。"""
         if hasattr(self, 'main_window') and self.main_window:
             self.main_window.update_easy_progress(value)
-            
+
     def set_processing_state(self, processing):
         """设置应用的繁忙状态，并更新 UI 控件的可用性。"""
         self.is_processing = processing
@@ -616,7 +616,7 @@ class RPGTranslatorApp:
         subfolder = self._get_work_subfolder(game_path_override)
         if not subfolder: return None
         return os.path.join(self.works_dir, subfolder, "translated")
-    
+
     def _get_fallback_csv_path(self, game_path_override=None):
         """获取当前游戏 fallback_corrections.csv 的完整路径。"""
         translated_dir = self._get_translated_dir(game_path_override)
@@ -871,11 +871,11 @@ class RPGTranslatorApp:
             while True: # 处理队列中的所有当前消息
                 message = self.message_queue.get_nowait()
                 msg_type, content = message
-                
+
                 task_id_from_done_signal = None
                 callback_success = False
                 callback_message = ""
-                
+
                 if msg_type == "task_finished":
                     self._finish_task(*content)
                     self.message_queue.task_done()
@@ -892,7 +892,7 @@ class RPGTranslatorApp:
                             log.debug(f"收到普通 'done' 信号（content[0]是字符串但内容格式不符回调）: {content}")
                     else:
                         log.debug(f"收到普通 'done' 信号，内容: {content}")
-                
+
                 # 现在 task_id_from_done_signal 要么是 None，要么是从 "done" 消息中赋的值
                 if task_id_from_done_signal and task_id_from_done_signal in self._editor_callbacks_registry:
                     editor_to_notify = self._editor_callbacks_registry.pop(task_id_from_done_signal, None)
@@ -994,7 +994,7 @@ class RPGTranslatorApp:
             game_path=game_path, # 确保 game_path 被使用
             task_id_for_callback=unique_task_id_for_callback # 传递生成的唯一ID
         )
-    
+
     def _start_game(self, game_path_to_start=None):
         """启动游戏。"""
         current_game_path = game_path_to_start if game_path_to_start is not None else self.get_game_path()
@@ -1028,7 +1028,7 @@ class RPGTranslatorApp:
         elif os.path.exists(rpg_rt_exe):
             exe_to_run = rpg_rt_exe
         else:
-            messagebox.showerror("启动失败", f"未在游戏目录中找到 Player.exe、Game.exe 或 RPG_RT.exe。", parent=self.root)
+            messagebox.showerror("启动失败", "未在游戏目录中找到 Player.exe、Game.exe 或 RPG_RT.exe。", parent=self.root)
             self.log_message("无法启动游戏：未找到 Player.exe、Game.exe 或 RPG_RT.exe。", "error")
             return
 
@@ -1044,7 +1044,7 @@ class RPGTranslatorApp:
 
     def _open_dict_editor(self, game_path_to_edit=None):
         """打开世界观字典编辑器。"""
-        
+
         current_game_path = game_path_to_edit if game_path_to_edit is not None else self.get_game_path()
         if not self._check_game_path_set(current_game_path): return
 

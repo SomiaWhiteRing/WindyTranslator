@@ -485,6 +485,11 @@ def convert_half_to_full_katakana(text):
 
 
 # --- 语言相关的简单检测 ---
+def is_japanese_source(language):
+    language = str(language).lower()
+    return "日" in language or language.startswith("ja") or "japanese" in language
+
+
 def has_japanese_letters(text):
     """
     粗略检测文本中是否包含日文字符（假名或汉字）。

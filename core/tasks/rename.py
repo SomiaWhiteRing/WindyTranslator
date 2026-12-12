@@ -1,6 +1,8 @@
 # core/tasks/rename.py
 import os
 import logging
+from collections import defaultdict
+from pathlib import Path
 from core.external import easyrpg, rpgrewriter # 导入 RPGRewriter 交互模块
 from core.utils import file_system
 from core.utils.engine_detection import detect_game_engine
@@ -86,7 +88,51 @@ def _create_input_txt(lmt_path, source_encoding):
         return False, None, 0
 
 # --- 主任务函数 ---
-def run_rename(game_path, message_queue, output_mode, source_encoding):
+def _picture_identities(game, storage, file_names):
+    originals = storage / "original"
+    identities = {}
+    for backup in originals.rglob("*"):
+        if not backup.is_file():
+            continue
+        old = backup.relative_to(originals).as_posix()
+        name = file_names.get(old, old)
+        path = game / name if "/" in name else game / "Picture" / name
+        if path.is_file():
+            stat = path.stat()
+            if stat.st_ino:
+                identities[old] = (stat.st_dev, stat.st_ino)
+    return identities
+
+
+def _update_picture_filenames(game, storage, file_names, identities):
+    if not identities:
+        return
+    from core.engines.rm_picture_text import graphic_files
+    from core.utils.file_system import write_json_atomic
+
+    wanted = set(identities.values())
+    found = defaultdict(list)
+    for name, path in graphic_files(game):
+        stat = path.stat()
+        key = stat.st_dev, stat.st_ino
+        if key in wanted:
+            found[key].append(name)
+    updated = dict(file_names)
+    for old, key in identities.items():
+        paths = found[key]
+        # A physical move keeps its filesystem identity, even if the engine
+        # shortens the requested name or also renames its enclosing directory.
+        if len(paths) != 1:
+            continue
+        if paths[0] == old:
+            updated.pop(old, None)
+        else:
+            updated[old] = paths[0]
+    if updated != file_names:
+        write_json_atomic(storage / "filenames.json", updated)
+
+
+def run_rename(game_path, message_queue, output_mode, source_encoding, *, works_dir=None):
     """
     执行重写文件名流程。
 
@@ -153,7 +199,14 @@ def run_rename(game_path, message_queue, output_mode, source_encoding):
 
         # 3. 重写游戏数据 (RPGRewriter -rewrite)
         message_queue.put(("log", ("normal", "步骤 2.4: 重写游戏数据 (RPGRewriter -rewrite)...")))
+        from core.engines import rm_picture_text
+
+        game = Path(game_path)
+        storage = rm_picture_text.picture_storage(game, works_dir)
+        file_names = rm_picture_text.load_picture_filenames(storage)
+        identities = _picture_identities(game, storage, file_names)
         return_code_rw, stdout_rw, stderr_rw = rpgrewriter.rewrite_game_data(lmt_path, rewrite_all=True, source_encoding=actual_encoding)
+        _update_picture_filenames(game, storage, file_names, identities)
         if return_code_rw != 0:
             message_queue.put(("error", f"重写游戏数据失败。退出码: {return_code_rw}"))
             if stderr_rw: message_queue.put(("log", ("error", f"RPGRewriter 错误信息: {stderr_rw}")))

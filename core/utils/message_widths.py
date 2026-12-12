@@ -4,11 +4,14 @@ import subprocess
 from functools import partial
 from pathlib import Path
 
+from core.utils import file_system
 from core.utils.text_processing import apply_gbk_compatibility
 
 
 def _query(encoding, game_path, request, *options):
-    player = Path(__file__).resolve().parents[2] / "modules" / "EasyRPG" / "Player.exe"
+    worker_root = file_system._picture_worker_resource_root
+    root = Path(worker_root) if worker_root else Path(__file__).resolve().parents[2]
+    player = root / "modules" / "EasyRPG" / "Player.exe"
     command = [str(player), "--measure-widths", encoding, "--project-path", str(Path(game_path).resolve())]
     return subprocess.run(
         [*command, *options], input=request, capture_output=True, text=True, encoding="utf-8",

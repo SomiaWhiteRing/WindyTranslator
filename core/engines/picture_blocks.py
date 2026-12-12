@@ -5,7 +5,6 @@ import json
 import re
 
 HEADER = re.compile(r"#PictureText# ([1-9][0-9]*) ([A-Za-z0-9_-]+)\Z")
-_LEADING_DEFAULT = re.compile(r"^([ 　\n]*)\\C\[0\]")
 PICTURE_TYPES = {"dialogue": "图片对白框", "banner": "文字横幅", "complex": "复杂图片"}
 
 
@@ -58,6 +57,16 @@ def format_block(identifier, text):
     return f"#PictureText# {text.count(chr(10)) + 1} {identifier}\n{text}\n##\n"
 
 
+def script_metadata_only(directory, names):
+    """Keep the resource script and layout metadata, excluding image backups."""
+    from pathlib import Path
+
+    if Path(directory).name == "PictureText":
+        return [name for name in names
+                if name.casefold() != "resources.txt" and Path(name).suffix.lower() != ".json"]
+    return []
+
+
 def read_block(lines, start):
     match = HEADER.fullmatch(lines[start].rstrip("\r\n"))
     if not match:
@@ -78,34 +87,3 @@ def entry_key(identifier, occurrence, original):
 def translation_owner(sources, pair):
     name, key = pair
     return tuple(sources.get(name, {}).get(key, {}).get("picture_ref") or pair)
-
-
-def sync_existing_picture_copies(sources, results, updated):
-    """Keep old manually saved reference rows consistent when their owner is saved."""
-    for name, rows in results.items():
-        for key, row in rows.items():
-            owner = translation_owner(sources, (name, key))
-            if owner != (name, key) and owner in updated:
-                row.update(results[owner[0]][owner[1]])
-
-
-def align_picture_results(sources, results):
-    """Reuse translations from before the exporter omitted the initial default colour."""
-    for name, items in results.items():
-        source = sources.get(name)
-        if not isinstance(source, dict) or not isinstance(items, dict):
-            continue
-        for old in list(items):
-            if old in source or "\n@PictureText " not in old:
-                continue
-            new = _LEADING_DEFAULT.sub(r"\1", old, count=1)
-            if new == old or not source.get(new, {}).get("picture_id"):
-                continue
-            result = items.pop(old)
-            if new not in items:
-                result = dict(result)
-                if isinstance(result.get("text"), str):
-                    result["text"] = _LEADING_DEFAULT.sub(r"\1", result["text"], count=1)
-                if "original_text" in result:
-                    result["original_text"] = source[new]["text_to_translate"]
-                items[new] = result

@@ -10,9 +10,14 @@ rtp_collection = pack_rtp(repo_root / 'modules' / 'RTPCollection')
 module_data = [
     (str(path), f'modules/{path.name}' if path.is_dir() else 'modules')
     for path in sorted((repo_root / 'modules').iterdir())
-    if path.name != 'RTPCollection'
+    if path.name not in ('RTPCollection', 'PictureScan')
 ]
 module_data.append((str(rtp_collection), 'modules/RTPCollection'))
+module_data.extend(
+    (str(path), 'modules/PictureScan')
+    for path in sorted((repo_root / 'modules' / 'PictureScan').iterdir())
+    if path.is_file()
+)
 
 a = Analysis(
     ['main.py'],

@@ -134,7 +134,7 @@ def _insert_blocks(path, source, fresh_lines, fresh):
         path.write_bytes("".join(lines).encode(codec))
 
 
-def _extend_catalog(origin, overlay, existing):
+def _extend_catalog(origin, overlay, existing, types):
     catalog = {} if existing is None else dict(existing)
     owners = {
         row["picture_id"]: [name, key]
@@ -166,7 +166,7 @@ def _extend_catalog(origin, overlay, existing):
         for key, row in extracted.items():
             if ident := row.get("picture_id"):
                 owner = owners.setdefault(ident, [name, key])
-                row = {**previous.get(key, {}), **row}
+                row = {**previous.get(key, {}), **row, "picture_type": types[ident]}
                 if owner == [name, key]:
                     row.pop("picture_ref", None)
                 else:
@@ -188,31 +188,81 @@ def _extend_catalog(origin, overlay, existing):
             catalog[name] = merged
     return catalog
 
-
-def _add_picture_types(catalog, types):
-    changed = False
-    for rows in catalog.values():
-        if not isinstance(rows, dict):
+def _stage_picture_scripts(game, stage, package, origin, live, encoding, export_scope, map_references, installs):
+    fresh = package.parent
+    selected_maps = None
+    if map_references:
+        blocks = json.loads((package / "blocks.json").read_text(encoding="utf-8"))
+        resources = {key.partition("|")[0].casefold() for key in blocks}
+        selected_maps = {
+            name.casefold()
+            for resource, maps in map_references[0].items()
+            if resource.casefold() in resources
+            for name in maps
+        }
+    for item in game.iterdir():
+        suffix = item.suffix.lower()
+        if not item.is_file() or suffix not in {".lmt", ".lmu", ".ldb"}:
             continue
-        for key, row in rows.items():
-            if not isinstance(row, dict):
-                continue
-            # Partial translation files can contain just {"text": ...}; the
-            # counted block ID also survives in their original entry key.
-            ident = row.get("picture_id")
-            if not ident:
-                match = re.search(r"\n@PictureText ([A-Za-z0-9_-]+) [1-9][0-9]*\Z", key)
-                if not match:
-                    continue
-                ident = match[1]
-            subtype = types.get(ident)
-            if subtype and row.get("picture_type") != subtype:
-                row["picture_type"] = subtype
-                changed = True
-    return changed
+        if suffix == ".lmu" and selected_maps is not None and item.name.casefold() not in selected_maps:
+            continue
+        shutil.copyfile(item, stage / item.name)
+    for name in ("input.txt", "UserSettings.txt"):
+        if (game / name).is_file():
+            shutil.copyfile(game / name, stage / name)
+    code, _, error = rpgrewriter.export_text_command(
+        str(stage / "RPG_RT.lmt"), encoding, export_scope
+    )
+    if code:
+        raise RuntimeError(error or f"RPGRewriter 导出失败 ({code})")
+    overlays = []
+    for target in (origin, live):
+        overlay = stage / (target.name + ".merged")
+        if target == live and not any(live.rglob("*.txt")):
+            shutil.copytree(origin, overlay, ignore=picture_blocks.script_metadata_only)
+        overlays.append(overlay)
+    for candidate in package.rglob("*"):
+        if not candidate.is_file() or candidate.suffix == ".txt":
+            continue
+        relative = candidate.relative_to(fresh)
+        for overlay, target in zip(overlays, (origin, live)):
+            path = target / relative
+            if (
+                not path.is_file()
+                or path.read_bytes() != candidate.read_bytes()
+            ):
+                dest = overlay / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(candidate, dest)
+    for script in fresh.rglob("*.txt"):
+        raw = script.read_bytes()
+        if b"#PictureText# " in raw:
+            lines = io.StringIO(raw.decode("utf-8-sig"), newline="").readlines()
+            sections = _sections(lines)
+            relative = script.relative_to(fresh)
+            for overlay, target in zip(overlays, (origin, live)):
+                dest = overlay / relative
+                _insert_blocks(
+                    dest,
+                    dest if dest.exists() else target / relative,
+                    lines,
+                    sections,
+                )
+    for overlay, target in zip(overlays, (origin, live)):
+        for staged in overlay.rglob("*"):
+            if staged.is_file():
+                relative = staged.relative_to(overlay)
+                installs.append(
+                    (
+                        staged,
+                        target / relative,
+                        stage / (target.name + ".previous") / relative,
+                    )
+                )
+    return overlays[0]
 
 
-def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
+def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue, *, source_language="日语"):
     """Caller holds the normal game/work lock. Publish the flag last."""
     game = Path(game_path)
     if not needs_scan(game, works_dir):
@@ -220,6 +270,9 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
     from core.engines import rm_picture_text
 
     work = output_mode.project_settings_path(game, works_dir).parent
+    storage = rm_picture_text.picture_storage(game, works_dir)
+    originals = storage / "original"
+    file_names = rm_picture_text.load_picture_filenames(storage)
     source_json = work / "untranslated" / "translation.json"
     live, origin = game / "StringScripts", game / "StringScripts_Origin"
     if not any(origin.rglob("*.txt")):
@@ -237,99 +290,66 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
         types = {}
         installs = []
         stop = getattr(message_queue, "stop_event", None)
-        # Keep previous recognition records and the corresponding original pixels.
+        # Keep recognition records; the original pixels stay in Works.
         for baseline in (origin, live):
             prior = baseline / "PictureText"
             path = prior / "layout.json"
             if not path.is_file():
                 continue
-            shutil.copytree(
-                prior,
-                package,
-                ignore=shutil.ignore_patterns("rendered", "editor.json", "*.txt"),
-            )
+            package.mkdir(parents=True, exist_ok=True)
+            for metadata in prior.glob("*.json"):
+                if metadata.is_file() and metadata.name != "editor.json":
+                    shutil.copyfile(metadata, package / metadata.name)
             break
+        # On a clean 12.4 project, failed recognition or publication must not
+        # leave a batch of original images with no matching layout in Works.
+        scan_originals = originals if (package / "layout.json").is_file() else Path(json_temp) / "original"
+        map_references = []
         with PictureDiagnostics("rescan", message_queue) as diagnostics:
-            rm_picture_text.prepare(
-                game, package, encoding, extend=True, stop_event=stop,
-                report_status=lambda text: message_queue.put(("status", text)),
-                on_issue=diagnostics.record,
+            from core.tasks.picture_scan_worker import try_prepare
+
+            assisted = scan_originals != originals and try_prepare(
+                game, package, encoding, originals=scan_originals, file_names=file_names,
+                source_language=source_language, stop=stop, message_queue=message_queue,
+                diagnostics=diagnostics, map_references=map_references, staging=Path(json_temp),
             )
+            if not assisted:
+                rm_picture_text.prepare(
+                    game, package, encoding, originals=scan_originals, extend=True, stop_event=stop,
+                    file_names=file_names,
+                    report_status=lambda text: message_queue.put(("status", text)),
+                    on_issue=diagnostics.record, source_language=source_language,
+                    map_references=map_references,
+                )
         if stop is not None and stop.is_set():
             return False
-        message_queue.put(("status", "正在更新工程并备份原图…"))
+        message_queue.put(("status", "正在更新工程…"))
         if (package / "layout.json").is_file():
             path = package / "layout.json"
             layout = json.loads(path.read_text(encoding="utf-8"))
-            missing = "picture_types" not in layout
-            types = rm_picture_text.picture_type_index(layout, package / "original")
-            if missing:
-                write_json_atomic(path, layout)
-            for item in game.iterdir():
-                if item.is_file() and item.suffix.lower() in {".lmt", ".lmu", ".ldb"}:
-                    shutil.copyfile(item, stage / item.name)
-            for name in ("input.txt", "UserSettings.txt"):
-                if (game / name).is_file():
-                    shutil.copyfile(game / name, stage / name)
-            code, _, error = rpgrewriter.export_text_command(
-                str(stage / "RPG_RT.lmt"), encoding, export_scope
+            types = rm_picture_text.picture_type_index(layout)
+            if scan_originals != originals:
+                for image in scan_originals.rglob("*"):
+                    if image.is_file():
+                        relative = image.relative_to(scan_originals)
+                        target = originals / relative
+                        if target.is_file():
+                            if target.read_bytes() != image.read_bytes():
+                                raise ValueError(f"{relative}：图片与 Works 原图备份不一致")
+                        else:
+                            installs.append((image, target, Path(json_temp) / "previous-original" / relative))
+            origin_overlay = _stage_picture_scripts(
+                game, stage, package, origin, live, encoding, export_scope, map_references, installs
             )
-            if code:
-                raise RuntimeError(error or f"RPGRewriter 导出失败 ({code})")
-            overlays = []
-            for target in (origin, live):
-                overlay = stage / (target.name + ".merged")
-                if target == live and not any(live.rglob("*.txt")):
-                    shutil.copytree(origin, overlay)
-                overlays.append(overlay)
-            for candidate in package.rglob("*"):
-                if not candidate.is_file() or candidate.suffix == ".txt":
-                    continue
-                relative = candidate.relative_to(fresh)
-                for overlay, target in zip(overlays, (origin, live)):
-                    path = target / relative
-                    if (
-                        not path.is_file()
-                        or path.read_bytes() != candidate.read_bytes()
-                    ):
-                        dest = overlay / relative
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copyfile(candidate, dest)
-            for script in fresh.rglob("*.txt"):
-                raw = script.read_bytes()
-                if b"#PictureText# " in raw:
-                    lines = io.StringIO(raw.decode("utf-8-sig"), newline="").readlines()
-                    sections = _sections(lines)
-                    relative = script.relative_to(fresh)
-                    for overlay, target in zip(overlays, (origin, live)):
-                        dest = overlay / relative
-                        _insert_blocks(
-                            dest,
-                            dest if dest.exists() else target / relative,
-                            lines,
-                            sections,
-                        )
-            for overlay, target in zip(overlays, (origin, live)):
-                for staged in overlay.rglob("*"):
-                    if staged.is_file():
-                        relative = staged.relative_to(overlay)
-                        installs.append(
-                            (
-                                staged,
-                                target / relative,
-                                stage / (target.name + ".previous") / relative,
-                            )
-                        )
             if source_json.exists() or any((work / "translated").glob("*.json")):
                 old = (
                     json.loads(source_json.read_text(encoding="utf-8-sig"))
                     if source_json.exists()
                     else None
                 )
-                new = _extend_catalog(origin, overlays[0], old)
+                new = _extend_catalog(origin, origin_overlay, old, types)
                 if (
-                    _add_picture_types(new, types)
-                    or new != old
+                    new != old
                     or (
                         old is not None
                         and any(
@@ -343,17 +363,6 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
                     installs.append(
                         (generated, source_json, Path(json_temp) / "old.json")
                     )
-        if types:
-            for path in (work / "translated").glob("*.json"):
-                raw = path.read_bytes()
-                if b"@PictureText " not in raw and b'"picture_id"' not in raw:
-                    continue
-                catalog = json.loads(raw.decode("utf-8-sig"))
-                if isinstance(catalog, dict) and _add_picture_types(catalog, types):
-                    staged = Path(json_temp) / path.parent.name / path.name
-                    staged.parent.mkdir(exist_ok=True)
-                    write_json_atomic(staged, catalog)
-                    installs.append((staged, path, staged.with_suffix(".previous")))
         count = len(types)
         if stop is not None and stop.is_set():
             return False
@@ -371,7 +380,6 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue):
                     shutil.copy2(target, backup)
                 os.replace(staged, target)
                 installed.append((staged, target, backup))
-            rm_picture_text.backup_picture_originals(game, works_dir, package / "original")
             output_mode.record_picture_scan_locked(game, works_dir, encoding, True)
         except Exception:
             for staged, target, backup in reversed(installed):

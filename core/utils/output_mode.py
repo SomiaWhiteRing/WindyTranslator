@@ -208,24 +208,23 @@ def _save_project_document(config, game_path, path, document, mode=None, legacy_
     return previous_document
 
 
-PICTURE_TEXT_SCAN_VERSION = 22
-
-
-def picture_scan_completed(game_path, works_dir, version=PICTURE_TEXT_SCAN_VERSION):
+def picture_scan_completed(game_path, works_dir):
     document = _read_project_document(project_settings_path(game_path, works_dir))
     record = document.get("game_paths", {}).get(project_key(game_path), {})
-    return record.get("picture_text_scan_completed") is True and record.get("picture_text_scan_version") == version
+    return record.get("picture_text_scan_schema") == 1
 
 
 def record_picture_scan_locked(game_path, works_dir, encoding, completed):
     path = project_settings_path(game_path, works_dir)
     document = _read_project_document(path)
     records = document.setdefault("game_paths", {})
-    if not completed and not records.get(project_key(game_path), {}).get("picture_text_scan_completed"):
+    key = project_key(game_path)
+    if completed:
+        records.setdefault(key, {"source_encoding": str(encoding)})["picture_text_scan_schema"] = 1
+    elif "picture_text_scan_schema" in records.get(key, {}):
+        records[key].pop("picture_text_scan_schema")
+    else:
         return
-    record = records.setdefault(project_key(game_path), {"source_encoding": str(encoding)})
-    record["picture_text_scan_completed"] = completed
-    record["picture_text_scan_version"] = PICTURE_TEXT_SCAN_VERSION
     write_json_atomic(path, document)
 
 

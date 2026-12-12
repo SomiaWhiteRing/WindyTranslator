@@ -84,7 +84,7 @@ def _parse_face_graphic_command_details(command_details_str):
     if not face_name_raw: # 脸图名为空，例如 ", 0"
         log.debug(f"    _parse_face_graphic_command_details: 脸图名为空 ('{command_details_str}') -> {ERASE_COMMAND_ID}")
         return ERASE_COMMAND_ID
-    
+
     face_name = face_name_raw.strip('\'"') # 移除可能的引号
 
     # 再次检查 face_name 是否为 "Erase" (不区分大小写)
@@ -103,34 +103,34 @@ def _parse_face_graphic_command_details(command_details_str):
     elif face_name: # 只有文件名，没有有效索引
         log.debug(f"    _parse_face_graphic_command_details: 解析到 '{command_details_str}' (只有文件名) -> '{face_name}'")
         return face_name
-    
+
     log.warning(f"    _parse_face_graphic_command_details: 未能从 '{command_details_str}' 中解析出有效ID。")
     return None
 
 
+def _script_values(lines, start, marker):
+    """Read a complete block or one system field, preserving source line endings."""
+    if marker == "Choice" or _is_multiline_block_marker(marker):
+        end = start
+        while end < len(lines) and lines[end].strip() != "##":
+            end += 1
+        content = lines[start:end]
+        if marker == "Choice":
+            values = [line.strip() for line in content]
+        else:
+            values = ["".join(content).rstrip("\n")]
+        return values, min(end + 1, len(lines))
+    if start < len(lines):
+        return [lines[start].strip()], start + 1
+    return [], start
+
+
 def _extract_strings_from_file(file_path, require_wolf_metadata=False):
-    """
-    从单个 StringScripts txt 文件中提取需要翻译的字符串及其元数据。
-    (此函数逻辑基本保持你提供的已修复版本)
-
-    Args:
-        file_path (str): txt 文件路径。
-
-    Returns:
-        dict: 提取的字符串字典。格式：
-              {
-                  "原文": {
-                      "text_to_translate": "原文 (可能经过半角假名转换)",
-                      "original_marker": "标记类型 (如 Message, Name)",
-                      "speaker_id": "发言人标识 (脸图文件名_索引, 文件名, NARRATION, SYSTEM)"
-                  },
-                  ...
-              }
-    """
+    """Extract script entries in source order, keeping individual picture references."""
     strings_with_metadata = _ScriptEntries()
     current_speaker_id = DEFAULT_SPEAKER_ID
     current_line_number_for_log = 0
-    current_page_for_log = "Page_Unknown_Init" 
+    current_page_for_log = "Page_Unknown_Init"
     pending_wolf_code = None
     pending_wolf_export_schema = None
     pending_wolf_marker = None
@@ -195,7 +195,7 @@ def _extract_strings_from_file(file_path, require_wolf_metadata=False):
                     command_details_dirty = extract_match.group(1)
                     command_details_cleaned = command_details_dirty.split('}', 1)[0].strip()
                     log.debug(f"  [L{current_line_number_for_log}, {current_page_for_log}] 识别到脸图指令. 待解析内容: '{command_details_cleaned}'")
-                    
+
                     parsed_id = _parse_face_graphic_command_details(command_details_cleaned)
                     previous_speaker_id = current_speaker_id
                     if parsed_id == ERASE_COMMAND_ID:
@@ -212,107 +212,32 @@ def _extract_strings_from_file(file_path, require_wolf_metadata=False):
                 continue
 
             # 3. 检查是否是文本标记行
-            marker_match = RE_MARKER_LINE.match(line_content_stripped)
-            if marker_match:
-                original_marker = marker_match.group(1)
-                if require_wolf_metadata and pending_wolf_code is None:
-                    raise ValueError(
-                        "WOLF StringScripts 缺少当前版本元数据，请重新导出翻译文本"
+            marker = RE_MARKER_LINE.match(line_content_stripped)
+            i += 1
+            if marker is None:
+                continue
+            original_marker = marker.group(1)
+            if require_wolf_metadata and pending_wolf_code is None:
+                raise ValueError(
+                    "WOLF StringScripts 缺少当前版本元数据，请重新导出翻译文本"
+                )
+            if pending_wolf_code and original_marker != pending_wolf_marker:
+                raise ValueError(
+                    f"WOLF 文本标记与元数据不一致: "
+                    f"{original_marker!r} != {pending_wolf_marker!r}"
+                )
+            values, i = _script_values(lines, i, original_marker)
+            if not values and original_marker != "Choice":
+                log.warning(f"    标记 #{original_marker}# (在 L{current_line_number_for_log}) 后没有内容行.")
+            speaker = current_speaker_id if original_marker == "Message" else SYSTEM_TEXT_SPEAKER_ID
+            for original in values:
+                if original:
+                    _store_extracted_string(
+                        strings_with_metadata, original, text_processing.convert_half_to_full_katakana(original),
+                        original_marker, speaker, pending_wolf_code, pending_wolf_export_schema,
                     )
-                if pending_wolf_code and original_marker != pending_wolf_marker:
-                    raise ValueError(
-                        f"WOLF 文本标记与元数据不一致: "
-                        f"{original_marker!r} != {pending_wolf_marker!r}"
-                    )
-                wolf_code = pending_wolf_code
-                wolf_export_schema = pending_wolf_export_schema
-                pending_wolf_code = None
-                pending_wolf_export_schema = None
-                pending_wolf_marker = None
-                # 对话、图文、滚动文本与插件指令参数按完整块处理；其他标记按单行处理。
-                speaker_id_for_this_entry = current_speaker_id if original_marker == 'Message' else SYSTEM_TEXT_SPEAKER_ID # Choice 文本也可能需要发言人ID，但RPG Maker 2000/2003的Choice通常不直接关联脸图，所以默认为SYSTEM
-                log.debug(f"  [L{current_line_number_for_log}, {current_page_for_log}] 处理标记 '#{original_marker}#'. 使用 Speaker ID: '{speaker_id_for_this_entry}' (基于 current_speaker_id='{current_speaker_id}').")
-                i += 1 
-                
-                if _is_multiline_block_marker(original_marker):
-                    message_block_lines = []
-                    while i < len(lines) and not lines[i].strip() == '##':
-                        message_block_lines.append(lines[i])
-                        i += 1
-                    
-                    message_block_raw_text = "".join(message_block_lines)
-                    message_key_as_original = message_block_raw_text.rstrip('\n') 
-                    
-                    if message_key_as_original:
-                        text_to_translate_val = text_processing.convert_half_to_full_katakana(message_key_as_original)
-                        _store_extracted_string(
-                            strings_with_metadata,
-                            message_key_as_original,
-                            text_to_translate_val,
-                            original_marker,
-                            speaker_id_for_this_entry if original_marker == 'Message' else SYSTEM_TEXT_SPEAKER_ID,
-                            wolf_code,
-                            wolf_export_schema,
-                        )
-                        log.debug(f"    提取到 '{original_marker}' 块. 原文Key: '{message_key_as_original[:30].replace(chr(10),'/LF/') + ('...' if len(message_key_as_original)>30 else '')}'. Speaker: '{speaker_id_for_this_entry}'")
-                        if message_key_as_original != text_to_translate_val:
-                             log.debug(f"      半角假名已转换.")
-                    else:
-                        log.debug(f"    空的 '{original_marker}' 块被跳过.")
-                        
-                    if i < len(lines) and lines[i].strip() == '##': 
-                         i += 1
-                
-                elif original_marker == 'Choice': # 特别的，Choice 虽然以系统文本归类，但其内部存在不止一行，需要为这一个标记制作多个条目
-                    choice_lines = []
-                    while i < len(lines) and not lines[i].strip() == '##':
-                        choice_lines.append(lines[i])
-                        i += 1
-                    for choice_line in choice_lines:
-                        choice_line_key = choice_line.strip()
-                        if choice_line_key:
-                            text_to_translate_val = text_processing.convert_half_to_full_katakana(choice_line_key)
-                            _store_extracted_string(
-                                strings_with_metadata,
-                                choice_line_key,
-                                text_to_translate_val,
-                                original_marker,
-                                speaker_id_for_this_entry,
-                                wolf_code,
-                                wolf_export_schema,
-                            )
-                            log.debug(f"    提取到 Choice 标记 '{original_marker}'. 原文Key: '{choice_line_key[:30].replace(chr(10),'/LF/') + ('...' if len(choice_line_key)>30 else '')}'. Speaker: '{speaker_id_for_this_entry}' (内容来自 L{i+1})")
-                            if choice_line_key != text_to_translate_val:
-                                log.debug(f"      半角假名已转换.")
-                    if i < len(lines) and lines[i].strip() == '##':
-                        i += 1
-                        
-                else: # 其他所有标记都视为单行系统文本
-                    if i < len(lines): 
-                        single_line_key = lines[i].strip()
-                        if single_line_key:
-                            text_to_translate_val = text_processing.convert_half_to_full_katakana(single_line_key)
-                            # 对于非Message类，speaker_id 固定为 SYSTEM_TEXT_SPEAKER_ID
-                            _store_extracted_string(
-                                strings_with_metadata,
-                                single_line_key,
-                                text_to_translate_val,
-                                original_marker,
-                                SYSTEM_TEXT_SPEAKER_ID,
-                                wolf_code,
-                                wolf_export_schema,
-                            )
-                            log.debug(f"    提取到单行标记 '{original_marker}'. 原文Key: '{single_line_key[:30].replace(chr(10),'/LF/') + ('...' if len(single_line_key)>30 else '')}'. Speaker: '{SYSTEM_TEXT_SPEAKER_ID}' (内容来自 L{i+1})")
-                            if single_line_key != text_to_translate_val:
-                                log.debug(f"      半角假名已转换.")
-                        else:
-                            log.debug(f"    标记 '{original_marker}' (在 L{current_line_number_for_log}) 下内容为空行 (L{i+1})，跳过.")
-                        i += 1 
-                    else:
-                        log.warning(f"    标记 #{original_marker}# (在 L{current_line_number_for_log}) 后没有内容行.")
-            else:
-                i += 1 
-        
+            pending_wolf_code = pending_wolf_export_schema = pending_wolf_marker = None
+
         if pending_wolf_code is not None:
             raise ValueError("WOLF 条目元数据后缺少文本标记")
         if require_wolf_metadata and not saw_wolf_metadata:
@@ -353,19 +278,19 @@ def run_create_json(game_path, works_dir, message_queue):
         if not game_folder_name: game_folder_name = "UntitledGame"
         work_game_dir = os.path.join(works_dir, game_folder_name)
         untranslated_dir = os.path.join(work_game_dir, "untranslated")
-        
-        if not file_system.ensure_dir_exists(work_game_dir): 
+
+        if not file_system.ensure_dir_exists(work_game_dir):
             raise OSError(f"无法创建或访问游戏特定工作目录: {work_game_dir}")
-        if not file_system.ensure_dir_exists(untranslated_dir): 
+        if not file_system.ensure_dir_exists(untranslated_dir):
             raise OSError(f"无法创建或访问 untranslated 目录: {untranslated_dir}")
         json_path = os.path.join(untranslated_dir, "translation.json")
         if os.path.exists(json_path) and not file_system.safe_remove(json_path):
             raise OSError(f"无法废弃旧版未翻译 JSON: {json_path}")
-        
+
         message_queue.put(("log", ("normal", f"将在以下目录创建 JSON: {untranslated_dir}")))
 
         # *** 主要改动点：创建按文件名组织的顶层字典 ***
-        file_organized_data = {} 
+        file_organized_data = {}
         processed_file_count = 0
         total_extracted_entries_across_all_files = 0 # 用于统计总条目数
 
@@ -375,7 +300,7 @@ def run_create_json(game_path, works_dir, message_queue):
         layout_file = Path(string_scripts_path) / "PictureText" / "layout.json"
         if layout_file.is_file():
             from core.engines.rm_picture_text import picture_type_index
-            picture_types = picture_type_index(json.loads(layout_file.read_text(encoding="utf-8")), layout_file.parent / "original")
+            picture_types = picture_type_index(json.loads(layout_file.read_text(encoding="utf-8")))
         for root_dir, dirs, files_in_dir in os.walk(string_scripts_path):
             dirs.sort()
             files_in_dir.sort()
@@ -387,8 +312,8 @@ def run_create_json(game_path, works_dir, message_queue):
                     if len(relative_parts) >= 2 and [part.casefold() for part in relative_parts[:2]] == ["wolf", "logic"]:
                         continue
 
-                    message_queue.put(("log", ("debug", f"正在解析文件: {file_key_in_json}"))) 
-                    
+                    message_queue.put(("log", ("debug", f"正在解析文件: {file_key_in_json}")))
+
                     # 调用 _extract_strings_from_file 获取该文件的所有文本和元数据
                     data_from_single_file = _extract_strings_from_file(
                         file_path,
@@ -397,7 +322,7 @@ def run_create_json(game_path, works_dir, message_queue):
                             or bool(relative_parts and relative_parts[0].casefold() == "wolf")
                         ),
                     )
-                    
+
                     if data_from_single_file: # 只有当文件中有数据时才添加
                         for key, row in data_from_single_file.items():
                             if "picture_id" in row:
@@ -412,12 +337,12 @@ def run_create_json(game_path, works_dir, message_queue):
                     else:
                         log.debug(f"文件 '{file_key_in_json}' 未提取到任何可翻译条目。")
                     processed_file_count += 1
-        
+
         message_queue.put(("log", ("normal", f"已处理 {processed_file_count} 个文件。总共提取到 {total_extracted_entries_across_all_files} 个原文条目。")))
 
         if not file_organized_data: # 如果没有任何文件包含可翻译内容
             message_queue.put(("log", ("warning", "未从任何文件中提取到文本条目。生成的 JSON 文件将为空对象。")))
-        
+
         message_queue.put(("log", ("normal", f"正在将按文件组织的文本及元数据写入 JSON 文件: {json_path}")))
 
         temporary_json_path = f"{json_path}.tmp"

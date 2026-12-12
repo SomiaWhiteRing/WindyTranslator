@@ -7,6 +7,7 @@ import json
 import tempfile
 
 log = logging.getLogger(__name__)
+_picture_worker_resource_root = None
 
 
 def write_json_atomic(path, data, *, indent=4):
@@ -81,6 +82,8 @@ def get_application_path():
     如果是 PyInstaller 打包的程序，则返回解压资源的临时目录 (_MEIPASS)。
     否则，返回主脚本所在的目录（适用于开发环境）。
     """
+    if _picture_worker_resource_root is not None:
+        return _picture_worker_resource_root
     if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
         return sys._MEIPASS  # 在 PyInstaller 打包后的环境中运行
     else:

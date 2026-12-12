@@ -7,12 +7,15 @@ from subprocess import SubprocessError
 from math import ceil, floor
 from queue import Empty, SimpleQueue
 from time import monotonic
+from threading import Event
 from tkinter import messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageTk
 
 from core.engines.picture_blocks import PICTURE_TYPES
-from core.engines.rm_picture_text import COLOR, default_placement, manual_placement_limits, placement_limits
+from core.engines.rm_picture_text import (
+    COLOR, default_placement, manual_placement_limits, picture_pixel_origin, placement_limits,
+)
 from core.tasks.picture_translation import PictureTranslations
 
 from .translation_progress import picture_type_filter, search_box
@@ -21,6 +24,7 @@ VIEW_W, VIEW_H = 320, 80
 ZOOM_LEVELS = (0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8)
 IMAGE_COLUMN = VIEW_W + 20
 ROW_HEIGHT = 172
+VISIBLE_RENDERERS = 2
 PREVIEW_ERRORS = (OSError, ValueError, RuntimeError, KeyError, SubprocessError)
 
 
@@ -149,6 +153,7 @@ class PictureRow(ttk.Frame):
         self.notebook.select(self.tab)
         self.zoom = self.dialog.zooms.get(name, 1)
         self.images = (None, None)
+        self.thumbnail_photo = None
         self.selected = self.adjusting = False
         self.handle = None
         if self.layout_bar is not None:
@@ -171,7 +176,7 @@ class PictureRow(ttk.Frame):
         # Virtual rows can become cyclic garbage while the renderer is running.
         # Release Tcl-owned image and variable handles on the Tk thread.
         super().destroy()
-        self.photo = self.fit = self.align_var = None
+        self.photo = self.thumbnail_photo = self.fit = self.align_var = None
         self.images = (None, None)
 
     def load_text(self):
@@ -223,11 +228,11 @@ class PictureRow(ttk.Frame):
                 if self.tab == 0:
                     self.notebook.select(1)
                 self.dialog.focus_key(self.key)
-                self.dialog.changed(self.name)
+                self.dialog.changed(self.name, texts=(self.key,))
 
     def fit_changed(self):
         self.dialog.widths[self.name] = self.fit.get()
-        self.dialog.changed(self.name)
+        self.dialog.changed(self.name, fit=True)
 
     def region_label(self, key):
         region = self.dialog.model.assets[key]
@@ -282,13 +287,24 @@ class PictureRow(ttk.Frame):
             self.draw()
 
     def draw(self, reset=False, anchor=None):
-        self.photo = None
+        self.photo = self.thumbnail_photo = None
         for canvas in self.canvases:
             canvas.delete("all")
         image = self.images[self.tab]
         if image is None and self.tab == 1 and self.name in self.dialog.error_files:
             image = self.images[0]
         if image is None:
+            thumbnail = self.dialog.thumbnails.get(self.name)
+            if thumbnail is not None and self.images[0] is None:
+                self.dialog.thumbnails.move_to_end(self.name)
+                c = self.canvases[self.tab]
+                self.thumbnail_photo = ImageTk.PhotoImage(thumbnail, master=c)
+                c.create_image(VIEW_W // 2, VIEW_H // 2, image=self.thumbnail_photo)
+                if self.tab == 1:
+                    # A subdued source thumbnail is not the final translation.
+                    x, y = (VIEW_W - thumbnail.width) // 2, (VIEW_H - thumbnail.height) // 2
+                    c.create_rectangle(x, y, x + thumbnail.width, y + thumbnail.height,
+                                       fill="#e7e9e7", outline="", stipple="gray50")
             return
         region = self.dialog.model.assets[self.key]
         fx = fy = 0
@@ -307,8 +323,9 @@ class PictureRow(ttk.Frame):
             px, py, source_x, source_y = anchor
             dx, dy = (source_x - fx) * sx + left - px, (source_y - fy) * sy + top - py
         elif reset or self.name not in self.dialog.positions:
-            dx = (region["x"] * region["scale"] - fx) * sx - VIEW_W // 2
-            dy = (region["y"] * region["scale"] - fy) * sy - 8
+            px, py = picture_pixel_origin(region)
+            dx = (region["x"] * region["scale"] + px - fx) * sx - VIEW_W // 2
+            dy = (region["y"] * region["scale"] + py - fy) * sy - 8
         else:
             dx, dy = self.dialog.positions[self.name]
         dx = min(max(0, round(dx)), width - vw)
@@ -330,8 +347,9 @@ class PictureRow(ttk.Frame):
                     continue
                 l, t, r, b = self.placement(key)["bounds"]
                 scale = other["scale"]
-                x0, y0 = floor((l*scale - fx)*sx) - dx, floor((t*scale - fy)*sy) - dy
-                x1, y1 = ceil((r*scale - fx)*sx) - dx, ceil((b*scale - fy)*sy) - dy
+                px, py = picture_pixel_origin(other)
+                x0, y0 = floor((l*scale + px - fx)*sx) - dx, floor((t*scale + py - fy)*sy) - dy
+                x1, y1 = ceil((r*scale + px - fx)*sx) - dx, ceil((b*scale + py - fy)*sy) - dy
                 if x1 > 0 and y1 > 0 and x0 < vw and y0 < vh:
                     marker.rectangle((x0, y0, x1-1, y1-1), fill=(245, 50, 55, 60))
             tile.alpha_composite(overlay)
@@ -377,10 +395,13 @@ class PictureRow(ttk.Frame):
         c = self.canvases[self.tab]
         c.delete("layout")
         x, y = self.image_origin
-        scale = self.dialog.model.assets[self.key]["scale"]
+        region = self.dialog.model.assets[self.key]
+        scale = region["scale"]
         l, t, r, b = self.placement(self.key)["bounds"]
         sx, sy = self.display_scale
-        l, t, r, b = x + l * scale * sx, y + t * scale * sy, x + r * scale * sx, y + b * scale * sy
+        px, py = picture_pixel_origin(region)
+        l, t, r, b = (x + (l*scale + px)*sx, y + (t*scale + py)*sy,
+                      x + (r*scale + px)*sx, y + (b*scale + py)*sy)
         c.create_rectangle(l, t, r, b, outline="#0086af", width=2, tags="layout")
         if self.adjusting:
             for px, py in ((l, t), (r, t), (l, b), (r, b)):
@@ -396,9 +417,11 @@ class PictureRow(ttk.Frame):
 
     def point(self, e):
         x, y = self.image_origin
-        scale = self.dialog.model.assets[self.key]["scale"]
+        region = self.dialog.model.assets[self.key]
+        scale = region["scale"]
         sx, sy = self.display_scale
-        return round((e.x - x) / (scale * sx)), round((e.y - y) / (scale * sy))
+        px, py = picture_pixel_origin(region)
+        return round(((e.x - x)/sx - px)/scale), round(((e.y - y)/sy - py)/scale)
 
     def set_layout(self, value):
         self.edited()
@@ -409,7 +432,7 @@ class PictureRow(ttk.Frame):
         self.align_var.set(self.placement(self.key)["align"])
         if self.tab == 0 and not self.handle:
             self.notebook.select(1)
-        self.dialog.changed(self.name)
+        self.dialog.changed(self.name, placements=(self.key,))
         self.outline()
         self.mark()
 
@@ -536,7 +559,7 @@ class PictureRow(ttk.Frame):
                 **value,
                 "bounds": [v + (dx, dy)[i % 2] for i, v in enumerate(value["bounds"])],
             }
-        self.dialog.changed(self.name)
+        self.dialog.changed(self.name, placements=(k for k, _, _ in others))
         self.mark()
 
     def update_preview(self, original, translated):
@@ -638,11 +661,17 @@ class PictureTranslationDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.cache_reader = ThreadPoolExecutor(max_workers=1)
+        self.renderers = ThreadPoolExecutor(max_workers=VISIBLE_RENDERERS)
+        self.preview_jobs = {}
+        self.job = None
         self.cache_job = self.cache_timer = None
         self.cache_results = SimpleQueue()
         self.cache_misses = {}
-        self.cache_window = ()
-        self.cache_todo = []
+        self.cache_window = self.thumbnail_window = ()
+        self.thumbnails = OrderedDict()
+        self.thumbnail_misses = set()
+        self.last_view = 0
+        self.scroll_forward = True
         self.prefetch = deque()
         self.unverified = deque()
         self.future = self.executor.submit(
@@ -651,19 +680,25 @@ class PictureTranslationDialog(tk.Toplevel):
         self.model = None
         self.names = []
         self.visible_keys = {}
+        self.matches = {}
+        self.match_filter = None
+        self.search_timer = None
         self.list_dirty = False
+        self.reorder_after = 0
+        self.visible_errors = set()
+        self.count_text = None
         self.subtype = subtype
         self.views = {}
         self.tabs, self.positions, self.region_choice = {}, {}, {}
         self.zooms = {}
         self.confirmations = set()
+        self.dirty_texts, self.dirty_widths, self.dirty_layout = set(), set(), set()
         self.problems, self.revision, self.ready_at = {}, {}, {}
         self.error_files = set()
         self.issue_selection = set()
         self.pending = deque()
         self.checked = set()
         self.validation = iter(())
-        self.preview_after = 0
         self.cache = OrderedDict()
         self.cache_pixels = 0
         self.active = None
@@ -675,7 +710,7 @@ class PictureTranslationDialog(tk.Toplevel):
         toolbar.columnconfigure(1, weight=1)
         self.type_box = picture_type_filter(toolbar, self.change_type, initial=subtype)
         self.type_box.grid(row=0, column=0, sticky="w")
-        search, self.query = search_box(toolbar, "搜索文件名、原文或译文……", self.filter_list)
+        search, self.query = search_box(toolbar, "搜索文件名、原文或译文……", self.search_changed)
         search.grid(row=0, column=1, sticky="ew", padx=8)
         self.issues_first = tk.BooleanVar(self, value=False)
         ttk.Checkbutton(toolbar, text="待修改条目置顶", variable=self.issues_first,
@@ -687,7 +722,7 @@ class PictureTranslationDialog(tk.Toplevel):
             ttk.Label(header, text=title).grid(row=0, column=i, sticky="w", padx=4)
         self.sheet = tk.Canvas(self, highlightthickness=0, borderwidth=0, yscrollincrement=16)
         self.sheet.grid(row=2, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(self, command=self.sheet.yview)
+        scroll = ttk.Scrollbar(self, command=self.scroll_view)
         scroll.grid(row=2, column=1, sticky="ns")
         self.sheet.configure(
             yscrollcommand=lambda a, b: (scroll.set(a, b), self.schedule_paint())
@@ -718,12 +753,18 @@ class PictureTranslationDialog(tk.Toplevel):
 
     def drag_list(self, e):
         self.sheet.scan_dragto(0, e.y_root, gain=1)
+        self.schedule_paint()
         return "break"
+
+    def scroll_view(self, *args):
+        self.sheet.yview(*args)
+        self.schedule_paint()
 
     def wheel(self, e):
         self.sheet.yview_scroll(
             (-1 if e.delta > 0 else 1) * max(1, abs(e.delta) // 120), "units"
         )
+        self.schedule_paint()
         return "break"
 
     def resize(self, _=None):
@@ -733,19 +774,8 @@ class PictureTranslationDialog(tk.Toplevel):
         self.schedule_paint()
 
     def schedule_paint(self):
-        if self.model is None:
-            return
-        start, capacity = self.viewport()
-        visible = self.names[start:start + capacity]
-        nearby = tuple(visible + self.names[start + capacity:start + capacity + 2] + self.names[max(0, start-2):start])
-        if nearby != self.cache_window:
-            if self.cache_window:
-                self.prefetch = deque(n for n in nearby[len(visible):] if n not in self.checked)
-            self.cache_window = nearby
-            self.cache_todo = list(nearby)
-            self.read_visible_cache()
-        if self.paint_timer is None:
-            self.paint_timer = self.after(10, self.paint)
+        if self.model is not None and self.paint_timer is None:
+            self.paint_timer = self.after_idle(self.paint)
 
     def viewport(self):
         y = max(0, self.sheet.canvasy(0))
@@ -756,15 +786,40 @@ class PictureTranslationDialog(tk.Toplevel):
         self.paint_timer = None
         start, capacity = self.viewport()
         visible = self.names[start:start + capacity]
+        visible_set = set(visible)
+        y = max(0, int(self.sheet.canvasy(0)))
+        onscreen = set(self.names[y // ROW_HEIGHT:(y + self.sheet.winfo_height() + ROW_HEIGHT - 1) // ROW_HEIGHT])
+        nearby = tuple(
+            [name for name in visible if name in onscreen]
+            + [name for name in visible if name not in onscreen]
+            + self.names[start + capacity:start + capacity + 2] + self.names[max(0, start-2):start]
+        )
+        if start != self.last_view:
+            self.scroll_forward = start > self.last_view
+            self.last_view = start
+        ahead = self.names[start + capacity:start + capacity + 10]
+        behind = self.names[max(0, start - 10):start][::-1]
+        lead, trail = (ahead, behind) if self.scroll_forward else (behind, ahead)
+        self.thumbnail_window = (*nearby, *lead, *trail[:2])
+        if nearby != self.cache_window:
+            self.prefetch = deque(n for n in lead[:4] if n not in self.checked)
+            self.cache_window = nearby
+        width = self.sheet.winfo_width()
+        focus = str(self.tk.call("focus"))
         spare = []
         for name in list(self.views):
-            if name not in visible:
+            if name not in visible_set:
                 row = self.views.pop(name)
                 row.edited()
-                if str(self.tk.call("focus")) in (str(box) for box in row.boxes):
+                if focus.startswith(str(row) + "."):
                     self.sheet.focus_set()
                 spare.append(row)
-        self.pending = deque(name for name in self.pending if name in visible)
+        self.pending = deque(name for name in self.pending if name in visible_set)
+        for name, (_, job, stop) in list(self.preview_jobs.items()):
+            if name not in visible_set:
+                stop.set()
+                if job.cancel():
+                    del self.preview_jobs[name]
         new = []
         for i, name in enumerate(visible, start):
             row = self.views.get(name)
@@ -774,7 +829,8 @@ class PictureTranslationDialog(tk.Toplevel):
                     row.bind_image(name)
                 else:
                     row = PictureRow(self, name)
-                    row.window = self.sheet.create_window(0, i * ROW_HEIGHT, anchor="nw", window=row, height=ROW_HEIGHT)
+                    row.window = self.sheet.create_window(0, i * ROW_HEIGHT, anchor="nw", window=row, height=ROW_HEIGHT, width=width)
+                    row.slot, row.window_width = i, width
                 self.views[name] = row
                 if name in self.cache:
                     _, images = self.cache[name]
@@ -796,22 +852,26 @@ class PictureTranslationDialog(tk.Toplevel):
                     choice = row.key if row.key in keys else keys[0]
                 if choice != row.key:
                     row.select_region(choice)
-            if self.sheet.coords(row.window) != [0, i * ROW_HEIGHT]:
+            if row.slot != i:
                 self.sheet.coords(row.window, 0, i * ROW_HEIGHT)
-            width = self.sheet.winfo_width()
-            if int(float(self.sheet.itemcget(row.window, "width"))) != width:
+                row.slot = i
+            if row.window_width != width:
                 self.sheet.itemconfigure(row.window, width=width)
+                row.window_width = width
         for row in spare:
             self.sheet.delete(row.window)
             row.destroy()
-        if new:
-            self.preview_after = monotonic() + 0.055
-        for name in reversed(new):
+        for name in reversed(sorted(new, key=lambda n: n not in onscreen)):
             self.prioritize(name)
-        if self.focus_file in visible:
+        if self.focus_file in visible_set:
             self.prioritize(self.focus_file)
             self.focus_file = None
         self.read_visible_cache()
+        if new:
+            # Dispatch this viewport now rather than waiting for the next poll.
+            self.schedule_previews(visible_only=True)
+            self.after_cancel(self.poll_timer)
+            self.poll_timer = self.after(16, self.poll)
 
     def preview_inputs(self, name):
         keys = self.model.grouped[name]
@@ -821,21 +881,43 @@ class PictureTranslationDialog(tk.Toplevel):
     def read_visible_cache(self):
         if self.cache_job is not None:
             return
-        jobs = [(name, self.revision.get(name, 0), self.preview_inputs(name))
-                for name in dict.fromkeys([*self.pending, *self.cache_todo])
-                if name in self.cache_window and name not in self.cache and name in self.model.cache.index
-                and self.cache_misses.get(name) != self.revision.get(name, 0)]
-        self.cache_todo = []
+        jobs = []
+        speculative = 0
+        for name in dict.fromkeys((*self.pending, *self.thumbnail_window)):
+            if name in self.cache:
+                continue
+            version = self.revision.get(name, 0)
+            exact = (name in self.cache_window and name in self.model.cache.index
+                     and name not in self.preview_jobs and not self.background_preview(name)
+                     and self.cache_misses.get(name) != version)
+            thumbnail = name not in self.thumbnails and name not in self.thumbnail_misses
+            if not exact and not thumbnail:
+                continue
+            if name not in self.cache_window:
+                if speculative == 3:
+                    continue
+                speculative += 1
+            jobs.append((name, version, self.preview_inputs(name) if exact else None, thumbnail))
         if jobs:
             def read():
-                for name, version, inputs in jobs:
-                    if name not in self.cache_window:
+                for name, version, inputs, thumbnail in jobs:
+                    if name not in self.thumbnail_window:
                         continue
-                    try:
-                        result = self.model.cached_preview(name, *inputs)
-                    except PREVIEW_ERRORS:
-                        result = None  # Rebuild this preview through the renderer.
-                    self.cache_results.put((name, version, result))
+                    if inputs is not None and name in self.cache_window:
+                        try:
+                            result = self.model.cached_preview(name, *inputs)
+                        except PREVIEW_ERRORS:
+                            result = None
+                        self.cache_results.put((name, version, result))
+                        if result is not None:
+                            continue
+                    if thumbnail:
+                        try:
+                            image = self.model.thumbnail(name, (VIEW_W, VIEW_H))
+                        except PREVIEW_ERRORS:
+                            image = None
+                        self.cache_results.put((name, None, image))
+
             self.cache_job = self.cache_reader.submit(read)
             self.cache_timer = self.after(1, self.receive_cached)
 
@@ -846,6 +928,17 @@ class PictureTranslationDialog(tk.Toplevel):
                 name, version, result = self.cache_results.get_nowait()
             except Empty:
                 break
+            if version is None:
+                if result is None:
+                    self.thumbnail_misses.add(name)
+                elif name in self.thumbnail_window:
+                    self.thumbnails[name] = result
+                    if len(self.thumbnails) > 96:
+                        self.thumbnails.popitem(last=False)
+                    row = self.views.get(name)
+                    if row is not None and row.images[0] is None:
+                        row.draw()
+                continue
             if self.revision.get(name, 0) != version or name not in self.cache_window:
                 continue
             if result is None:
@@ -853,6 +946,7 @@ class PictureTranslationDialog(tk.Toplevel):
             else:
                 if name in self.pending:
                     self.pending.remove(name)
+                self.ready_at.pop(name, None)
                 self.accept_preview(name, *result)
         if not done:
             self.cache_timer = self.after(4, self.receive_cached)
@@ -871,15 +965,34 @@ class PictureTranslationDialog(tk.Toplevel):
         self.active = key
         self.update_save()
 
-    def changed(self, name):
+    def changed(self, name, *, texts=(), fit=False, placements=()):
         if name in self.cache:
             self.cache_pixels -= self.cache.pop(name)[0]
         self.checked.discard(name)
+        if name in self.preview_jobs:
+            self.preview_jobs[name][2].set()
         self.revision[name] = self.revision.get(name, 0) + 1
         self.ready_at[name] = monotonic() + 0.12
-        if self.query.get().strip():
-            self.list_dirty = True
+        self.prioritize(name)
+        if texts:
+            for key in texts:
+                self.model.search_terms[key] = self.model.search_pair(self.model.assets[key]["text"], self.texts[key])
+                self.track_change(self.dirty_texts, key, self.texts, self.model.values)
+            if self.query.get().strip():
+                self.match_filter = None
+                self.list_dirty = True
+        if fit:
+            self.track_change(self.dirty_widths, name, self.widths, self.model.fit)
+        for key in placements:
+            self.track_change(self.dirty_layout, key, self.placements, self.model.placements)
         self.update_save()
+
+    @staticmethod
+    def track_change(changes, key, current, saved):
+        if current.get(key) == saved.get(key):
+            changes.discard(key)
+        else:
+            changes.add(key)
 
     def leave_layout(self, event):
         for row in self.views.values():
@@ -891,12 +1004,7 @@ class PictureTranslationDialog(tk.Toplevel):
         return self.model.assets[key].get("cell_review") and key not in self.confirmations
 
     def has_edits(self):
-        return (
-            bool(self.confirmations)
-            or self.texts != self.model.values
-            or self.widths != self.model.fit
-            or self.placements != self.model.placements
-        )
+        return bool(self.confirmations or self.dirty_texts or self.dirty_widths or self.dirty_layout)
 
     def update_save(self):
         enabled = self.has_edits() or self.active in self.model.conflicts
@@ -906,87 +1014,120 @@ class PictureTranslationDialog(tk.Toplevel):
         self.subtype = subtype
         self.filter_list()
 
+    def search_changed(self):
+        if self.search_timer is not None:
+            self.after_cancel(self.search_timer)
+        self.search_timer = self.after(120, self.apply_search)
+
+    def apply_search(self):
+        self.search_timer = None
+        self.filter_list()
+
     def filter_list(self, reset=True):
         if self.model is None:
             return
         for row in self.views.values():
             row.edited()
         query = self.query.get().strip().casefold()
-        pin = self.issues_first.get()
-        self.visible_keys = {}
-        pinned = set()
-        for name, keys in self.model.grouped.items():
-            if self.subtype != "picture" and self.model.assets[keys[0]]["picture_type"] != self.subtype:
-                continue
-            if query and query not in name.casefold():
-                keys = [k for k in keys if any(
-                    query in value.casefold() or query in COLOR.sub("", value).casefold()
-                    for value in (self.model.assets[k]["text"], self.texts[k])
-                )]
-                if not keys:
+        token = self.subtype, query
+        if self.match_filter != token:
+            groups = self.model.grouped
+            if (self.match_filter and self.match_filter[0] == self.subtype
+                    and self.match_filter[1] and query.startswith(self.match_filter[1])):
+                groups = self.matches
+            matches = {}
+            terms = self.model.search_terms
+            for name, keys in groups.items():
+                if self.subtype != "picture" and self.model.assets[keys[0]]["picture_type"] != self.subtype:
                     continue
-            if pin and name in self.error_files and any(self.problems.get(k) for k in keys):
-                pinned.add(name)
-                keys = sorted(keys, key=lambda k: not self.problems.get(k))
-                if reset or name in self.issue_selection:
-                    choice = self.region_choice.get(name)
-                    if choice not in keys or not self.problems.get(choice):
-                        choice = keys[0]
-                    if reset or choice != self.region_choice.get(name):
-                        self.positions.pop(name, None)
-                        row = self.views.get(name)
-                        if row and row.key == choice:
-                            row.draw(reset=True)
-                    self.region_choice[name] = choice
-            self.visible_keys[name] = keys
-        self.names = sorted(self.visible_keys, key=lambda n: n not in pinned) if pinned else list(self.visible_keys)
-        if pinned and (reset or not self.problems.get(self.active)):
-            name = self.names[0]
-            self.active = self.region_choice.get(name, self.visible_keys[name][0])
-            self.update_save()
+                if query and query not in name.casefold():
+                    keys = [key for key in keys if query in terms[key]]
+                    if not keys:
+                        continue
+                matches[name] = keys
+            self.matches = matches
+            self.match_filter = token
+        pin = self.issues_first.get()
+        self.visible_errors = {
+            name for name in self.error_files
+            if any(self.problems.get(k) for k in self.matches.get(name, ()))
+        }
+        self.visible_keys = self.matches.copy() if pin and self.visible_errors else self.matches
+        if pin and self.visible_errors:
+            for name in self.visible_errors:
+                self.visible_keys[name] = sorted(self.matches[name], key=lambda k: not self.problems.get(k))
+        y = max(0, self.sheet.canvasy(0))
+        top = min(int(y // ROW_HEIGHT), len(self.names) - 1)
+        anchor = self.names[top] if not reset and top >= 0 else None
+        if pin and self.visible_errors:
+            self.names = [n for n in self.matches if n in self.visible_errors]
+            self.names.extend(n for n in self.matches if n not in self.visible_errors)
+            for name in self.visible_errors if reset else self.visible_errors & self.issue_selection:
+                keys = self.visible_keys[name]
+                choice = self.region_choice.get(name)
+                if choice not in keys or not self.problems.get(choice):
+                    choice = keys[0]
+                if reset or choice != self.region_choice.get(name):
+                    self.positions.pop(name, None)
+                    row = self.views.get(name)
+                    if row and row.key == choice:
+                        row.draw(reset=True)
+                self.region_choice[name] = choice
+            if reset or not self.problems.get(self.active):
+                name = self.names[0]
+                self.active = self.region_choice.get(name, self.visible_keys[name][0])
+                self.update_save()
+        else:
+            self.names = list(self.matches)
         self.issue_selection.clear()
         self.list_dirty = False
+        self.reorder_after = monotonic() + 0.18
+        self.resize()
         if reset:
             self.validation = iter(self.names) if pin else iter(())
             self.unverified.clear()
             self.sheet.yview_moveto(0)
-        self.resize()
-        if reset:
-            self.after_cancel(self.paint_timer)
+            if self.paint_timer is not None:
+                self.after_cancel(self.paint_timer)
             self.paint_timer = self.after_idle(self.paint)
+        elif anchor in self.visible_keys:
+            offset = self.names.index(anchor) * ROW_HEIGHT + int(y % ROW_HEIGHT)
+            self.sheet.yview_moveto(offset / (len(self.names) * ROW_HEIGHT))
         self.update_count()
 
     def update_count(self):
         text = f"{len(self.names)}张图片"
-        errors = sum(
-            any(self.problems.get(k) for k in self.visible_keys[name])
-            for name in self.error_files if name in self.visible_keys
-        )
-        if errors:
-            text += f"/有{errors}张报错"
-        self.count.configure(text=text)
+        if self.visible_errors:
+            text += f"/有{len(self.visible_errors)}张报错"
+        if text != self.count_text:
+            self.count.configure(text=text)
+            self.count_text = text
 
     def apply_issues(self, name, issues):
         self.checked.add(name)
+        by_key = {}
+        for key, line, col, message in issues:
+            by_key.setdefault(key, []).append((line, col, message))
+        pin = self.issues_first.get()
         for key in self.model.grouped[name]:
-            problems = [
-                (line, col, msg)
-                for ident, line, col, msg in issues
-                if ident == key
-            ]
-            if (
-                key in self.model.conflicts
-                and self.texts[key] == self.model.values[key]
-            ):
+            problems = by_key.get(key, [])
+            if key in self.model.conflicts and self.texts[key] == self.model.values[key]:
                 problems.append((0, 0, self.model.conflicts[key]))
-            if self.issues_first.get() and bool(problems) != bool(self.problems.get(key)):
+            if pin and bool(problems) != bool(self.problems.get(key)):
                 self.list_dirty = True
                 self.issue_selection.add(name)
-            self.problems[key] = problems
-        if any(self.problems[key] for key in self.model.grouped[name]):
+            if problems:
+                self.problems[key] = problems
+            else:
+                self.problems.pop(key, None)
+        if any(self.problems.get(key) for key in self.model.grouped[name]):
             self.error_files.add(name)
         else:
             self.error_files.discard(name)
+        if any(self.problems.get(key) for key in self.visible_keys.get(name, ())):
+            self.visible_errors.add(name)
+        else:
+            self.visible_errors.discard(name)
 
     def accept_preview(self, name, original, preview, issues):
         self.apply_issues(name, issues)
@@ -995,12 +1136,12 @@ class PictureTranslationDialog(tk.Toplevel):
             self.views[name].update_preview(original, preview)
         # Retain nearby previews, bounded both for tiny strips and large sheets.
         size = sum(im.width * im.height for im in (original, preview) if im is not None)
-        if size <= 4_000_000:
+        if size <= 12_000_000:
             if name in self.cache:
                 self.cache_pixels -= self.cache.pop(name)[0]
             self.cache[name] = size, (original, preview)
             self.cache_pixels += size
-            while len(self.cache) > 16 or self.cache_pixels > 4_000_000:
+            while len(self.cache) > 48 or self.cache_pixels > 12_000_000:
                 self.cache_pixels -= self.cache.popitem(last=False)[1][0]
 
     def poll(self):
@@ -1055,66 +1196,11 @@ class PictureTranslationDialog(tk.Toplevel):
                 self.update_count()
                 self.future = None
             else:
-                name, version = self.job
-                try:
-                    original, preview, issues = self.future.result()
-                except PREVIEW_ERRORS as exc:
-                    original = preview = None
-                    issues = [(key, 0, 0, str(exc)) for key in self.model.grouped[name]]
-                if version == self.revision.get(name, 0):
-                    self.cache_misses.pop(name, None)
-                    self.accept_preview(name, original, preview, issues)
+                self.finish_preview(*self.job, self.future)
                 self.future = None
-        if self.model and self.future is None:
-            # Keep debounced edits ahead of the full-project validation queue.
-            # Wait out the short typing interval instead of starting another scan.
-            name = None
-            if self.ready_at:
-                now = monotonic()
-                name = next((n for n, deadline in self.ready_at.items() if deadline <= now), None)
-                if name is not None:
-                    del self.ready_at[name]
-                    if name in self.pending:
-                        self.pending.remove(name)
-            elif self.pending:
-                if monotonic() >= self.preview_after:
-                    name = next((n for n in self.pending if n not in self.model.cache.index or
-                                 self.cache_misses.get(n) == self.revision.get(n, 0)), None)
-                    if name is not None:
-                        self.pending.remove(name)
-                    else:
-                        self.read_visible_cache()
-            elif self.issues_first.get():
-                if self.unverified:
-                    name = self.unverified.popleft()
-                else:
-                    jobs = []
-                    for candidate in self.validation:
-                        if candidate in self.checked:
-                            continue
-                        if candidate not in self.model.cache.index:
-                            self.unverified.append(candidate)
-                            break
-                        jobs.append((candidate, self.revision.get(candidate, 0), self.preview_inputs(candidate)))
-                        if len(jobs) == 64:
-                            break
-                    if jobs:
-                        self.job = jobs
-                        self.future = self.executor.submit(self.validate_cached, jobs)
-                    elif self.unverified:
-                        name = self.unverified.popleft()
-            elif self.prefetch and self.cache_job is None and monotonic() >= self.preview_after:
-                # Prepare a few uncached neighbours only after the visible rows settle.
-                name = next((n for n in self.prefetch if n not in self.checked and
-                             (n not in self.model.cache.index or self.cache_misses.get(n) == self.revision.get(n, 0))), None)
-                if name is None:
-                    self.prefetch.clear()
-                else:
-                    self.prefetch.remove(name)
-            if name is not None:
-                self.job = name, self.revision.get(name, 0)
-                self.future = self.executor.submit(self.model.preview, name, *self.preview_inputs(name))
-        if self.list_dirty:
+        if self.model is not None:
+            self.schedule_previews()
+        if self.list_dirty and self.search_timer is None and monotonic() >= self.reorder_after:
             # Text, preview and alignment controls belong to the same edit.
             # Apply the diagnostics now, but postpone automatic navigation.
             focus = str(self.tk.call("focus"))
@@ -1122,7 +1208,90 @@ class PictureTranslationDialog(tk.Toplevel):
                        or (focus.startswith(str(row) + ".") and
                        self.texts[row.key] != self.model.values[row.key]) for row in self.views.values()):
                 self.filter_list(reset=False)
-        self.poll_timer = self.after(35, self.poll)
+        self.poll_timer = self.after(16 if self.pending or self.preview_jobs else 35, self.poll)
+
+    def background_preview(self, name):
+        return self.future is not None and isinstance(self.job, tuple) and self.job[0] == name
+
+    def finish_preview(self, name, version, job):
+        if version != self.revision.get(name, 0):
+            return
+        try:
+            result = job.result()
+        except PREVIEW_ERRORS as exc:
+            result = None, None, [(key, 0, 0, str(exc)) for key in self.model.grouped[name]]
+        if result is not None:
+            if name in self.pending:
+                self.pending.remove(name)
+            self.cache_misses.pop(name, None)
+            self.ready_at.pop(name, None)
+            self.accept_preview(name, *result)
+
+    def schedule_previews(self, *, visible_only=False):
+        for name, (version, job, _) in list(self.preview_jobs.items()):
+            if job.done():
+                del self.preview_jobs[name]
+                self.finish_preview(name, version, job)
+        now = monotonic()
+        while len(self.preview_jobs) < VISIBLE_RENDERERS:
+            name = next((
+                n for n in self.pending
+                if n not in self.preview_jobs and not self.background_preview(n)
+                and now >= self.ready_at.get(n, 0)
+                and (n not in self.model.cache.index or self.cache_misses.get(n) == self.revision.get(n, 0)
+                     or n in self.ready_at)
+            ), None)
+            if name is None:
+                self.read_visible_cache()
+                break
+            self.pending.remove(name)
+            self.ready_at.pop(name, None)
+            nearby = [
+                self.preview_inputs(n)[0] for n in self.pending
+                if n not in self.model.cache.index and n not in self.preview_jobs
+                and n not in self.ready_at
+            ][:3]
+            stop = Event()
+            self.preview_jobs[name] = (
+                self.revision.get(name, 0),
+                self.renderers.submit(self.model.preview, name, *self.preview_inputs(name), nearby=nearby, stop_event=stop),
+                stop,
+            )
+        if visible_only or self.pending or self.preview_jobs or self.future is not None:
+            return
+        # Optional full-list diagnostics/prefetch never occupy a visible renderer.
+        name = next((n for n, deadline in self.ready_at.items() if deadline <= now), None)
+        if name is not None:
+            del self.ready_at[name]
+        elif self.issues_first.get():
+            if self.unverified:
+                name = self.unverified.popleft()
+            else:
+                jobs = []
+                for candidate in self.validation:
+                    if candidate in self.checked or candidate in self.ready_at:
+                        continue
+                    if candidate not in self.model.cache.index:
+                        self.unverified.append(candidate)
+                        break
+                    jobs.append((candidate, self.revision.get(candidate, 0), self.preview_inputs(candidate)))
+                    if len(jobs) == 32:
+                        break
+                if jobs:
+                    self.job = jobs
+                    self.future = self.executor.submit(self.validate_cached, jobs)
+                elif self.unverified:
+                    name = self.unverified.popleft()
+        elif self.prefetch:
+            name = next((n for n in self.prefetch if n not in self.checked and
+                         (n not in self.model.cache.index or self.cache_misses.get(n) == self.revision.get(n, 0))), None)
+            if name is None:
+                self.prefetch.clear()
+            else:
+                self.prefetch.remove(name)
+        if name is not None:
+            self.job = name, self.revision.get(name, 0)
+            self.future = self.executor.submit(self.model.preview, name, *self.preview_inputs(name))
 
     def validate_cached(self, jobs):
         results = []
@@ -1137,22 +1306,20 @@ class PictureTranslationDialog(tk.Toplevel):
             return False
         for row in self.views.values():
             row.edited()
-        widths = {
-            name: v for name, v in self.widths.items() if v != self.model.fit[name]
-        }
-        edits = {
-            key: val
-            for key, val in self.texts.items()
-            if val != self.model.values[key]
-            or (key == self.active and key in self.model.conflicts)
-        }
-        if self.confirmations or edits or widths or self.placements != self.model.placements:
+        widths = {name: self.widths[name] for name in self.dirty_widths}
+        edits = {key: self.texts[key] for key in sorted(self.dirty_texts)}
+        if self.active in self.model.conflicts:
+            edits[self.active] = self.texts[self.active]
+        if self.confirmations or edits or widths or self.dirty_layout:
             try:
                 self.model.save(edits, widths, self.placements, confirmations=self.confirmations)
             except PREVIEW_ERRORS as exc:
                 self.status.configure(text=str(exc), foreground="#9c291c")
                 return False
             self.confirmations.clear()
+            self.dirty_texts.clear()
+            self.dirty_widths.clear()
+            self.dirty_layout.clear()
             self.status.configure(text="", foreground="")
             self.panel.recount()
             for name in {self.model.assets[key]["file"] for key in edits}:
@@ -1172,12 +1339,17 @@ class PictureTranslationDialog(tk.Toplevel):
             ):
                 return
         self.after_cancel(self.poll_timer)
+        if self.search_timer is not None:
+            self.after_cancel(self.search_timer)
         if self.paint_timer is not None:
             self.after_cancel(self.paint_timer)
-        self.cache_window = ()
+        self.cache_window = self.thumbnail_window = ()
         if self.cache_timer is not None:
             self.after_cancel(self.cache_timer)
         self.cache_reader.shutdown(wait=False, cancel_futures=True)
+        for _, _, stop in self.preview_jobs.values():
+            stop.set()
+        self.renderers.shutdown(wait=False, cancel_futures=True)
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.destroy()
         self.panel.refresh()

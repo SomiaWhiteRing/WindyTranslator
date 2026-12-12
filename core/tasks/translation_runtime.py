@@ -207,41 +207,81 @@ def validate_item(item, transport, raw, config, wolf_mappings=(), trace=None):
     return result, ""
 
 
-def translate_batch(items, context, characters, entities, client, config, file_name=None):
-    from core.tasks.translate import _mask_wolf_transport, _protected_literals_for_text
-    session = config.get("_translation_session") or TranslationSession(config)
-    checkpoint = config.get("_checkpoint_translation")
-    completed = {}
-    queue = deque([items])
-    max_requests = max(1, int(config.get("max_requests_per_batch", 16)))
-    request_budget = config.get("_batch_request_budget") or {"used": 0, "limit": max_requests}
-    attempts = Counter()
-    batch_attempts = Counter()
-    retry_failed_only = config.get("retry_failed_items_only", False)
-    reasoning_exhaustions = Counter()
-    failures = {}
-    line_retry_keys = set()
-    width_retries = Counter()
-    max_width_retries = max(0, int(config.get("max_retries", 1)))
-    review_drafts = {}
-    reports = config.get("_error_reports")
-    history = deque(maxlen=8)
-    failed_requests = 0
+def _transport_literals(item, config):
+    from core.tasks.translate import _protected_literals_for_text
 
-    def report_failure(remaining):
+    source = item["text_to_translate"]
+    literals = _protected_literals_for_text(source, config.get("_protected_literals") or ())
+    if item.get("original_marker") == "PictureText":
+        # Preserve the original pixel slots through splitting and translation.
+        literals.extend(re.findall(r"[ 　]+|⟦[1-9][0-9]*⟧", source))
+    return literals
+
+
+class _BatchTranslator:
+    """One submitted batch, including its partial results and retry budget."""
+
+    def __init__(self, context, characters, entities, client, config, file_name):
+        self.context, self.characters, self.entities = context, characters, entities
+        self.client, self.config, self.file_name = client, config, file_name
+        self.session = config.get("_translation_session") or TranslationSession(config)
+        self.checkpoint = config.get("_checkpoint_translation")
+        self.completed = {}
+        max_requests = max(1, int(config.get("max_requests_per_batch", 16)))
+        self.request_budget = config.get("_batch_request_budget") or {"used": 0, "limit": max_requests}
+        self.attempts = Counter()
+        self.batch_attempts = Counter()
+        self.retry_failed_only = config.get("retry_failed_items_only", False)
+        self.reasoning_exhaustions = Counter()
+        self.failures = {}
+        self.line_retry_keys = set()
+        self.width_retries = Counter()
+        self.max_retries = max(0, int(config.get("max_retries", 1)))
+        self.review_drafts = {}
+        self.reports = config.get("_error_reports")
+        self.history = deque(maxlen=8)
+        self.failed_requests = 0
+        self.transient_retries = 0
+
+    def run(self, items):
+        self.queue = deque([items])
+        while self.queue:
+            if self.session.stop.is_set():
+                raise TranslationPaused(self.session.reason)
+            pending = self.queue.popleft()
+            if self._split_or_translate_long(pending):
+                continue
+            batch_key = tuple(item["original_json_key"] for item in pending)
+            if self.request_budget["used"] >= self.request_budget["limit"]:
+                self.session.pause("批次达到请求预算，成功译文已保存；剩余条目可续跑")
+                self.report_failure([i for i in pending if i["original_json_key"] in self.failures])
+                raise TranslationPaused(self.session.reason)
+            messages, transports, mappings, source_lines = self._messages(pending, batch_key)
+            response, request_number, started, kwargs = self._request(pending, messages)
+            if self._handle_transport_error(response, pending, request_number, kwargs):
+                continue
+            self.batch_attempts[batch_key] += 1
+            remainder, retry_width = self._accept_response(
+                pending, messages, transports, mappings, source_lines, response, request_number, started, kwargs["stream"]
+            )
+            self._retry_unresolved(pending, batch_key, response, remainder, retry_width)
+        return {item["original_json_key"]: self.completed[item["original_json_key"]] for item in items}
+
+    def report_failure(self, remaining):
+        config = self.config
         for item in remaining:
             key = item["original_json_key"]
             parent = config.get("_fragment_parent")
-            session.remember_failure(file_name, parent or key, failures[key]["reason"],
-                                     None if parent else review_drafts.get(key))
-        if not reports or not reports.enabled or not history:
+            self.session.remember_failure(self.file_name, parent or key, self.failures[key]["reason"],
+                                     None if parent else self.review_drafts.get(key))
+        if not self.reports or not self.reports.enabled or not self.history:
             return
         seen = set()
         for item in remaining:
             key = item["original_json_key"]
-            reason = failures[key]["reason"]
+            reason = self.failures[key]["reason"]
             kind = validation_kind(reason)
-            related = [attempt for attempt in history if any(e["original"] == key for e in attempt["entries"])]
+            related = [attempt for attempt in self.history if any(e["original"] == key for e in attempt["entries"])]
             entry = next((e for a in reversed(related) for e in a["entries"] if e["original"] == key), {})
             stage = ("postprocess" if entry.get("processed") != entry.get("repaired") else
                      "repair" if entry.get("repaired") != entry.get("restored") else
@@ -251,19 +291,17 @@ def translate_batch(items, context, characters, entities, client, config, file_n
             if signature in seen:
                 continue
             seen.add(signature)
-            reports.capture(kind, session.run_id, dict(
-                task="translate", file=file_name, run=session.run_id, failure=failure,
+            self.reports.capture(kind, self.session.run_id, dict(
+                task="translate", file=self.file_name, run=self.session.run_id, failure=failure,
                 settings={key: config.get(key) for key in ("model", "source_language", "target_language",
                           "batch_size", "context_lines", "max_retries", "reasoning_effort", "temperature")},
                 engine=getattr(config.get("_control_code_profile"), "engine", None),
                 project=config.get("_report_project"), attempts=related,
-                omittedEarlierAttempts=failed_requests-len(history), pause=session.reason),
+                omittedEarlierAttempts=self.failed_requests-len(self.history), pause=self.session.reason),
                 sensitive_values=(config.get("api_key"), config.get("api_url")))
-    transient_retries = 0
-    while queue:
-        if session.stop.is_set():
-            raise TranslationPaused(session.reason)
-        pending = queue.popleft()
+
+    def _split_or_translate_long(self, pending):
+        config = self.config
         if not config.get("_fragment_mode"):
             limit = int(config.get("max_segment_chars", 1200))
             single_limit = int(config.get("max_single_item_chars") or max(2400, limit * 2))
@@ -274,112 +312,146 @@ def translate_batch(items, context, characters, entities, client, config, file_n
                 # stops the task before content retries can split this batch.
                 groups = (pending[:long_index], pending[long_index:long_index + 1],
                           pending[long_index + 1:])
-                queue.extendleft(group for group in reversed(groups) if group)
-                continue
+                self.queue.extendleft(group for group in reversed(groups) if group)
+                return True
             if long_index is not None:
                 item = pending[0]
-                result = translate_long_item(item, context, characters, entities, client,
-                                             {**config, "_translation_session": session}, file_name)
-                completed[item["original_json_key"]] = result
-                if checkpoint:
-                    checkpoint(file_name, {item["original_json_key"]: result})
-                continue
+                result = translate_long_item(item, self.context, self.characters, self.entities, self.client,
+                                             {**config, "_translation_session": self.session}, self.file_name)
+                self.completed[item["original_json_key"]] = result
+                if self.checkpoint:
+                    self.checkpoint(self.file_name, {item["original_json_key"]: result})
+                return True
         split = list(protocol.pack_batches(pending, int(config.get("batch_size", 32))))
         if len(split) > 1:
-            queue.extendleft(reversed(split))
-            continue
-        batch_key = tuple(item["original_json_key"] for item in pending)
-        if request_budget["used"] >= request_budget["limit"]:
-            session.pause("批次达到请求预算，成功译文已保存；剩余条目可续跑")
-            report_failure([i for i in pending if i["original_json_key"] in failures])
-            raise TranslationPaused(session.reason)
+            self.queue.extendleft(reversed(split))
+            return True
+        return False
+
+    def _messages(self, pending, batch_key):
+        from core.tasks.translate import _mask_wolf_transport
+
+        config = self.config
         transports, mappings = [], []
         for item in pending:
             source = item["text_to_translate"]
             masked, mapping = _mask_wolf_transport(source, config.get("_optional_wolf_transport_tags", ())) if config.get("_mask_wolf_transport") else (source, ())
-            literals = _protected_literals_for_text(source, config.get("_protected_literals") or ())
-            if item.get("original_marker") == "PictureText":
-                literals = [*literals, *re.findall(r"[ 　]+", source)]
-            transports.append(protocol.encode(masked, config.get("_control_code_profile"), literals))
+            transports.append(protocol.encode(masked, config.get("_control_code_profile"), _transport_literals(item, config)))
             mappings.append(mapping)
-        feedback = [{"id": i + 1, **failures[key]} for i, key in enumerate(batch_key)
-                    if key in failures and (retry_failed_only or width_retries[key])]
+        feedback = [{"id": i + 1, **self.failures[key]} for i, key in enumerate(batch_key)
+                    if key in self.failures and (self.retry_failed_only or self.width_retries[key])]
         source_lines = None
-        if len(pending) == 1 and batch_key[0] in line_retry_keys:
+        if len(pending) == 1 and batch_key[0] in self.line_retry_keys:
             source_lines = transports[0].text.split("\n")
-        messages = protocol.build_messages(pending, transports, context, characters, entities, config, feedback,
+        messages = protocol.build_messages(pending, transports, self.context, self.characters, self.entities, config, feedback,
                                            source_lines=source_lines)
-        request_number = session.begin_request()
-        request_budget["used"] += 1
+        return messages, transports, mappings, source_lines
+
+    def _request(self, pending, messages):
+        config = self.config
+        request_number = self.session.begin_request()
+        self.request_budget["used"] += 1
         kwargs = dict(temperature=config.get("temperature", 0.7), timeout=config.get("request_timeout", 120),
-                      stream=session.stream, cancel_event=session.stop)
-        if session.json_format:
+                      stream=self.session.stream, cancel_event=self.session.stop)
+        if self.session.json_format:
             kwargs["response_format"] = {"type": "json_object"}
         if config.get("reasoning_effort"):
             kwargs["reasoning_effort"] = config["reasoning_effort"]
         kwargs["thinking_mode"] = config.get("thinking_mode", "auto")
         try:
             started = time.time()
-            response = client.complete(config.get("model"), messages, **kwargs)
+            response = self.client.complete(config.get("model"), messages, **kwargs)
         except Exception:
             # Unknown client failures are not safe to silently retry (may already be billed).
-            session.record(CompletionResult(error_kind="unknown", error="接口调用发生未分类异常"),
-                           request_number, file_name, len(pending), 0, {}, pending, stream=kwargs["stream"])
-            session.pause("接口调用发生未分类异常，已停止后续请求", "unknown")
+            self.session.record(CompletionResult(error_kind="unknown", error="接口调用发生未分类异常"),
+                           request_number, self.file_name, len(pending), 0, {}, pending, stream=kwargs["stream"])
+            self.session.pause("接口调用发生未分类异常，已停止后续请求", "unknown")
             raise
+        return response, request_number, started, kwargs
+
+    def _handle_transport_error(self, response, pending, request_number, kwargs):
+        config = self.config
         if config.get("_selected_translation") and response.error_kind == "empty" and response.finish_reason != "length":
-            session.record(response, request_number, file_name, len(pending), 0, {}, stream=kwargs["stream"])
-            session.pause("接口未返回有效译文", "empty")
-            raise TranslationPaused(session.reason)
+            self.session.record(response, request_number, self.file_name, len(pending), 0, {}, stream=kwargs["stream"])
+            self.session.pause("接口未返回有效译文", "empty")
+            raise TranslationPaused(self.session.reason)
         if config.get("_selected_translation") and response.error_kind == "refusal":
             reason = "接口拒绝回答"
             for item in pending:
                 key = config.get("_fragment_parent") or item["original_json_key"]
-                session.remember_failure(file_name, key, reason, None)
-            session.record(response, request_number, file_name, len(pending), 0,
+                self.session.remember_failure(self.file_name, key, reason, None)
+            self.session.record(response, request_number, self.file_name, len(pending), 0,
                            {i: reason for i in range(1, len(pending) + 1)}, pending, stream=kwargs["stream"])
-            session.pause(reason)
-            raise TranslationPaused(session.reason)
+            self.session.pause(reason)
+            raise TranslationPaused(self.session.reason)
         if response.error_kind in ("authentication", "quota", "configuration", "cancelled"):
-            session.record(response, request_number, file_name, len(pending), 0, {}, stream=kwargs["stream"])
-            session.pause(f"接口错误 ({response.error_kind}): {response.error}", response.error_kind)
-            raise TranslationPaused(session.reason)
+            self.session.record(response, request_number, self.file_name, len(pending), 0, {}, stream=kwargs["stream"])
+            self.session.pause(f"接口错误 ({response.error_kind}): {response.error}", response.error_kind)
+            raise TranslationPaused(self.session.reason)
         if response.error_kind == "unsupported_format":
-            session.record(response, request_number, file_name, len(pending), 0, {}, stream=kwargs["stream"])
+            self.session.record(response, request_number, self.file_name, len(pending), 0, {}, stream=kwargs["stream"])
             # Other in-flight requests may have already disabled the shared
             # option. Only this request's parameters prove it was a retry.
             if "response_format" not in kwargs:
-                session.pause("接口在取消 response_format 后仍拒绝请求，请检查接口配置", "configuration")
-                raise TranslationPaused(session.reason)
-            with session.lock:
-                session.json_format = False
-            queue.appendleft(pending)
-            continue
+                self.session.pause("接口在取消 response_format 后仍拒绝请求，请检查接口配置", "configuration")
+                raise TranslationPaused(self.session.reason)
+            with self.session.lock:
+                self.session.json_format = False
+            self.queue.appendleft(pending)
+            return True
         if response.error_kind == "transient":
-            session.record(response, request_number, file_name, len(pending), 0, {}, stream=kwargs["stream"])
-            if response.retry_with_stream and not kwargs["stream"] and session.stream_mode == "auto":
+            self.session.record(response, request_number, self.file_name, len(pending), 0, {}, stream=kwargs["stream"])
+            if response.retry_with_stream and not kwargs["stream"] and self.session.stream_mode == "auto":
                 # One task-wide mode change, billed and bounded like every request.
                 # Other already-running non-streaming requests may finish later.
-                session.enable_stream()
-                queue.appendleft(pending)
-                continue
-            transient_retries += 1
-            if transient_retries > max(1, int(config.get("max_retries", 1))):
-                session.pause("接口持续返回临时错误或不完整响应，已保存译文并暂停，可稍后续跑",
+                self.session.enable_stream()
+                self.queue.appendleft(pending)
+                return True
+            self.transient_retries += 1
+            if self.transient_retries > max(1, self.max_retries):
+                self.session.pause("接口持续返回临时错误或不完整响应，已保存译文并暂停，可稍后续跑",
                               "rate" if response.status_code == 429 else "transient")
-                raise TranslationPaused(session.reason)
-            session.stop.wait(min(8, 2 ** transient_retries))
-            queue.appendleft(pending)
-            continue
-        transient_retries = 0
-        batch_attempts[batch_key] += 1
+                raise TranslationPaused(self.session.reason)
+            self.session.stop.wait(min(8, 2 ** self.transient_retries))
+            self.queue.appendleft(pending)
+            return True
+        self.transient_retries = 0
+        return False
+
+    def _retry_picture_widths(self, pending, records, successes, issues):
+        config = self.config
+        bounds = config.get("_picture_bounds")
+        retry_width = False
+        if not bounds or config.get("_fragment_mode"):
+            return False
+        fields = [(number, item) for number, item in enumerate(pending, 1)
+                  if "max_width_px" in item and item["original_json_key"] in successes]
+        layout_issues = bounds.problems([
+            (item["picture_id"], successes[item["original_json_key"]]["text"]) for _, item in fields
+        ])
+        for number, item in fields:
+            key = item["original_json_key"]
+            reason = layout_issues.get(item["picture_id"])
+            # Keep the last valid draft for the importer when its retries are exhausted.
+            if reason and self.width_retries[key] < self.max_retries:
+                self.width_retries[key] += 1
+                retry_width = True
+                self.failures[key] = {"reason": reason, "previous_translation": records[number]}
+                issues[number] = reason
+                del successes[key]
+                self.queue.append([item])
+        return retry_width
+
+    def _accept_response(self, pending, messages, transports, mappings, source_lines, response,
+                             request_number, started, stream):
+        config = self.config
         records, record_errors, parse_error = protocol.parse_records(
             response.content, set(range(1, len(pending) + 1)), source_lines=source_lines)
         successes, remainder, issues = {}, [], {}
         traces = []
         for i, item in enumerate(pending):
             key = item["original_json_key"]
-            attempts[key] += 1
+            self.attempts[key] += 1
             trace = {}
             raw = records.get(i + 1)
             if raw is None:
@@ -390,101 +462,87 @@ def translate_batch(items, context, characters, entities, client, config, file_n
             if result is not None:
                 successes[key] = result
             else:
-                failures[key] = {"reason": reason}
+                self.failures[key] = {"reason": reason}
                 merged_lines = raw is not None and raw.count("\n") < transports[i].text.count("\n")
                 if merged_lines or ("\n" in transports[i].text and validation_kind(reason) == "line-count"):
-                    line_retry_keys.add(key)
+                    self.line_retry_keys.add(key)
                 if raw is not None:
-                    failures[key]["previous_translation"] = raw
+                    self.failures[key]["previous_translation"] = raw
                 issues[i + 1] = reason
-                review_drafts[key] = trace.get("restored")
-                if reports and reports.enabled:
+                self.review_drafts[key] = trace.get("restored")
+                if self.reports and self.reports.enabled:
                     traces.append(dict(trace, id=i+1, original=key, type=item.get("original_marker"),
                                        speaker=item.get("speaker_id"), transport=transports[i].text,
                                        raw=raw, reason=reason))
                 remainder.append(item)
-        bounds = config.get("_picture_bounds")
-        retry_width = False
-        if bounds and not config.get("_fragment_mode"):
-            fields = [(number, item) for number, item in enumerate(pending, 1)
-                      if "max_width_px" in item and item["original_json_key"] in successes]
-            layout_issues = bounds.problems([
-                (item["picture_id"], successes[item["original_json_key"]]["text"]) for _, item in fields
-            ])
-            for number, item in fields:
-                key = item["original_json_key"]
-                reason = layout_issues.get(item["picture_id"])
-                # Keep the last valid draft for the importer when its retries are exhausted.
-                if reason and width_retries[key] < max_width_retries:
-                    width_retries[key] += 1
-                    retry_width = True
-                    failures[key] = {"reason": reason, "previous_translation": records[number]}
-                    issues[number] = reason
-                    del successes[key]
-                    queue.append([item])
+        retry_width = self._retry_picture_widths(pending, records, successes, issues)
         if traces:
-            failed_requests += 1
-            history.append(dict(request=request_number, started=started, durationMs=round((time.time()-started)*1000),
+            self.failed_requests += 1
+            self.history.append(dict(request=request_number, started=started, durationMs=round((time.time()-started)*1000),
                                 messages=messages, entries=traces, response=response.content,
                                 model=response.response_model, requestId=response.request_id, httpStatus=response.status_code,
-                                finish=response.finish_reason, usage=response.usage, stream=kwargs["stream"]))
+                                finish=response.finish_reason, usage=response.usage, stream=stream))
         # Normal mode accepts a batch together; the experimental mode commits
         # its successful subset before sending only the failed items again.
         # On shutdown retain valid in-flight results even if their batch is incomplete.
-        accepted = successes if retry_failed_only or retry_width or not remainder or session.stop.is_set() else {}
-        session.record(response, request_number, file_name, len(pending), len(accepted), issues, pending, stream=kwargs["stream"])
-        completed.update(accepted)
-        if accepted and checkpoint:
-            checkpoint(file_name, accepted)
-        if session.stop.is_set() and session.bad_streak >= int(config.get("max_consecutive_failures", 12)):
-            report_failure(remainder)
+        accepted = successes if self.retry_failed_only or retry_width or not remainder or self.session.stop.is_set() else {}
+        self.session.record(response, request_number, self.file_name, len(pending), len(accepted), issues, pending, stream=stream)
+        self.completed.update(accepted)
+        if accepted and self.checkpoint:
+            self.checkpoint(self.file_name, accepted)
+        if self.session.stop.is_set() and self.session.bad_streak >= int(config.get("max_consecutive_failures", 12)):
+            self.report_failure(remainder)
+        return remainder, retry_width
+
+    def _retry_unresolved(self, pending, batch_key, response, remainder, retry_width):
         usage = response.usage or {}
         output_tokens = usage.get("completion_tokens", 0) or 0
         reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0) or 0
         if response.finish_reason == "length" and not response.content.strip() and output_tokens and reasoning_tokens >= output_tokens:
             for item in remainder:
-                reasoning_exhaustions[item["original_json_key"]] += 1
-            exhausted = [item for item in remainder if reasoning_exhaustions[item["original_json_key"]] >= 2]
+                self.reasoning_exhaustions[item["original_json_key"]] += 1
+            exhausted = [item for item in remainder if self.reasoning_exhaustions[item["original_json_key"]] >= 2]
             if exhausted:
-                session.pause("同一文本两次耗尽输出预算于模型思考，未返回译文；已暂停以节省额度，请降低思考强度或检查中转站参数支持")
-                report_failure(exhausted)
-                raise TranslationPaused(session.reason)
+                self.session.pause("同一文本两次耗尽输出预算于模型思考，未返回译文；已暂停以节省额度，请降低思考强度或检查中转站参数支持")
+                self.report_failure(exhausted)
+                raise TranslationPaused(self.session.reason)
         if not remainder:
-            continue
-        max_retries = max(0, int(config.get("max_retries", 1)))
-        if retry_failed_only or retry_width:
-            exhausted = [item for item in remainder if attempts[item["original_json_key"]] >= max(2, max_retries + 2)]
+            return
+        if self.retry_failed_only or retry_width:
+            exhausted = [item for item in remainder if self.attempts[item["original_json_key"]] >= self.max_retries + 2]
             retry_items = remainder
         else:
-            if batch_attempts[batch_key] <= max_retries:
-                queue.appendleft(pending)
-                continue
+            if self.batch_attempts[batch_key] <= self.max_retries:
+                self.queue.appendleft(pending)
+                return
             exhausted = remainder if len(pending) == 1 else []
             retry_items = pending
         if exhausted:
-            session.pause(f"{len(exhausted)} 条文本多次校验未通过，已保存其余译文。详情见请求诊断日志，修正后可续跑")
-            report_failure(exhausted)
-            raise TranslationPaused(session.reason)
+            self.session.pause(f"{len(exhausted)} 条文本多次校验未通过，已保存其余译文。详情见请求诊断日志，修正后可续跑")
+            self.report_failure(exhausted)
+            raise TranslationPaused(self.session.reason)
         # Retry selection is independent of transport compatibility and budgets.
         if len(retry_items) > 1:
             mid = (len(retry_items) + 1) // 2
-            queue.appendleft(retry_items[mid:])
-            queue.appendleft(retry_items[:mid])
-            with session.lock:
-                session.stats["splits"] += 1
+            self.queue.appendleft(retry_items[mid:])
+            self.queue.appendleft(retry_items[:mid])
+            with self.session.lock:
+                self.session.stats["splits"] += 1
         else:
-            queue.appendleft(retry_items)
-    return {item["original_json_key"]: completed[item["original_json_key"]] for item in items}
+            self.queue.appendleft(retry_items)
+
+
+def translate_batch(items, context, characters, entities, client, config, file_name=None):
+    return _BatchTranslator(context, characters, entities, client, config, file_name).run(items)
 
 
 def translate_long_item(item, context, characters, entities, client, config, file_name):
     """Translate long articles in recoverable fragments, validate the reassembly."""
-    from core.tasks.translate import _protected_literals_for_text
     from core.utils import control_tokens
     session = config["_translation_session"]
     context = item.get("_source_context", context)
     source = item["text_to_translate"]
-    literals = _protected_literals_for_text(source, config.get("_protected_literals") or ())
+    literals = _transport_literals(item, config)
     parts = protocol.split_long_text(source, int(config.get("max_segment_chars", 1200)), config.get("_control_code_profile"), literals)
     budget = {"used": 0, "limit": max(int(config.get("max_requests_per_batch", 16)), len(parts) * 3)}
     identity = json.dumps([file_name, item["original_json_key"], config.get("source_language"), config.get("target_language"), config.get("_control_code_profile").summary if config.get("_control_code_profile") else "generic"], ensure_ascii=False)

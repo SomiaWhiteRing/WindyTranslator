@@ -22,7 +22,7 @@ def _read_title_file(path):
     return lines[1]
 
 
-def _commit_import_files(changes, staged):
+def _commit_import_files(changes, staged, after_write=None):
     """Publish staged replacements and restore files already published on failure."""
     backups = {}
     rollback_dir = staged / "rollback"
@@ -43,6 +43,8 @@ def _commit_import_files(changes, staged):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(replacement, target)
             applied.append(target)
+        if after_write is not None:
+            after_write()
     except OSError as error:
         failed = []
         for target in reversed(applied):
@@ -93,14 +95,13 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             log.warning("跳过图片：%s", error)
             message_queue.put(("picture_overflow", (error.picture_id, str(error))))
 
-        backup = None
-        if works_dir:
-            origins = Path(game_path) / "StringScripts_Origin" / "PictureText" / "original"
-            backup = rm_picture_text.backup_picture_originals(Path(game_path), works_dir, origins)
+        storage = rm_picture_text.picture_storage(Path(game_path), works_dir)
+        rendered = rm_picture_text.load_rendered_pictures(storage)
+        file_names = rm_picture_text.load_picture_filenames(storage)
         pictures = rm_picture_text.stage_pictures(
             scripts_path, picture_texts, staging_path, target_encoding, font_language,
             on_overflow=warn_overflow, on_issue=on_picture_issue,
-            import_pictures=import_pictures, backup=backup,
+            import_pictures=import_pictures, storage=storage, rendered=rendered, file_names=file_names,
         )
         if errors and failed_previews is not None:
             folder = scripts_path / "PictureText"
@@ -163,28 +164,28 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             changes = []
             if staged_meta.is_file():
                 changes.append((meta_path, staged_meta))
+            updated_rendered = dict(rendered)
             for filename, changed in pictures:
-                staged_picture = rm_picture_text.graphic_path(staging_path, filename)
-                target = rm_picture_text.graphic_path(Path(game_path), filename)
-                if not target.exists() or target.read_bytes() != staged_picture.read_bytes():
+                actual_name = file_names.get(filename, filename)
+                staged_picture = rm_picture_text.graphic_path(staging_path, actual_name)
+                target = rm_picture_text.graphic_path(Path(game_path), actual_name)
+                data = staged_picture.read_bytes()
+                if not target.exists() or target.read_bytes() != data:
                     changes.append((target, staged_picture))
-                baseline = Path(game_path) / "StringScripts_Origin" / "PictureText"
-                if baseline.is_dir():
-                    rendered = baseline / "rendered" / filename
-                    if changed:
-                        staged_rendered = staging_path / "rendered" / filename
-                        staged_rendered.parent.mkdir(exist_ok=True, parents=True)
-                        shutil.copyfile(staged_picture, staged_rendered)
-                        changes.append((rendered, staged_rendered))
-                    elif rendered.is_file():
-                        changes.append((rendered, None))
+                if changed:
+                    updated_rendered[filename] = rm_picture_text.picture_fingerprint(data)
+                else:
+                    updated_rendered.pop(filename, None)
             for path, original_content in originals.items():
                 staged_file = staging_path / path.name
                 if staged_file.read_bytes() != original_content:
                     changes.append((path, staged_file))
             if ini_temp_path is not None:
                 changes.append((Path(game_path) / "RPG_RT.ini", ini_temp_path))
-            _commit_import_files(changes, staging_path)
+            from core.utils.file_system import write_json_atomic
+            update_state = (lambda: write_json_atomic(storage / "rendered.json", updated_rendered)
+                            ) if updated_rendered != rendered else None
+            _commit_import_files(changes, staging_path, update_state)
         return result
 
 
@@ -306,7 +307,7 @@ def run_import(game_path, source_encoding, target_encoding, message_queue, outpu
         if return_code == 0:
             ini_temp_path = None
             from core.tasks.picture_preview_cache import record_import_issues
-            record_import_issues(Path(game_path), target_encoding, font_language, failures)
+            record_import_issues(Path(game_path), works_dir, target_encoding, font_language, failures)
             message_queue.put(("log", ("success", "RPGRewriter 导入命令成功完成。")))
             message_queue.put(("success", "文本已从 StringScripts 文件夹导入到游戏中。"))
             message_queue.put(("status", "文本导入完成"))
