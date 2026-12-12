@@ -61,10 +61,13 @@ def _commands(stream):
 def _programmed_picture_choices(stream):
     by_slot = defaultdict(set)
     for op, name, params in _commands(stream):
-        # Classic Show Picture, fixed slot, variable X/Y. Do not guess
-        # resource names or selectors in extended/indirect commands.
-        if op == 11110 and len(params) == 14 and 0 < params[0] and params[1] == 1 and name:
-            by_slot[params].add(name)
+        if op == 11110 and len(params) == 14 and params[0] > 0 and name:
+            if params[1] == 1:
+                by_slot[params].add(name)
+            elif params[1] == 0:
+                # Fixed name-entry cells vary in position. The last parameter
+                # can differ between choices at the very same position.
+                by_slot[params[:-1]].add(name)
     return by_slot
 
 
@@ -74,14 +77,22 @@ def programmed_single_cell_banks(path, *, padded=False):
         if path.stat().st_size > 16 * 1024 * 1024:
             return set()
         cohorts = defaultdict(set)
+        fixed = defaultdict(set)
         for event, script in _common_scripts(path.read_bytes()):
             for params, names in _programmed_picture_choices(script).items():
-                if len(names) >= 48:
+                if len(names) < 48:
+                    continue
+                if params[1] == 0:
+                    fixed[params[4:], frozenset(names)].add((event, params[0], params[2:4]))
+                else:
                     cohorts[params[1:], frozenset(names)].add((event, params[0]))
     except (EOFError, OSError, ValueError, OverflowError):
         return set()
     if padded:
         return _padded_bank_members(cohorts)
+    for (style, names), positions in fixed.items():
+        if len({xy for _, _, xy in positions}) >= 4:
+            cohorts[style, names].update((ev, slot) for ev, slot, _ in positions)
     return set().union(*(names for (_, names), where in cohorts.items()
                          if len({event for event, _ in where}) >= 4
                          and len({slot for _, slot in where}) >= 4))

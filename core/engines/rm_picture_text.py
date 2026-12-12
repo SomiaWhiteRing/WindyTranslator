@@ -109,9 +109,9 @@ def _unique_program_picture_files(game, files, references):
 
 
 def _program_single_cell(image):
-    if image.mode != "P" or image.size not in ((12, 12), (16, 16)):
+    if image.mode != "P" or image.size not in ((12, 12), (13, 13), (16, 16)):
         return False
-    if image.size == (12, 12):
+    if image.width <= 13:
         return True
     alpha = image.info.get("transparency")
     if not isinstance(alpha, int):
@@ -121,6 +121,45 @@ def _program_single_cell(image):
         return False
     ys, xs = np.where(a != alpha)
     return bool(xs.size and np.ptp(xs) < 12 and np.ptp(ys) < 12)
+
+
+def _cell_shape(ink):
+    """Compare tight silhouettes independently of palette order and padding."""
+    y, x = np.nonzero(ink)
+    if x.size:
+        tile = ink[y.min():y.max()+1, x.min():x.max()+1]
+        return tile.shape, np.packbits(tile).tobytes()
+
+
+def _keyboard_cells(entries, source, shapes):
+    """Exclude selectable glyphs witnessed in a runtime bank, keeping button labels."""
+    if len(shapes) < 48 or len(entries) < 48:
+        return ()
+    image = load_image(source.read_bytes())
+    if image.mode != "P":
+        return ()
+    pixels = np.asarray(image)
+    paper = np.bincount(pixels.ravel()).argmax()
+    matched = []
+    distinct = set()
+    for key, r in entries.items():
+        words = COLOR.sub("", r["text"]).split()
+        if (r["scale"] != 1 or r.get("grid") or len(r["advances"]) != 1
+                or not words or any(len(word) != 1 for word in words)):
+            continue
+        x, y = r["x"], r["y"]
+        ink = pixels[y:y+r["height"], x:x+r["width"]] != paper
+        cols = np.flatnonzero(ink.any(0))
+        if not cols.size:
+            continue
+        runs = np.split(cols, np.flatnonzero(np.diff(cols) > 6) + 1)
+        if len(runs) != len(words):
+            continue
+        glyphs = {_cell_shape(ink[:, c[0]:c[-1]+1]) for c in runs}
+        if glyphs <= shapes:
+            matched.append(key)
+            distinct.update(glyphs)
+    return matched if len(distinct) >= 48 else ()
 
 
 class PictureFrameIndexError(ReportedPictureError):
@@ -302,6 +341,7 @@ def _refine_picture_layout(image, tables, bearings, regions):
         paragraph = captions._centered_cardinal_paragraph(pixels, palette, bearings, regions, alpha)
         if paragraph is not None:
             return [paragraph]
+        regions = captions._centered_outline_blocks(pixels, palette, bearings, regions, alpha)
         if len(regions) == 4:
             regions = captions._centered_plain_doublets(pixels, palette, bearings, regions, alpha) or regions
     if len(regions) == 1 and decoration._shadow_halfwidth_alias(image, regions[0]):
@@ -543,6 +583,7 @@ class _ProjectScan:
         # Group related stems before scanning; confirmation always requires a
         # full raster comparison. Defer misses so directory order cannot matter.
         self.siblings = Counter(_picture_family(path) for path in self.files.values())
+        self.runtime_cell_shapes = set()
         self.preserving = bool(self.known)
         self.donors = defaultdict(list)
         self.pending = []
@@ -757,15 +798,22 @@ class _ProjectScan:
 
     @cached_property
     def runtime_character_images(self):
-        groups = defaultdict(set)
+        groups = defaultdict(dict)
         for name, source in self.runtime_character_candidates.items():
             try:
                 img = load_image(source.read_bytes())
             except (OSError, ValueError, zlib.error):
                 continue
             if _program_single_cell(img):
-                groups[(img.size, bytes(img.getpalette()))].add(name)
-        return set().union(*(names for names in groups.values() if len(names) >= 48))
+                pixels = np.asarray(img)
+                paper = np.bincount(pixels.ravel()).argmax()
+                groups[img.size, bytes(img.getpalette())][name] = _cell_shape(pixels != paper)
+        images = set()
+        for bank in groups.values():
+            if len(bank) >= 48:
+                images.update(bank)
+                self.runtime_cell_shapes.update(bank.values())
+        return images
 
     @cached_property
     def runtime_padded_characters(self):
@@ -1217,7 +1265,10 @@ class _ProjectScan:
                 final[region["file"]][key] = region
             for filename, added in final.items():
                 if self.japanese_source and not self.known.get(filename) and not self.prior_ids.get(filename):
-                    for key in list(decoration._unclaimed_cast_fragments(added, self.originals / filename)):
+                    source = self.originals / filename
+                    rejected = set(_keyboard_cells(added, source, self.runtime_cell_shapes))
+                    rejected.update(decoration._unclaimed_cast_fragments(added, source))
+                    for key in rejected:
                         del self.assets[key], added[key]
                     if not added:
                         continue

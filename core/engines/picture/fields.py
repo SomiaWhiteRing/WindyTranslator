@@ -656,13 +656,15 @@ class _FieldSplitter:
         return len({ty for ty, tx in self.independent_tags
                     if abs(tx - start) <= 3 and ty != y and (ty, x) in self.left_fields}) >= 3
 
-    def split(self, match):
+    def split(self, match, skip=0):
         region, raster, y, bottom, margin, _, limits, _ = match
         x, top, right, n, (line,), ink, base, shadow, font = region
         if len(line) > 1 and line[0][0] == "◆":
-            offset = line[1][1]
+            skip = 1
+        if skip:
+            offset = line[skip][1]
             x += offset
-            line = [(ch, dx - offset, adv) for ch, dx, adv in line[1:]]
+            line = [(ch, dx - offset, adv) for ch, dx, adv in line[skip:]]
             ink = ink[:, offset:]
             if base.shape[1] != 1:
                 base = base[:, offset:]
@@ -976,6 +978,28 @@ class _FieldSplitter:
                 left = left[:-1]
             parts = (left, line[cut:])
         return parts, cut
+
+
+def _shortcut_labels(matches):
+    """Recognize a complete two-column legend before grouping neighbouring lines."""
+    if len(matches) < 4 or len(matches) % 2:
+        return
+    ordered = sorted(matches, key=lambda m: (m[2], m[0][0]))
+    keys, labels = ordered[::2], ordered[1::2]
+    if len({_field_value(key) for key in keys}) < 2:
+        return
+    left, right = keys[0][0][0], labels[0][0][0]
+    offsets = []
+    for key, label in zip(keys, labels):
+        if (key[2:4] != label[2:4] or key[0][0] != left or label[0][0] != right
+                or key[0][2] > right or not _KEYCAP.fullmatch(f"[{_field_value(key)}]")):
+            return
+        prefix = re.match(r"[:：]\s+(?=\S)", _field_value(label))
+        if not prefix:
+            return
+        offsets.append(prefix.end())
+    splitter = _FieldSplitter(labels)
+    return [part for m, skip in zip(labels, offsets) for part in splitter.split(m, skip)]
 
 
 def _separate_shortcuts(matches):

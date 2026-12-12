@@ -896,10 +896,21 @@ def _centered_cardinal_paragraph(a, palette, bearings, prior, transparency):
     # All color on the canvas must lie inside one of the exact source rows.
     if sum(int((z!=paper).sum()) for z in local)!=int((a!=paper).sum()):
         return None
+    return _centered_outline_region(rows, local, palette, paper, pen, edge, pitch, lx, rx)
+
+
+def _centered_outline_region(rows, local, palette, paper, pen, edge, pitch, lx, rx):
+    y0, y1 = rows[0][0], rows[-1][0] + 16
     lines=[]
     for _,x,_,seq in rows:
-        begin=[(" ",0,x-lx)] if x>lx else []
-        lines.append(begin+[(c,x-lx+col,w) for c,col,w in seq])
+        if pitch < 16:
+            # Absorb the horizontal padding in the outside advances. It is
+            # part of the source outline, not whitespace for the translator.
+            cuts = [0, *(x-lx+col for _, col, _ in seq[1:]), rx-lx]
+            lines.append([(c, l, r-l) for (c, _, _), l, r in zip(seq, cuts, cuts[1:])])
+        else:
+            begin=[(" ",0,x-lx)] if x>lx else []
+            lines.append(begin+[(c,x-lx+col,w) for c,col,w in seq])
     raster=np.concatenate(local)
     edges=raster==edge
     base=np.full((len(raster),1),paper,np.uint8)
@@ -914,6 +925,66 @@ def _centered_cardinal_paragraph(a, palette, bearings, prior, transparency):
                   source_shadow=_pack_mask(edges),
                   source_background=_pack_pixels(np.full((y1-y0,1),paper,np.uint8)))
     return region
+
+
+def _centered_outline_blocks(a, palette, bearings, prior, transparency):
+    """Read isolated paragraphs even when the sheet also contains an illustrated heading."""
+    counts = np.bincount(a.ravel())
+    colors = np.flatnonzero(counts)
+    if len(colors) != 3:
+        return prior
+    paper = int(counts.argmax())
+    if transparency is not None and transparency != paper:
+        return prior
+    edge, pen = sorted(map(int, colors[colors != paper]), key=lambda c: int(palette[c].sum()))
+    if palette[pen].min() < 210 or palette[edge].max() > 72:
+        return prior
+    ink = a == pen
+    groups = []
+    for top, bottom in _ink_runs((a != paper).any(1)).tolist():
+        # Consecutive 12 px cells can share one outline row. Prove every
+        # non-background pixel before combining them into one editable area.
+        if top < 1 or bottom + 2 > len(a) or (bottom-top) % 12 != 1:
+            continue
+        strip = ink[top:bottom]
+        if strip[::12].any() or not np.array_equal(cardinal_outline(strip), a[top:bottom] == edge):
+            continue
+        rows, layers = [], []
+        for y in range(top-1, bottom-2, 12):
+            mask = np.pad(ink[y+2:y+13], ((2, 3), (0, 0)))
+            hit = bearings._decode_tracked(mask, "strokes")
+            if not hit:
+                break
+            x, seq = hit
+            right = x + sum(advance for _, _, advance in seq)
+            if (x < 1 or right >= a.shape[1] or abs(x + right - a.shape[1]) > 12
+                    or sum(has_japanese_letters(c) for c, _, _ in seq) < 2):
+                break
+            rows.append((y, x, right, seq))
+            layer = np.full_like(mask, paper, dtype=np.uint8)
+            layer[mask] = pen
+            layer[cardinal_outline(mask)] = edge
+            layers.append(layer)
+        else:
+            if not rows:
+                continue
+            lx = min(x for _, x, _, _ in rows) - 1
+            rx = max(right for _, _, right, _ in rows) + 1
+            block = _centered_outline_region(rows, [v[:, lx:rx] for v in layers],
+                                             palette, paper, pen, edge, 12, lx, rx)
+            if block:
+                groups.append(block)
+    if not any(len(r["advances"]) > 1 for r in groups):
+        return prior
+    kept = []
+    for old in prior:
+        overlaps = [r for r in groups if r["y"] < old["y"] + old["height"]
+                    and old["y"] < r["y"] + r["height"]]
+        if not overlaps:
+            kept.append(old)
+        elif len(overlaps) != 1 or COLOR.sub("", old["text"]) not in COLOR.sub("", overlaps[0]["text"]):
+            return prior
+    return sorted(kept + groups, key=lambda r: (r["y"], r["x"]))
 
 
 def _flat_native_caption(a, palette, bearings, transparency):
@@ -1817,20 +1888,26 @@ def _short_pitch_monochrome_list(a, palette, tables, bearings):
             if len(rows)<8:
                 continue
             anchors=[r[2] for r in rows]
-            if max(sum(abs(x-k)<=2 for x in anchors) for k in set(anchors))*5 < len(rows)*3:
+            aligned = max(sum(abs(x-k)<=2 for x in anchors) for k in set(anchors))*5 >= len(rows)*3
+            if not aligned and not all(abs(left + x + right - width) <= 12 for _, _, x, right, *_ in rows):
                 continue
             # Window phases that merely assign a blank row to one side
             # are equivalent if their absolute ink and complete text agree.
             signature=tuple((yy,x,right,tuple(seq)) for _,yy,x,right,_,_,seq in rows)
             prior=accepted.get(signature)
-            if prior is None or sum(r[4] for r in rows) < sum(r[4] for r in prior):
-                accepted[signature]=rows
+            if prior is None or sum(r[4] for r in rows) < sum(r[4] for r in prior[0]):
+                accepted[signature] = rows, aligned
     if len(accepted)!=1:
         return []
-    return [
-        _monochrome_field(mask, seq, palette, tables, bg, fg, [left+x, y, width, y+pitch], clip)
-        for y, _, x, _, clip, mask, seq in next(iter(accepted.values()))
-    ]
+    rows, aligned = next(iter(accepted.values()))
+    result = []
+    for y, _, x, _, clip, mask, seq in rows:
+        row = _monochrome_field(mask, seq, palette, tables, bg, fg, [left+x, y, width, y+pitch], clip)
+        if not aligned:
+            row["limits"][0] = left
+            row["placement"] = {"align": "center", "bounds": row["limits"].copy()}
+        result.append(row)
+    return result
 
 
 def _bounded_packed_caption_pane(a, palette, bearings, old):

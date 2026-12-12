@@ -811,8 +811,13 @@ class _PictureReader:
             if w >= 8 and len(anchor_colors):
                 field_reader._anchored_lines(a, bearings, occupied, matches, anchor_colors)
             joining._bridge_lines(a, matches, bearings, occupied, palette)
-        editable = list(field_reader._separate_shortcuts(menu + matches))
-        fields = joining._paragraph_matches(a, editable, bearings) if indexed is not None else ((*m, 16) for m in editable)
+        legend = field_reader._shortcut_labels(menu + matches)
+        self.has_key_column = bool(legend)
+        editable = legend or list(field_reader._separate_shortcuts(menu + matches))
+        if indexed is not None and not self.has_key_column:
+            fields = joining._paragraph_matches(a, editable, bearings)
+        else:
+            fields = ((*m, 16) for m in editable)
         for field in fields:
             region = self.field_region(field)
             if region is not None:
@@ -879,10 +884,6 @@ class _PictureReader:
                 # Tightly packed dots between horizontal strokes on a
                 # varying background are an outline fragment, not text.
                 return None
-            if "一" in plain:
-                strokes = {char for char in plain if not char.isspace()} - {"一"}
-                if strokes and all(char in "-‐‑‒–—―−－" or "─" <= char <= "╿" for char in strokes):
-                    return None
             if all(
                 char.isspace()
                 or char in ".．･・·‧…‥_＿−"
@@ -1277,11 +1278,11 @@ class _PictureReader:
             regions = captions._complete_witnessed_panel_rows(a, palette, tables, bearings, regions)
             regions = outlines._recover_cast_icon_title(a, palette, tables, bearings, regions)
             regions = captions._join_grid_indented_quotes(a, palette, tables, regions)
-            paragraph = captions._witnessed_solid_cast_paragraph(a, palette, tables, bearings, regions)
-            if paragraph is None:
-                paragraph = captions._complete_edge_packed_cast(a, palette, bearings, regions)
-            if paragraph is not None:
-                regions = [paragraph]
+            if not self.has_key_column:
+                paragraph = (captions._witnessed_solid_cast_paragraph(a, palette, tables, bearings, regions)
+                             or captions._complete_edge_packed_cast(a, palette, bearings, regions))
+                if paragraph is not None:
+                    regions = [paragraph]
         regions = [r for r in regions if not decoration._tiny_fragment_inside_witnessed_run(a, r)]
         regions = outlines._restore_flat_cardinal_dialogue(a, palette, bearings, regions, indexed.info.get("transparency"))
         regions = outlines._restore_rail_cardinal_headers(a, palette, bearings, regions, indexed.info.get("transparency"))
@@ -1579,6 +1580,8 @@ def recognize(
         regions = reader.window_contents(regions, _check_matted_window)
         if regions is None:
             return None
+        if original_indexed and not existing and len(regions) in (0, 2):
+            regions = menus._shadow_menu_rows(a, palette, tables, bearings, regions) or regions
         if _check_cropped_scale and not regions and indexed is not None and min(h, w) >= 16:
             scaled = (_cropped_double_read(image, a, tables, bearings, profiles, window_tiles)
                       or _witnessed_double_core(image, a, tables, bearings, profiles, window_tiles))

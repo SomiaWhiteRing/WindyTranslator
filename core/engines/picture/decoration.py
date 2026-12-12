@@ -903,11 +903,16 @@ def _shadow_halfwidth_alias(image, row):
 
 
 def _unframed_flat_fragment(plain, ink, background):
-    """A shallow row of horizontal marks on mixed pixels is not a caption."""
+    """Parallel strokes alone cannot establish a Japanese text field."""
     dots = ".\uff0e\u30fb\uff65\u2026"
     rules = "-\u2013\u2014\u2212\u2500\uff0d\u4e00\u30fc"
     glyphs = "".join(plain.split())
     depth = np.count_nonzero(ink.any(1))
+    if "一" in glyphs:
+        others = set(glyphs) - {"一"}
+        if others and all(c in "-‐‑‒–—―−－" or "─" <= c <= "╿"
+                          or (depth <= 3 and c in "=＝") for c in others):
+            return True
     return (len(glyphs) >= 2 and any(c in rules for c in glyphs)
             and all(c in dots + rules for c in glyphs)
             and (depth == 1 or depth <= 3 and any(c in dots for c in glyphs))
@@ -1227,26 +1232,35 @@ def _unclaimed_cast_fragments(entries, source):
                 or any(r.get(k) for k in ("grid", "vertical", "template_pixels", "preserved_pixels", "outline"))):
             continue
         x, y, w, h = _geometry(r)
-        restored = _unpack_pixels(r["background"])
-        if h >= 16 or restored.size != 16 * w:
-            continue
-        # Flat fields and ordinary vertical gradients have independent evidence.
-        if np.count_nonzero(np.ptp(restored.reshape(16, w), axis=1)) < h // 2:
+        if h >= 16:
             continue
         inks = np.unique(_unpack_pixels(r["ink_palette"]))
         if len(inks) != 1:
             continue
+        # A cropped outline sometimes survives as a drop-shadow match. Its
+        # dark pixels follow all four sides of the ink even on a flat fill.
+        restored = _unpack_pixels(r["background"])
+        textured = (restored.size == 16 * w
+                    and np.count_nonzero(np.ptp(restored.reshape(16, w), axis=1)) >= h // 2)
+        if not textured:
+            if not r.get("source_shadow"):
+                continue
+            clip = r.get("clip_top", 0)
+            mask, stroke = (_unpack_mask(r[k], count=16 * w).reshape(16, w)[clip:clip+h].astype(bool)
+                            for k in ("ink", "source_shadow"))
+            halo = cardinal_outline(mask)
+            if not np.array_equal(stroke, halo) or not stroke.any():
+                continue
         if pixels is None:
             image = load_image(source.read_bytes())
             if image.mode != "P":
                 return
             pixels = np.asarray(image)
-        # Dithered shadows can use more than one colour. Require the cast
-        # beside the region to use only colours witnessed under its own ink.
-        body = pixels[y:y+h, x:x+w]
-        shadow_colors = np.unique(body[_cast_shadow(body == inks[0])])
-        if shade not in shadow_colors:
-            continue
+        if textured:
+            body = pixels[y:y+h, x:x+w]
+            shadow_colors = np.unique(body[_cast_shadow(body == inks[0])])
+            if shade not in shadow_colors:
+                continue
         step = max(r["advances"][0])
         for l, end in ((x-step, x), (x+w, x+w+step)):
             if l < 0 or end > pixels.shape[1]:
@@ -1256,11 +1270,22 @@ def _unclaimed_cast_fragments(entries, source):
                 continue
             band = pixels[y:y+h, l:end]
             ink = band == inks[0]
-            cast = _cast_shadow(ink)
-            if (cast.sum() >= h//2 and np.all(np.isin(band[cast], shadow_colors))
-                    and max(ink.any(0).sum(), ink.any(1).sum()) >= h//2):
-                yield key
-                break
+            if not textured:
+                cols = np.flatnonzero(ink.any(0))
+                if len(cols) < step//2 or ink.any(1).sum() < h//2:
+                    continue
+                gap = step - 1 - cols[-1] if end == x else cols[0]
+                if gap >= step//2:
+                    continue
+            else:
+                # Dithered shadows may use multiple colours, all of which
+                # must be witnessed under the already recognized ink.
+                cast = _cast_shadow(ink)
+                if (cast.sum() < h//2 or not np.all(np.isin(band[cast], shadow_colors))
+                        or max(ink.any(0).sum(), ink.any(1).sum()) < h//2):
+                    continue
+            yield key
+            break
 
 
 def _unread_strip_cells(pixels, regions):

@@ -1296,6 +1296,101 @@ def _end_of_framed_key_legend(a, palette, tables, bearings, regions):
     return out
 
 
+def _shadow_menu_rows(a, palette, tables, bearings, prior):
+    """Read one column of shadowed choices on the physical rows, not 16 px slots."""
+    h, w = a.shape
+    if not (36 <= h <= 240 and 12 <= w <= 160):
+        return
+    if prior:
+        # Two known labels fix the text column, shadow and interval to examine.
+        if len(prior) != 2 or any(r.get("kind") != "fixed" or len(r["advances"]) != 1 for r in prior):
+            return
+        first, last = sorted(prior, key=lambda r: r["y"])
+        shade = first.get("shadow")
+        if shade is None or last.get("shadow") != shade or first["x"] != last["x"]:
+            return
+        top, bottom = first["y"] + first["height"], last["y"]
+        left = first["x"] - 8
+        if left < 0 or bottom - top < 12:
+            return
+        panel = a[top:bottom, left:]
+        fill = panel[:, :1]
+        # Exclude the vertical rail. The exposed strip alongside the
+        # labels must agree on the backing colour on every scanline.
+        rails = np.flatnonzero((panel != fill).all(0))
+        if not len(rails) or rails[0] < 20 or not np.all(panel[:, :4] == fill):
+            return
+        panel = panel[:, :rails[0]]
+    else:
+        # Borderless strips can start and end right on the first and last
+        # ink columns. Require the entire bitmap to decode on a single grid.
+        top = left = 0
+        panel = a
+        counts = np.bincount(a.ravel())
+        bg = int(counts.argmax())
+        if counts[bg] * 2 < a.size:
+            return
+        counts[bg] = 0
+        shade = int(counts.argmax())
+        fill = np.full((h, 1), bg, a.dtype)
+
+    bands = _ink_runs((panel != fill).any(1))
+    if (len(bands) < (2 if prior else 3) or bands[-1, 0] + 12 > len(panel)
+            or not all(10 <= end - start <= 12 for start, end in bands)):
+        return
+    pitch = int(bands[1, 0] - bands[0, 0])
+    if not 12 <= pitch <= 16 or not np.all(np.diff(bands[:, 0]) == pitch):
+        return
+    if prior and last["y"] - first["y"] != pitch * (len(bands) + 1):
+        return
+    result = []
+    for start in bands[:, 0].tolist():
+        end = start + 12
+        raw = panel[start:end]
+        shadow = raw == shade
+        ink = (raw != fill[start:end]) & ~shadow
+        if not shadow.any() or not ink.any():
+            return
+        # A moved dot can be located by its original shadow. Only use
+        # that position for matching; keep the original pixels for redraw.
+        expected = _cast_shadow(ink)
+        delta = np.argwhere(expected != shadow)
+        probe = ink
+        if len(delta) == 2 and prior:
+            (y, x), (yy, xx) = delta
+            if y == 0 or x == 0 or yy != y or xx != x+1 or shadow[y,x] == shadow[yy,xx]:
+                return
+            probe = ink.copy()
+            probe[y-1, x-1:xx] = shadow[y, x:xx+1]
+            if not np.array_equal(_cast_shadow(probe), shadow):
+                return
+        elif len(delta) and (not prior or len(delta) != 1 or (shadow & ~expected).any()):
+            return
+        reads = []
+        for clip in range(5):
+            band = np.pad(probe, ((clip, 4-clip), (0, 0)))
+            if found := bearings._decode_tracked(band, "strokes"):
+                reads.append(found)
+        if len(reads) != 1:
+            return
+        x, line = reads[0]
+        if sum(has_japanese_letters(c) for c, _, _ in line) < 2 or any(c.isspace() for c, _, _ in line):
+            return
+        right = max(x + sum(step for _, _, step in line), int(np.flatnonzero((ink | shadow).any(0))[-1])+1)
+        if right > raw.shape[1] or (ink | shadow)[:, :x].any():
+            return
+        bounds = [left+x, top+start, left+right, top+end]
+        row = _small_bitmap_region(a, palette, tables, _sample_styles, left+x, top+start,
+                                   right-x, 12, ink[:, x:right], fill[start:end], line,
+                                   shade, 12, bounds, "left", shadow[:, x:right])
+        row.pop("font_size", None)
+        row.pop("shadow_palette", None)
+        result.append(row)
+    origins = [r["x"] for r in (*prior, *result)]
+    if max(origins) - min(origins) <= 3:
+        return sorted([*prior, *result], key=lambda r: r["y"])
+
+
 def _flat_menu_rows(a, palette, tables, bearings, prior):
     """Read densely tracked colored rows without mixing their palette inks."""
     h, w = a.shape
