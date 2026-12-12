@@ -32,11 +32,13 @@ def control_surface(pixels, palette):
 def independent_value(pixels, box, paper, face):
     """On a form, only admit text on a separate flat, recessed input surface."""
     x, y, right, bottom = box
-    if np.ptp(paper) or paper[0, 0] == face or y < 3:
+    if np.ptp(paper) or paper[0, 0] == face or y < 3 or bottom == len(pixels):
         return False
     # A recessed field has two continuous rails above its text. A label
     # embedded in a rail or a value sharing a button is not independent.
     surface = paper[0, 0]
+    if np.any(pixels[bottom, x:right] != surface):
+        return False
     rails = pixels[y - 3 : y, x:right]
     if np.ptp(rails, axis=1).any() or (rails[:, 0] != surface).sum() < 2:
         return False

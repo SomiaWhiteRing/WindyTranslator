@@ -127,6 +127,17 @@ def _inline_styled_lines(region, text):
 
 
 @lru_cache(maxsize=4096)
+def _bold_glyph(glyph):
+    """Apply the same one-pixel overprint before layout, clipping and shading."""
+    advance, dx, dy, width, height, bits = glyph
+    body = np.frombuffer(bits.encode("ascii"), np.uint8).reshape(height, width)
+    expanded = np.full((height, width + 1), ord("0"), np.uint8)
+    expanded[:, :-1] = body
+    expanded[:, 1:] |= body
+    return advance, dx, dy, width + 1, height, expanded.tobytes().decode("ascii")
+
+
+@lru_cache(maxsize=4096)
 def _upscale_picture_glyph(glyph, scale, baseline):
     advance,dx,dy,w,h,bits=glyph
     pixels=np.frombuffer(bits.encode("ascii"),np.uint8).reshape(h,w)
@@ -140,18 +151,19 @@ def _source_inline_glyphs(region, canvas, normal):
     if not art:
         return normal,{}
     x,y=region["x"],region["y"]
-    background=_unpack_pixels(region["background"]).reshape(16,-1)
+    height = min(16, region["height"])
+    background = _unpack_pixels(region["background"]).reshape(16, -1)[:height]
     glyphs=dict(normal)
     sprites={}
     for n,(start,width) in enumerate(art):
         ch=chr(0xE000+n)
-        raw=canvas[y:y+16,x+start:x+start+width]
-        if raw.shape!=(16,width):
+        raw = canvas[y:y+height, x+start:x+start+width]
+        if raw.shape != (height, width):
             raise PictureLayoutError(region,1,0,"原图图案超出范围")
         sprites[ch]=raw
         backing=background if background.shape[1]==1 else background[:,start:start+width]
         bits=np.where(raw!=backing,49,48).astype(np.uint8).tobytes().decode("ascii")
-        glyphs[glyph_key(region,ch)]=(width,0,-2,width,16,bits)
+        glyphs[glyph_key(region,ch)] = (width, 0, -2, width, height, bits)
     return glyphs,sprites
 
 
@@ -778,6 +790,9 @@ class _RegionPainter:
         if self.region.get("vertical") and self.text != self.region["text"]:
             self.target_lines = [[glyph] for row in self.target_lines for glyph in row] or [[]]
         self.same_letters = _plain_lines(self.original_lines) == _plain_lines(self.target_lines)
+        if not self.same_letters and self.region.get("bold"):
+            keys = {glyph_key(self.region, char) for row in self.target_lines for char, _ in row}
+            self.glyphs = {key: _bold_glyph(self.glyphs[key]) for key in keys}
         if not self.same_letters and self.region.get("target_pixel_scale") == 2:
             baseline = 0 if "font_size" in self.region else 2
             self.glyphs = {key:_upscale_picture_glyph(mask,2,baseline)
@@ -988,6 +1003,9 @@ class _RegionPainter:
             upper, lower = None, None
             for visual_row, (li, start, stop, _) in enumerate(self.rows[:self.line_count]):
                 for ch, _ in self.target_lines[li][start:stop]:
+                    if ch in self.sprites and len(self.sprites[ch]) == self.h:
+                        # A full-height sprite fills its cell independently of the text baseline.
+                        continue
                     bounds = _glyph_bounds(self.glyphs[glyph_key(self.region, ch)])
                     if bounds:
                         base_y = visual_row * self.pitch + (0 if "font_size" in self.region else 2)
@@ -1177,6 +1195,8 @@ class _RegionPainter:
         if not len(yy):
             return
         sy, sx = baseline + yy - self.clip_top, pos + xx
+        if not self.same_letters and ch in self.sprites and len(self.sprites[ch]) == self.h:
+            sy = yy
         casts_shadow = self.region["shadow"] is not None and ch not in self.sprites and not (
             self.same_letters and self.original_shadow is not None
             or not self.same_letters and self.region.get("source_shadow_only")

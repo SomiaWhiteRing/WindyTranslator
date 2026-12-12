@@ -23,6 +23,7 @@ class Variant(NamedTuple):
     char: str
     bearing: int
     advance: int
+    bold: bool = False
 
 
 class Shape(NamedTuple):
@@ -87,12 +88,13 @@ def _glyphs():
 def font_index():
     """Index the middle eight rows for discovery and full columns for verification."""
     shapes = defaultdict(list)
+    level = {}
     for face, char, cell in _glyphs():
         if not (
             char.isalnum()
             or unicodedata.category(char).startswith("P")
             or unicodedata.category(char) == "Sc"
-            or char in "+＋－×≠=＝~～%％○☆★→↓↑←●◎△□◆∞"
+            or char in "+＋－×≠=＝<>＜＞≦≧~～%％○☆★→↓↑←●◎△□◆∞"
         ):
             continue
         h, advance = cell.shape
@@ -100,11 +102,26 @@ def font_index():
         if not len(visible):
             continue
         left = int(visible[0])
-        columns = (1 << np.arange(h, dtype=np.uint16)) @ cell[:, left : visible[-1] + 1]
-        options = shapes[h, columns.astype("<u2").tobytes()]
+        columns = ((1 << np.arange(h, dtype=np.uint16)) @ cell[:, left : visible[-1]+1]).astype("<u2")
+        options = shapes[h, columns.tobytes()]
         variant = Variant(face, char, left, advance)
         if variant not in options:
             options.append(variant)
+        # Synthetic bold is the same bitmap overprinted one pixel to the right.
+        # Keep its original pen advance and require the complete expanded ink.
+        if h == 12:
+            stroke = np.zeros(len(columns)+1, "<u2")
+            stroke[:-1] = columns
+            stroke[1:] |= columns
+            shapes[h, stroke.tobytes()].append(variant._replace(bold=True))
+        # The long vowel mark also appears drawn as a level rule. Keep
+        # the measured width and baseline, including the leading pixel.
+        if char in "ーｰ" and np.all(columns[1:] == columns[-1]):
+            level[h, np.full_like(columns, columns[-1]).tobytes()] = variant
+
+    for key, variant in level.items():
+        # An exact glyph (e.g. a minus sign) takes precedence over a levelled stroke.
+        shapes.setdefault(key, [variant])
 
     seeds = defaultdict(set)
     full = {}
@@ -150,6 +167,13 @@ def _planes(pixels, palette):
     for channel in (*palette.T, palette.min(1), palette.max(1)):
         planes.extend((channel >= 128, channel < 128))
 
+    # A gradient can cross every fixed threshold. On an indexed image,
+    # isolate the ink by removing the dominant fill and shade together.
+    if len(used) > 2:
+        foreground = counts > 0
+        foreground[counts.argsort()[-2:]] = False
+        planes.append(foreground)
+
     # A dark pen on a dark background may have no threshold crossing.
     # Count colour transitions, irrespective of their absolute brightness.
     edges = np.zeros(len(palette))
@@ -157,7 +181,15 @@ def _planes(pixels, palette):
         boundary = first != second
         for side in (first, second):
             edges += np.bincount(side[boundary], minlength=len(palette))
-    for pen in (edges / np.sqrt(counts + 1)).argsort()[-4:]:
+    # Classify a neutral ramp at 5-bit precision. Its light end can also
+    # occur in the scenery, so only a dark contour can be the cast shadow.
+    neutral = (np.ptp(palette >> 3, axis=1) <= 1) & (counts > 0)
+    if 2 < neutral.sum() < len(used):
+        dark = edges * neutral * (gray < 128)
+        if dark.any():
+            neutral[dark.argmax()] = False
+        planes.append(neutral)
+    for pen in (edges / np.sqrt(counts + 1)).argsort()[-8:]:
         if edges[pen] >= 8:
             planes.append(np.arange(len(palette)) == pen)
 

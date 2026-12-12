@@ -10,7 +10,7 @@ from core.utils.text_processing import has_japanese_letters
 
 from . import decoration, joining
 from .bitmap import _indexed, _pack_mask, _pack_pixels, _palette, _sample_style_slots
-from .background import ExposedBand, Plate, prove_background
+from .background import ExposedBand, Plate, prove_background, same_tone
 
 
 class PendingField(NamedTuple):
@@ -80,13 +80,27 @@ def _balanced(text, *, quotes=False):
     return all(text.count(a) == text.count(b) for a, b in pairs)
 
 
+def _complete(proof, pixels):
+    line, (x, y, right, bottom), _, plate = proof
+    if _balanced(line.text, quotes=True):
+        return True
+    # A speaker can use an opening quote alone as a speech marker. Only
+    # accept this reading if the continuation area is demonstrably empty.
+    if not line.text.startswith("「") or not _balanced(line.text[1:], quotes=True):
+        return False
+    tail = pixels[y:bottom, right:right+line.size]
+    below = pixels[bottom:bottom+line.size, x:right]
+    return (tail.shape[1] == len(below) == line.size and np.all(tail == plate.pixels[:, -1:])
+            and not np.ptp(below, axis=1).any())
+
+
 def _ink(line, box):
     x, y, right, bottom = box
     ink = np.zeros((bottom - y, right - x), bool)
     for letter in line.letters:
         hit = letter.hit
         mask = hit.shape.mask()
-        offset = line.top - y
+        offset = line.top - y + letter.dy
         lo = max(0, -offset)
         hi = min(len(mask), len(ink) - offset)
         if mask[:lo].any() or mask[hi:].any():
@@ -95,21 +109,57 @@ def _ink(line, box):
     return ink
 
 
+def _crosses_baseline(line, pixels):
+    """A straight stroke continuing into the next cell can be part of a drawing."""
+    h, w = pixels.shape
+    for letter in line.letters:
+        hit = letter.hit
+        if hit.shape.anchor or not line.size - 1 <= hit.shape.area <= line.size:
+            continue
+        yy, xx = np.nonzero(hit.shape.mask())
+        if not np.all(np.diff(yy) == 1) or np.ptp(np.diff(xx)):
+            continue
+        y, x = yy + line.top + letter.dy, xx + hit.left
+        for i, j in ((0, 1), (-1, -2)):
+            py, px = 2 * y[i] - y[j], 2 * x[i] - x[j]
+            if 0 <= py < h and 0 <= px < w and pixels[py, px] == pixels[y[i], x[i]]:
+                return True
+    return False
+
+
 def _adjacent(pixels, box, ink, size, protected):
     """Do not expose one end of a word when its neighbouring ink remains unexplained."""
     x, y, right, bottom = box
     active = np.zeros(256, bool)
     active[pixels[y:bottom, x:right][ink]] = True
     band = pixels[y:bottom]
+    paper = np.unique(band[:, x:right][~ink])
     for side in (band[:, max(protected, x - size // 2) : x][:, ::-1], band[:, right : right + size // 2]):
+        # A solid separator closes the column. Blank paper does not.
         occupied = active[side]
-        # A continuous separator closes the column.
-        rails = np.flatnonzero(occupied.all(axis=0))
+        rails = np.flatnonzero((np.ptp(side, axis=0) == 0) & ~np.isin(side[0], paper))
         if rails.size:
             occupied = occupied[:, : rails[0]]
         if occupied.sum() >= 2:
             return True
     return False
+
+
+def _include_sprites(tile, ink, cells):
+    """An inline cell must be distinct from the text on otherwise solid paper."""
+    free = ~ink
+    for x, width in cells:
+        free[:, x:x + width] = False
+    paper = np.unique(tile[free])
+    if len(paper) != 1:
+        return False
+    pen = np.unique(tile[ink])
+    for x, width in cells:
+        patch = tile[:, x:x + width]
+        if not (patch == paper[0]).any() or np.isin(patch[patch != paper[0]], pen).all():
+            return False
+        ink[:, x:x + width] = patch != paper[0]
+    return True
 
 
 def _region(parts, pixels, palette, tables):
@@ -123,7 +173,7 @@ def _region(parts, pixels, palette, tables):
     base = source.copy()
     ink = np.zeros((len(parts) * 16, width), bool)
     shadow = np.zeros_like(ink)
-    samples, advances, offsets = [], [], []
+    samples, advances, offsets, sprites = [], [], [], []
     for i, (line, box, mask, plate) in enumerate(parts):
         l, t, r, b = box
         if (
@@ -137,15 +187,17 @@ def _region(parts, pixels, palette, tables):
         left, stop = l - x, r - x
         band = slice(t - y, b - y)
         if len(parts) > 1 and (
-            not np.all(base[band, :left] == plate.pixels[:, :1])
-            or not np.all(base[band, stop:] == plate.pixels[:, -1:])
+            not same_tone(base[band, :left], plate.pixels[:, :1], palette)
+            or not same_tone(base[band, stop:], plate.pixels[:, -1:], palette)
         ):
             return
         ink[band, left:stop] = mask
         shadow[band, left:stop] = plate.shadow
         base[band, left:stop] = plate.pixels
-        if i + 1 < len(parts) and np.ptp(source[b - y : (i + 1) * 16], axis=1).any():
-            return
+        if i + 1 < len(parts):
+            gap = source[b-y:(i+1)*16]
+            if not same_tone(gap, gap[:, :1], palette):
+                return
         offsets.append(left)
         starts = (
             [0]
@@ -153,22 +205,33 @@ def _region(parts, pixels, palette, tables):
             + [stop]
         )
         advances.append(np.diff(starts).tolist())
-        for start, end in zip(starts, starts[1:]):
+        for letter, start, end in zip(line.letters, starts, starts[1:]):
+            if letter.variant.char == "\ufffc":
+                if len(parts) > 1:
+                    return
+                sprites.append([start, end - start])
+                continue
             yy, xx = np.nonzero(ink[band, start:end])
-            samples.append((i, start, yy, xx, palette[source[t - y + yy, start + xx]]))
+            if yy.size:
+                samples.append((i, start, yy, xx, palette[source[t - y + yy, start + xx]]))
 
     atlas, styles, custom = _sample_style_slots(samples, tables)
     lines = []
     active = "0"
+    sprite = 0
     for i, (line, _, _, _) in enumerate(parts):
         text = []
         start = 0
         for letter, step in zip(line.letters, advances[i]):
-            marker = styles[i, start]
+            marker = styles.get((i, start), active)
             if marker != active:
                 text.append(f"\\C[{marker}]")
                 active = marker
-            text.append(letter.variant.char.replace("\\", "\\\\"))
+            if letter.variant.char == "\ufffc":
+                sprite += 1
+                text.append(f"⟦{sprite}⟧")
+            else:
+                text.append(letter.variant.char.replace("\\", "\\\\"))
             start += step
         lines.append("".join(text))
 
@@ -203,6 +266,10 @@ def _region(parts, pixels, palette, tables):
             row["source_shadow_colors"] = _pack_pixels(original)
     if first.outline:
         row["outline"] = first.outline
+    if sprites:
+        row["inline_art"] = sprites
+    elif all(c.variant.bold for line, *_ in parts for c in line.letters if c.hit.shape.anchor):
+        row["bold"] = True
     if size != 12:
         row["font_size"] = size
     if atlas is None and len(custom) == 1:
@@ -217,27 +284,32 @@ def _prove_line(line, pixels, palette, occupied, alpha, pending=None):
     if prefix:
         protected = line.letters[prefix.end() - 1].hit.right
         line = line._replace(letters=line.letters[prefix.end() :])
-    if not _substantial(line):
+    elif line.text.startswith(("・", "･")) and len(line.letters) > 1:
+        mark, following = line.letters[:2]
+        if mark.origin + mark.variant.advance != following.origin:
+            protected = mark.hit.right
+            line = line._replace(letters=line.letters[1:])
+    if not _substantial(line) or _crosses_baseline(line, pixels):
         return
     h, w = pixels.shape
     l, top, r, end = line.box
     first, last = line.letters[0], line.letters[-1]
+    # Measure from the ink outwards. The nominal cell may cross a panel
+    # border or extend off the canvas, especially for opening punctuation.
+    band = pixels[max(0, top):end]
     left = max(protected, first.origin)
-    # A bearing may overlap a panel border. Never include a distinct solid
-    # rail in the writable box just because the first glyph has left padding.
-    while left < l:
-        rail = pixels[max(0, top) : end, left]
-        if not rail.size or np.ptp(rail) or np.any(pixels[max(0, top) : end, left + 1] == rail[0]):
-            break
-        left += 1
     right = min(w, max(r + 1, last.origin + last.variant.advance))
-    while right > r + 1:
-        rail = pixels[max(0, top) : end, right - 1]
-        if not rail.size or np.ptp(rail) or np.any(pixels[max(0, top) : end, right - 2] == rail[0]):
+    for col in range(l - 1, left - 1, -1):
+        if not np.ptp(band[:, col]) and not np.any(band[:, col + 1] == band[0, col]):
+            left = col + 1
             break
-        right -= 1
+    for col in range(r + 1, right):
+        if not np.ptp(band[:, col]) and not np.any(band[:, col - 1] == band[0, col]):
+            right = col
+            break
+    cells = [(c.origin - left, c.variant.advance) for c in line.letters if c.variant.char == "\ufffc"]
     # Prefer a fully witnessed rim over its interior, which can look like plain paper.
-    for outline in (2, 1, 0):
+    for outline in ((0,) if cells else (2, 1, 0)):
         if outline:
             box = (
                 max(protected, l - outline),
@@ -258,6 +330,8 @@ def _prove_line(line, pixels, palette, occupied, alpha, pending=None):
         tile = pixels[y:bottom, x:stop]
         if alpha[tile[ink]].any() or _adjacent(pixels, box, ink, line.size, protected):
             continue
+        if cells and (len(tile) != line.size or not _include_sprites(tile, ink, cells)):
+            return
         plate = prove_background(pixels, box, ink, palette, outline=outline)
         if plate is not None:
             return line, box, ink, plate
@@ -278,6 +352,7 @@ def _banner(proof, pixels, palette, tables):
     left, top, right, bottom = box
     if (
         line.size != 12
+        or "\ufffc" in line.text
         or plate.outline
         or plate.protected
         or pixels.shape != (32, right + 8)
@@ -315,6 +390,9 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
         proved = [p for p in proved if decoration.independent_value(pixels, p[1], p[3].pixels, face)]
     proved.sort(key=lambda p: (p[1][1], p[1][0]))
     proved = [p for p in proved if len(p[0].letters) > 1 or _in_column(p, proved)]
+    if (proved and (len(proved) < len(lines) or any(not _balanced(p[0].text) for p in proved))
+            and joining.interrupted(lines)):
+        return []
     if not sheet and not existing and len(proved) == 1 and _balanced(proved[0][0].text, quotes=True):
         banner = _banner(proved[0], pixels, palette, tables)
         if banner:
@@ -332,8 +410,7 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
                 i = group[-1] + 1
                 continue
         # An unmatched quotation can be the surviving half of a longer line.
-        text = rows[i][2]
-        if _balanced(text, quotes=True):
+        if _complete(proved[i], pixels):
             regions.append(_region([proved[i]], pixels, palette, tables))
         i += 1
     return regions

@@ -79,6 +79,21 @@ def _border_art(pixels, box, free):
     return np.where(marks, tile, paper), positions
 
 
+def same_tone(samples, expected, palette):
+    """Check a gradient row at source precision, including expanded 5-bit colours."""
+    if np.all(samples == expected):
+        return True
+    actual, reference = palette[samples], palette[np.broadcast_to(expected, samples.shape)]
+    delta = np.abs(actual.astype(np.int16) - reference)
+    # A single step in a 5-bit ramp expands to 8 or 9. Only accept 9
+    # when both endpoints really are levels of that ramp.
+    if not (delta > 8).any():
+        return True
+    levels = np.rint(np.arange(32) * 255 / 31).astype(np.uint8)
+    return (delta.max() == 9 and np.isin(actual[delta > 8], levels).all()
+            and np.isin(reference[delta > 8], levels).all())
+
+
 def _scanlines(pixels, box, tile, free, palette):
     if not free.any(axis=1).all():
         # A dense outline may hide an entire scanline. Both sides must
@@ -93,11 +108,8 @@ def _scanlines(pixels, box, tile, free, palette):
         return
     sample = tile[np.arange(len(tile)), free.argmax(axis=1)]
     if np.any((tile != sample[:, None]) & free):
-        # Palette reduction can put adjacent samples of one gradient in
-        # neighbouring 5-bit bins. Never change any of the exposed samples.
         y, x = np.nonzero(free)
-        colors = palette[tile[y, x]].astype(np.int16)
-        if np.any(np.abs(colors - palette[sample[y]]) > 8):
+        if not same_tone(tile[y, x], sample[y], palette):
             return
         votes = np.bincount(y * 256 + tile[y, x], minlength=len(tile) * 256)
         sample = votes.reshape(-1, 256).argmax(axis=1).astype(np.uint8)
@@ -130,12 +142,39 @@ def _two_tone(pixels, box, free, colors):
         return result[y - top : bottom - top]
 
 
-def _periodic(pixels, box, tile, free):
-    """Infer a repeating source tile. Require consensus underneath every stroke."""
-    left, top, right, bottom = box
-    width = right - left
+def _repeat_plate(band, area, phases, tile, free, *, row_period=None):
+    """A matching period is only a proposal. Verify the exposed pixels and each hidden phase."""
+    keep = np.ones(band.shape, bool)
+    if row_period:
+        # Don't let texture in neighbouring panels outvote an entire
+        # exposed period of flat paper on this particular scanline.
+        lo = np.min(tile, axis=1, initial=255, where=free)
+        hi = np.max(tile, axis=1, initial=0, where=free)
+        flat = (lo == hi) & (free.sum(axis=1) >= row_period)
+        keep[flat] = band[flat] == lo[flat, None]
+    keep[area] = free
+    ids = phases * 256 + band
+    counts = (int(phases.max()) + 1) * 256
+    votes = np.bincount(ids[keep], minlength=counts).reshape(-1, 256)
     paper = np.zeros(256, bool)
     paper[tile[free]] = True
+    # Never borrow ink from nearby labels. If this word hides a colour
+    # entirely, require independent observations outside the word.
+    seen = votes[:, paper].any(axis=1)
+    votes *= np.where(seen[:, None], paper, ~np.isin(np.arange(256), tile[~free]))
+    patch = phases[area]
+    plate = votes.argmax(1)[patch].astype(np.uint8)
+    if not np.array_equal(plate[free], tile[free]):
+        return
+    support = votes.max(1)
+    if np.all(((support >= 2) & (2 * support > votes.sum(1)))[patch[~free]]):
+        return plate
+
+
+def _periodic(pixels, box, tile, free):
+    """Locate both tiled surfaces and horizontal repeats across a change of background."""
+    left, top, right, bottom = box
+    width = right - left
     for period in range(2, min(64, min(pixels.shape) // 2) + 1):
         pairs = free[:, period:] & free[:, :-period]
         if np.any(pairs & (tile[:, period:] != tile[:, :-period])):
@@ -152,24 +191,84 @@ def _periodic(pixels, box, tile, free):
                 continue
         y0, x0 = max(0, top - 3 * period), max(0, left - 8 * period)
         band = pixels[y0 : bottom + 3 * period, x0 : right + 8 * period]
-        phases = (np.arange(len(band))[:, None] % period) * period + np.arange(band.shape[1]) % period
-        patch = phases[top - y0 : bottom - y0, left - x0 : right - x0]
-        ids = phases * 256 + band
-        keep = np.ones(band.shape, bool)
-        keep[top - y0 : bottom - y0, left - x0 : right - x0] = free
-        votes = np.bincount(ids[keep], minlength=period * period * 256).reshape(-1, 256)
-        # A short label can hide every occurrence of a rare colour in
-        # the field. Only an entirely unwitnessed phase can use that wider
-        # palette, and the same majority proof applies outside the field.
-        seen = votes[:, paper].any(axis=1)
-        outside = ~np.isin(np.arange(256), tile[~free])
-        votes *= np.where(seen[:, None], paper, outside)
-        plate = votes.argmax(1)[patch].astype(np.uint8)
-        if not np.array_equal(plate[free], tile[free]):
-            continue
-        support = votes.max(1)
-        if np.all(((support >= 2) & (2 * support > votes.sum(1)))[patch[~free]]):
+        rows = np.arange(len(band))[:, None]
+        columns = np.arange(band.shape[1]) % period
+        area = np.s_[top-y0:bottom-y0, left-x0:right-x0]
+        phases = (rows % period) * period + columns
+        plate = _repeat_plate(band, area, phases, tile, free)
+        if plate is not None:
             return plate
+        if pairs.sum() >= period:
+            # A stripe need not repeat vertically. Test the independent
+            # rows and the two diagonal projections without guessing holes.
+            strip = band[area[0]]
+            phases = np.arange(len(tile))[:, None] * period + columns
+            plate = _repeat_plate(strip, np.s_[:, area[1]], phases, tile, free, row_period=period)
+            if plate is not None:
+                return plate
+            for slope in (-1, 1):
+                phases = (columns + slope * rows) % period
+                plate = _repeat_plate(band, area, phases, tile, free)
+                if plate is not None:
+                    return plate
+
+
+def _layered(pixels, box, tile, free):
+    """Find a repeat confined to one side of a flat panel boundary.
+
+    A word may span two surfaces. A flat strip needs a visible sample
+    on every scanline it occupies. The textured part needs an independent
+    matching run at the same height. Conflicting fills disqualify it.
+    """
+    x, y, _, _ = box
+    # Font bearings may cross the next panel. Only the footprint needs
+    # reconstruction; keep the original pixels around it untouched.
+    yy, xx = np.nonzero(~free)
+    cut = np.s_[yy.min():yy.max()+1, xx.min():xx.max()+1]
+    original = tile
+    tile, free = tile[cut], free[cut]
+    x += cut[1].start
+    y += cut[0].start
+    if not free.any(axis=1).all() or not free.any(axis=0).all():
+        return
+    for axis in (0, 1):
+        # A change of surface is visible as a contiguous run of uniform
+        # columns (or rows) with a colour absent from the other surface.
+        lo = np.min(tile, axis=axis, where=free, initial=255)
+        hi = np.max(tile, axis=axis, where=free, initial=0)
+        uniform = lo == hi
+        for color in np.unique(lo[uniform]):
+            span = uniform & (lo == color)
+            if span.sum() < 2 or np.count_nonzero(np.diff(span)) != 1:
+                continue
+            mask = np.broadcast_to(span if axis == 0 else span[:, None], tile.shape)
+            visible = free & ~mask
+            if (tile[visible] == color).any() or np.unique(tile[visible]).size < 2:
+                continue
+            # Evaluate whole copies. Isolated matching specks in artwork
+            # never supply a pixel underneath a glyph.
+            band = pixels[y:y+len(tile)]
+            known = free | mask
+            plate = np.where(mask, color, tile)
+            paper = np.zeros(256, bool)
+            paper[tile[visible]] = True
+            required = visible.sum()
+            for offset in range(band.shape[1]-tile.shape[1]+1):
+                if abs(offset-x) < 2:
+                    continue
+                other = band[:, offset:offset+tile.shape[1]]
+                observed = paper[other] & ~mask
+                if (observed & visible).sum()*2 < required or ((tile != other) & observed & visible).any():
+                    continue
+                if ((plate != other) & observed & known).any():
+                    break
+                plate[observed] = other[observed]
+                known |= observed
+            else:
+                if known.all():
+                    result = original.copy()
+                    result[cut] = plate
+                    return result
 
 
 def _rims(ink, radius):
@@ -212,7 +311,10 @@ def _backgrounds(pixels, box, ink, palette, outline):
         if base is not None:
             yield base, edge, shadow, protected
     for free, edge, shadow in repeats:
-        yield _periodic(pixels, box, tile, free), edge, shadow, ()
+        plate = _periodic(pixels, box, tile, free)
+        if plate is None:
+            plate = _layered(pixels, box, tile, free)
+        yield plate, edge, shadow, ()
 
 
 def prove_background(pixels, box, ink, palette, *, outline=0):
