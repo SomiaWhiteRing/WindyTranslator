@@ -1035,6 +1035,26 @@ class _RegionPainter:
         if self.touched is not None:
             self.touched[py, px] = np.maximum(self.touched[py, px], 1)
 
+    def _draw_margin_shadow(self, py, px, shade):
+        """Paint only the part of a translated drop shadow outside the layout box."""
+        space = self.region.get("text_space")
+        if not space or self.override or self.surface.can_fit:
+            return
+        left, top, right, bottom = space
+        py, px = py + self.y, px + self.x
+        free = (py >= top) & (py < bottom) & (px >= left) & (px < right)
+        for row, start, stop in self.region.get("margin_obstacles", ()):
+            free &= ~((py == row) & (px >= start) & (px < stop))
+        py, px = py[free], px[free]
+        # These pixels lie outside self.touched. Record them on the shared
+        # canvas so a neighbouring field restores only unpainted background.
+        painted = self.surface.painted
+        if painted is not None:
+            free = painted[py, px] == 0
+            py, px = py[free], px[free]
+            painted[py, px] = 1
+        self.surface.canvas[py, px] = shade
+
     def _read_source_ink(self):
         bits = _unpack_pixels(self.region["ink"])
         self.source_cell_height = self.region.get("source_cell_height", 16)
@@ -1178,13 +1198,16 @@ class _RegionPainter:
                 self.draw_shadow(dy[fits], dx[fits], self.region["shadow"])
         elif casts_shadow:
             dy, dx = self.region.get("shadow_offset", (1, 1))
-            fits = (sy + dy < self.h) & (sx + dx < self.w)
+            py, px = sy + dy, sx + dx
+            fits = (py >= 0) & (py < self.h) & (px >= 0) & (px < self.w)
             shade = self.region["shadow"]
+            if not self.same_letters and not fits.all():
+                self._draw_margin_shadow(py[~fits], px[~fits], shade)
             if self.same_letters and self.source_shades is not None:
                 shade = self.source_shades[
                     li * self.source_cell_height + yy[fits], source_pos + xx[fits]
                 ]
-            self.draw_shadow(sy[fits] + dy, sx[fits] + dx, shade)
+            self.draw_shadow(py[fits], px[fits], shade)
         if self.touched is not None:
             self.mark_strokes(sy, sx, li + 1, letter, ch)
         if ch in self.sprites or (self.same_letters and arg == self.original_lines[li][letter][1]):
