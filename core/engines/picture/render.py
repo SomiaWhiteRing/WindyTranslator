@@ -15,7 +15,7 @@ from core.utils.message_widths import query_glyphs
 from core.utils.text_processing import has_japanese_letters
 
 from .bitmap import (
-    _DIAGONAL_CAST_OFFSETS,
+    OUTLINES,
     COLOR,
     _cast_shadow,
     _geometry,
@@ -371,7 +371,10 @@ def _source_uses_only_zero_ink(region, cells, *, cast=False):
         shade = region.get("shadow")
         if shade in (None, 0):
             return False
-        projected = _cast_shadow(footprint)
+        if region.get("source_shadow"):
+            projected = _unpack_mask(region["source_shadow"], count=16*w).reshape(16, w)[clip:clip+h].astype(bool)
+        else:
+            projected = _cast_shadow(footprint)
         real = visible == shade
         owned = footprint | projected
         preserved = region.get("preserved_pixels", ())
@@ -789,7 +792,14 @@ class _RegionPainter:
         self.observed_ids = ()
         self.retained_ramps={}
         if self.surface.reuse_palette and not self.automatic_style and not self.override and not self.same_letters:
-            self.retained_ramps=_explicit_source_ramps(self.region,self.original_lines,self.target_lines,self.surface.reserved)
+            reserved = self.surface.reserved
+            # On an opaque, full palette the original pen can be slot zero.
+            # Reuse that index only for its measured style, never recolour it.
+            if self.surface.transparent is None and _source_uses_only_zero_ink(
+                self.region, self.surface.original_cells, cast=self.region["shadow"] is not None
+            ):
+                reserved = reserved - {0}
+            self.retained_ramps = _explicit_source_ramps(self.region, self.original_lines, self.target_lines, reserved)
         self.retained_colors={tag:np.asarray([self.surface.colors[i] for i in indices],np.int32)
                          for tag,indices in self.retained_ramps.items()}
         if (self.region.get("source_zero_cast_ink") and self.automatic_style and not self.override and not self.same_letters
@@ -963,9 +973,11 @@ class _RegionPainter:
             for i, (li, start, stop, indent) in enumerate(self.rows):
                 spare = max(0, self.w - sum(self.widths[li][start:stop]) - indent)
                 self.rows[i] = li, start, stop, indent + (spare // 2 if self.placement["align"] == "center" else spare)
-        self.outline = self.region.get("outline", False) and not self.same_letters
+        edge = self.region.get("outline")
+        # Boolean True is the legacy four-neighbour outline.
+        self.rim, self.outline = OUTLINES.get(edge, OUTLINES[4]) if edge and not self.same_letters else (0, ())
         if self.outline and self.placement and self.placement["align"] == "left":
-            self.rows = [(li, start, stop, pos + 1) for li, start, stop, pos in self.rows]
+            self.rows = [(li, start, stop, pos + self.rim) for li, start, stop, pos in self.rows]
 
     def _fit_strokes(self, bg):
         self.allowed_pixels = None
@@ -979,8 +991,8 @@ class _RegionPainter:
                     bounds = _glyph_bounds(self.glyphs[glyph_key(self.region, ch)])
                     if bounds:
                         base_y = visual_row * self.pitch + (0 if "font_size" in self.region else 2)
-                        first = base_y + bounds[1] - int(self.outline)
-                        last = base_y + bounds[3] + int(self.outline)
+                        first = base_y + bounds[1] - self.rim
+                        last = base_y + bounds[3] + self.rim
                         upper = first if upper is None else min(upper, first)
                         lower = last if lower is None else max(lower, last)
             if upper is not None:
@@ -1192,10 +1204,7 @@ class _RegionPainter:
         if not fits.all():
             sy, sx, yy, xx = sy[fits], sx[fits], yy[fits], xx[fits]
         if casts_shadow and self.outline:
-            steps = ((-1, 0), (1, 0), (0, -1), (0, 1))
-            if self.region.get("outline") == 8:
-                steps += _DIAGONAL_CAST_OFFSETS
-            for dy, dx in steps:
+            for dy, dx in self.outline:
                 dy, dx = sy + dy, sx + dx
                 fits = (dy >= 0) & (dy < self.h) & (dx >= 0) & (dx < self.w)
                 self.draw_shadow(dy[fits], dx[fits], self.region["shadow"])

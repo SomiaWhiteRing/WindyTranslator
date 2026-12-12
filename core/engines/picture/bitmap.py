@@ -283,7 +283,13 @@ def _indexed(image):
     return indexed
 
 
-_DIAGONAL_CAST_OFFSETS = ((-1, -1), (-1, 1), (1, -1), (1, 1))
+# Key by neighbour count, as in the original 4- and 8-connected layouts.
+# The same stencil proves the source rim and paints the replacement.
+OUTLINES = {
+    count: (radius, tuple((y, x) for y in range(-radius, radius+1) for x in range(-radius, radius+1)
+                         if 0 < x*x + y*y <= distance_squared))
+    for count, radius, distance_squared in ((4, 1, 1), (8, 1, 2), (20, 2, 5))
+}
 
 
 def _free_threaded():

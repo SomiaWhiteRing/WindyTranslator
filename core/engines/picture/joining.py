@@ -137,9 +137,18 @@ def _prose(rows, group):
     if len(group) < 2:
         return False
     values = [rows[i][2] for i in group]
+    if (
+        values[0].startswith(("（", "("))
+        and not values[0].endswith(("）", ")"))
+        and values[-1].endswith(("）", ")"))
+    ):
+        return True
     if values[0].startswith(("「", "『")):
         return values[-1].endswith(("」", "』", "？", "！", "。", "!", "?"))
     if any("「" in s or "」" in s or "『" in s or "』" in s for s in values):
+        return False
+    # Repeated value columns stay independent even if a note follows the list.
+    if sum(bool(re.search(r".+[（(][^()（）]+[）)]$", s)) for s in values) >= 2:
         return False
     return (
         all(len(s) >= 4 for s in values)

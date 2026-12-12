@@ -92,7 +92,7 @@ def font_index():
             char.isalnum()
             or unicodedata.category(char).startswith("P")
             or unicodedata.category(char) == "Sc"
-            or char in "＋－×≠＝~～%％○☆★→↓↑←●◎△□◆∞"
+            or char in "+＋－×≠=＝~～%％○☆★→↓↑←●◎△□◆∞"
         ):
             continue
         h, advance = cell.shape

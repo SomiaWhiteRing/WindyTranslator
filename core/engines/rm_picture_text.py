@@ -43,7 +43,8 @@ from core.engines.picture.layout import (
     picture_type_index,
     placement_limits,
 )
-from core.engines.picture.recognition import recognize
+from core.engines.picture.background import ExposedBand
+from core.engines.picture.recognition import PendingField, recognize
 from core.engines.picture.render import (
     TranslationBounds,
     glyph_key,
@@ -171,13 +172,18 @@ def _init_picture_worker(tables):
     _picture_worker.cached = lru_cache(maxsize=32)(_recognize_file)
 
 
+def _unframed(image, tables):
+    pending = []
+    found = recognize(image, tables, pending=pending)
+    return found[1:] if found else next(iter(pending), None)
+
+
 def _recognize_file(data):
     try:
         image = load_image(data)
     except (UnidentifiedImageError, OSError, zlib.error):
         return None, None
-    found = recognize(image, _picture_worker.tables)
-    return image.size, found[1:] if found else None
+    return image.size, _unframed(image, _picture_worker.tables)
 
 
 def _scan_picture_path(path):
@@ -321,6 +327,7 @@ class _ProjectScan:
             self.preferred.setdefault(actual[: -len(path.suffix)].casefold(), path)
         self.threaded = _free_threaded()
         self.runtime_cell_shapes = set()
+        self.pending = defaultdict(list)
         self.total, self.completed, self.last_update = len(self.files), 0, 0.0
         self.progress_lock = Lock()
 
@@ -509,6 +516,20 @@ class _ProjectScan:
                 if self.stop_event is not None and self.stop_event.is_set():
                     return
                 self.scan_file(filename, path, future)
+        # Resolve only the missing backgrounds. Never rescan glyphs or use a
+        # reconstructed field as evidence for another asset.
+        for records in self.pending.values():
+            if len(records) < 2:
+                continue
+            if self.stop_event is not None and self.stop_event.is_set():
+                return
+            paper = ExposedBand.combine([field.band for _, _, field in records])
+            if paper is not None:
+                for name, data, field in records:
+                    row = field.finish(load_image(data), paper, self.tables)
+                    if row:
+                        self.record_regions(name, data, [row], 1)
+        self.pending.clear()
 
     def read_frames(self, filename, image, cols, rows, uses):
         regions = []
@@ -609,8 +630,11 @@ class _ProjectScan:
             regions = self.read_frames(filename, image, cols, rows, uses)
         else:
             if future is None:
-                found = recognize(image, self.tables)
-                result = found[1:] if found else None
+                result = _unframed(image, self.tables)
+            if isinstance(result, PendingField):
+                if not prior:
+                    self.pending[result.band.key].append((filename, data, result))
+                return
             if not result:
                 return
             scale, regions = result

@@ -1,6 +1,7 @@
 """Convert complete, independently erasable glyph runs to PictureText regions."""
 
 import re
+from typing import NamedTuple
 
 import numpy as np
 
@@ -9,17 +10,74 @@ from core.utils.text_processing import has_japanese_letters
 
 from . import decoration, joining
 from .bitmap import _indexed, _pack_mask, _pack_pixels, _palette, _sample_style_slots
-from .background import prove_background
+from .background import ExposedBand, Plate, prove_background
 
 
-def _whole(line):
+class PendingField(NamedTuple):
+    line: joining.Line
+    box: tuple
+    ink: np.ndarray
+    band: ExposedBand
+
+    def finish(self, image, paper, tables):
+        """Use only exact colours already present on this image's exposed paper."""
+        pixels = np.asarray(image)
+        palette = _palette(image)
+        x, y, r, b = self.box
+        colors = np.unique(pixels[y:b][self.band.visible])
+        lookup = {bytes(palette[k]): int(k) for k in colors}
+        covered = ~self.band.visible[:, x:r]
+        values, inverse = np.unique(paper[:, x:r][covered], axis=0, return_inverse=True)
+        if any(bytes(v) not in lookup for v in values):
+            return
+        indices = np.array([lookup[bytes(v)] for v in values], np.uint8)
+        # Two indices may have the same RGB value. Keep exposed indices intact.
+        background = pixels[y:b, x:r].copy()
+        background[covered] = indices[inverse.ravel()]
+        shadow = self.band.shadow
+        shade = int(pixels[y:b, x:r][shadow][0])
+        plate = Plate(background, shade, shadow, 0)
+        return _region([(self.line, self.box, self.ink, plate)], pixels, palette, tables)
+
+
+def _substantial(line):
     text = line.text
-    # An isolated stroke cannot prove a label. Punctuation cannot turn it into one.
+    # A single ideograph needs separate evidence from its column.
+    if len(text) == 1:
+        return "\u3400" <= text <= "\u9fff" and line.letters[0].hit.shape.anchor
     if sum(has_japanese_letters(c) for c in text) < 2:
         return False
-    if sum(c.hit.shape.anchor for c in line.letters) < 2 and len(text) > 2:
-        return False
-    return all(text.count(a) == text.count(b) for a, b in ("（）", "()", "【】", "［］", "[]"))
+    return (
+        len(text) == 2
+        or sum(c.hit.shape.area >= line.size and c.variant.char.isalnum() for c in line.letters) >= 2
+    )
+
+
+def _in_column(proof, rows):
+    """A one-cell label must share a regularly spaced column with a longer label."""
+    line, (x, y, _, _), _, plate = proof
+    column = [
+        (box[1], len(other.letters))
+        for other, box, _, base in rows
+        if abs(box[0] - x) <= 2 and other.size == line.size and plate.shade == base.shade
+    ]
+    for first, middle, last in zip(column, column[1:], column[2:]):
+        pitch = middle[0] - first[0]
+        if (
+            first[0] <= y <= last[0]
+            and line.size <= pitch <= line.size * 1.5
+            and abs((last[0] - middle[0]) - pitch) <= 1
+            and max(first[1], middle[1], last[1]) > 1
+        ):
+            return True
+    return False
+
+
+def _balanced(text, *, quotes=False):
+    pairs = ("（）", "()", "【】", "［］", "[]")
+    if quotes:
+        pairs += ("「」", "『』")
+    return all(text.count(a) == text.count(b) for a, b in pairs)
 
 
 def _ink(line, box):
@@ -152,14 +210,14 @@ def _region(parts, pixels, palette, tables):
     return row
 
 
-def _prove_line(line, pixels, palette, occupied, alpha):
+def _prove_line(line, pixels, palette, occupied, alpha, pending=None):
     # Prefixes remain on the original image, outside the writable region.
-    prefix = re.match(r"(?:[◆●]+|[A-Za-zＡ-Ｚａ-ｚ]{1,6}[:：])", line.text)
+    prefix = re.match(r"(?:[◆●]+|[A-Za-zＡ-Ｚａ-ｚ]{1,6}(?:[:：]|[+＋](?=[←↑→↓])))", line.text)
     protected = 0
     if prefix:
         protected = line.letters[prefix.end() - 1].hit.right
         line = line._replace(letters=line.letters[prefix.end() :])
-    if not _whole(line):
+    if not _substantial(line):
         return
     h, w = pixels.shape
     l, top, r, end = line.box
@@ -173,11 +231,20 @@ def _prove_line(line, pixels, palette, occupied, alpha):
             break
         left += 1
     right = min(w, max(r + 1, last.origin + last.variant.advance))
-    for outline in (False, True):
+    while right > r + 1:
+        rail = pixels[max(0, top) : end, right - 1]
+        if not rail.size or np.ptp(rail) or np.any(pixels[max(0, top) : end, right - 2] == rail[0]):
+            break
+        right -= 1
+    # Prefer a fully witnessed rim over its interior, which can look like plain paper.
+    for outline in (2, 1, 0):
         if outline:
-            if l == 0 or top <= 0 or r >= w:
-                continue
-            box = l - 1, top - 1, r + 1, min(h, end)
+            box = (
+                max(protected, l - outline),
+                max(0, top - outline),
+                min(w, r + outline),
+                min(h, end + outline - 1),
+            )
         else:
             box = left, max(0, top), right, min(h, end)
         x, y, stop, bottom = box
@@ -194,6 +261,15 @@ def _prove_line(line, pixels, palette, occupied, alpha):
         plate = prove_background(pixels, box, ink, palette, outline=outline)
         if plate is not None:
             return line, box, ink, plate
+        if (
+            not outline
+            and pending is not None
+            and len(line.letters) > 1
+            and _balanced(line.text, quotes=True)
+        ):
+            band = ExposedBand.measure(pixels, palette, box, ink)
+            if band is not None:
+                pending.append(PendingField(line, box, ink, band))
 
 
 def _banner(proof, pixels, palette, tables):
@@ -219,7 +295,7 @@ def _banner(proof, pixels, palette, tables):
     return row
 
 
-def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sheet=False):
+def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sheet=False, pending=None):
     """Only this gate may turn candidate text into editable fields."""
     alpha = np.zeros(256, bool)
     if isinstance(transparency, int):
@@ -229,14 +305,17 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
     occupied = [(r["x"], r["y"], r["x"] + r["width"], r["y"] + r["height"]) for r in existing]
     proved = []
     for line in lines:
-        result = _prove_line(line, pixels, palette, occupied, alpha)
+        result = _prove_line(line, pixels, palette, occupied, alpha, pending)
         if result:
             occupied.append(result[1])
             proved.append(result)
-    if proved and (face := decoration.control_surface(pixels, palette)) is not None:
+    if (proved or pending) and (face := decoration.control_surface(pixels, palette)) is not None:
+        if pending:
+            pending.clear()
         proved = [p for p in proved if decoration.independent_value(pixels, p[1], p[3].pixels, face)]
     proved.sort(key=lambda p: (p[1][1], p[1][0]))
-    if not sheet and not existing and len(proved) == 1:
+    proved = [p for p in proved if len(p[0].letters) > 1 or _in_column(p, proved)]
+    if not sheet and not existing and len(proved) == 1 and _balanced(proved[0][0].text, quotes=True):
         banner = _banner(proved[0], pixels, palette, tables)
         if banner:
             return [banner]
@@ -245,7 +324,7 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
     regions = []
     i = 0
     while i < len(proved):
-        if i in groups and not existing:
+        if i in groups and not existing and _balanced("".join(rows[j][2] for j in groups[i])):
             group = groups[i]
             block = _region([proved[j] for j in group], pixels, palette, tables)
             if block:
@@ -254,13 +333,13 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
                 continue
         # An unmatched quotation can be the surviving half of a longer line.
         text = rows[i][2]
-        if text.count("「") == text.count("」") and text.count("『") == text.count("』"):
+        if _balanced(text, quotes=True):
             regions.append(_region([proved[i]], pixels, palette, tables))
         i += 1
     return regions
 
 
-def recognize(image, tables, *, existing=(), sheet=False):
+def recognize(image, tables, *, existing=(), sheet=False, pending=None):
     indexed = _indexed(image)
     if indexed is None:
         return
@@ -275,7 +354,17 @@ def recognize(image, tables, *, existing=(), sheet=False):
             and np.array_equal(small, pixels[1::2, 1::2])
         ):
             pixels, scale = small, 2
-    candidates = joining.lines(locate(pixels, palette))
+    candidates = list(joining.lines(locate(pixels, palette)))
+    # Cross-image evidence is limited to a whole, isolated, opaque line.
+    share = (
+        pending is not None
+        and len(candidates) == 1
+        and image.mode == "P"
+        and scale == 1
+        and "transparency" not in image.info
+        and not existing
+        and not sheet
+    )
     regions = fields(
         pixels,
         palette,
@@ -283,6 +372,7 @@ def recognize(image, tables, *, existing=(), sheet=False):
         tables,
         existing=existing,
         sheet=sheet,
+        pending=pending if share else None,
         transparency=indexed.info.get("transparency"),
     )
     if regions:
