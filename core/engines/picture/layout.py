@@ -23,91 +23,33 @@ from .bitmap import (
     _unpack_pixels,
     load_image,
 )
-from .fields import _field_alignment, _single_picture_band
 
 
-def _align_cell_fields(image, regions, image_scale=None):
-    # The residual matcher stores the source ink cell even when the editable
-    # field is wider. Measure its blank margins on the unmodified raster.
-    frames = defaultdict(list)
-    for region in regions:
-        frames[region.get("frame")].append(region)
-    changed = False
-    for frame, siblings in frames.items():
-        labels = [
-            r
-            for r in siblings
-            if r.get("clip_top") == 2
-            and "source_shadow" in r
-            and len(r["advances"]) == 1
-        ]
-        if len(labels) < 2 or all("placement" in r for r in labels):
-            continue
-        scale = image_scale or siblings[0].get("scale", 1)
-        pixels = np.asarray(image)[::scale, ::scale]
-        left, right = 0, pixels.shape[1]
-        if frame:
-            cols, _ = siblings[0]["grid"]
-            width = right // cols
-            left = ((frame - 1) % cols) * width
-            right = left + width
-        measures = []
-        for r in labels:
-            x, y, w, h = _geometry(r)
-            # Exact cells are recognized on indexed rasters with a flat base.
-            # Beside the label, every scanline must agree on the blank colour.
-            strip = pixels[y : y + h, left:right]
-            patch = strip[:, x - left : x - left + w]
-            if strip.ndim == 2:
-                colors, counts = np.unique(patch, return_counts=True)
-                blocked = (strip != colors[counts.argmax()]).any(axis=0)
-            else:
-                colors, counts = np.unique(
-                    patch.reshape(-1, patch.shape[-1]), axis=0, return_counts=True
-                )
-                blocked = (strip != colors[counts.argmax()]).any(axis=(0, 2))
-            before = np.flatnonzero(blocked[: x - left])
-            after = np.flatnonzero(blocked[x - left + w :])
-            lo = left + int(before[-1]) + 1 if before.size else left
-            hi = x + w + int(after[0]) if after.size else right
-            for other in siblings:
-                if other is r:
-                    continue
-                l, t, end, b = default_placement(other)["bounds"]
-                if t < y + h and y < b:
-                    if end <= x:
-                        lo = max(lo, (end + x + 1) // 2)
-                    elif l >= x + w:
-                        hi = min(hi, (x + w + l) // 2)
-            end = x + sum(r["advances"][0])
-            measures.append((x, x + end, end, y, lo, hi))
-        for i, r in enumerate(labels):
-            if "placement" in r:
-                continue
-            align, certain = _field_alignment(measures, i)
-            if not certain:
-                continue
-            x, mid, end, y, lo, hi = measures[i]
-            bottom = y + r["height"]
-            start, stop = lo, hi
-            if align == 0:
-                start = x
-            elif align == 2:
-                stop = end
-            elif abs(mid - lo - hi) > 2:
-                # An off-centre column of labels still shares its own centre.
-                start = max(lo, mid - hi)
-                stop = mid - start
-            r.update(
-                placement={
-                    "align": ("left", "center", "right")[align],
-                    "bounds": [start, y, stop, bottom],
-                },
-                limits=[lo, y, hi, bottom],
-                uncertain=False,
-            )
-            changed = True
-    return changed
+def _single_picture_band(a):
+    # Check the entire canvas before consulting the font. An undecodable second
+    # line still rules out the picture. Repeated side borders and horizontal
+    # background gradients have the same column transitions on clear rows.
+    h, w = a.shape[:2]
+    if h < 4 or w < 3:
+        return None
+    edges = a[:, 1:] != a[:, :-1]
+    if edges.ndim == 3:
+        edges = edges.any(axis=2)
+    signatures, counts = np.unique(
+        np.packbits(edges, axis=1), axis=0, return_counts=True
+    )
+    if counts.max() < 2:
+        return None
+    background = np.unpackbits(signatures[counts.argmax()])[: w - 1].astype(bool)
+    marks = edges != background
+    # A one- or two-pixel bevel can change at the four corners of a panel.
+    for side in (slice(0, 3), slice(-3, None)):
+        if background[side].any():
+            marks[:3, side] = marks[-3:, side] = False
+    yy, xx = np.nonzero(marks)
+    if not len(yy) or yy.max() - yy.min() >= 16:
+        return None
+    return int(yy.min()), int(yy.max()), int(xx.min()), int(xx.max())
 
 
 def graphic_path(root, filename):

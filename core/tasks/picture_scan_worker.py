@@ -26,7 +26,7 @@ def _command():
     root = Path(file_system.get_application_path())
     binary = root / "modules" / "PictureScan" / "worker" / "WindyPictureWorker.exe"
     # Old helpers contain their own recognizer and would silently use old rules.
-    if binary.is_file() and binary.with_name("dialogue-regions-v1").is_file():
+    if binary.is_file() and binary.with_name("picture-glyphs-v2").is_file():
         return [str(binary)]
     return None
 

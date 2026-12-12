@@ -11,7 +11,7 @@ from PIL import Image
 from core.engines import rm_picture_text as picture
 from core.engines import rm_small_text
 from core.engines.picture.bitmap import _pack_mask, _pack_pixels
-from core.engines.picture.joining import _cjk_paragraph_runs
+from core.engines.picture.joining import paragraphs
 
 MODULES = Path(picture.__file__).resolve().parents[2] / "modules"
 
@@ -44,17 +44,12 @@ def test_translation_rect_stays_inside_the_border(monkeypatch):
 
 
 def _match(y, text, x=1):
-    bounds = [x, y, 146, y + 16]
-    line = [(c, j * 12, 12) for j, c in enumerate(text)]
-    region = (x, y, x + len(text) * 12, 1, [line], None, np.zeros((16, 1), np.uint8), None, 0)
-    return region, None, y, y + 16, 0, {"align": "left", "bounds": bounds}, bounds, False
+    return x, y, text
 
 
 def test_paragraphs_stop_at_fields_columns_and_blank_rows():
-    canvas = np.zeros((128, 146), np.uint8)
-
     def groups(*rows):
-        return [ids for ids, _, _ in _cjk_paragraph_runs(canvas, rows, set())]
+        return list(paragraphs(rows))
 
     first = _match(0, "弗莱姆消失期间")
     second = _match(16, "闯入森林的青蛙。")
