@@ -1906,7 +1906,7 @@ def _shadow_ink_colors(a):
     changed = first != second
     pairs = first[changed].astype(np.uint16) * 256 + second[changed]
     if not len(pairs):
-        return (), ()
+        return (), (), None
     counts = np.bincount(pairs, minlength=65536).reshape(256, 256)
     top_shade = counts.max(1)
     # A small label may lose the global frequency vote to a large drawing.
@@ -1915,13 +1915,31 @@ def _shadow_ink_colors(a):
     predictable = 4 * top_shade >= 3 * counts.sum(1)
     colors = np.array([fg for fg in dict.fromkeys([*ranked[:12], *ranked[predictable[ranked]]])
                        if top_shade[fg] >= 4], dtype=np.uint8)
-    return colors, np.flatnonzero(top_shade >= 8)
+    return colors, np.flatnonzero(top_shade >= 8), counts
 
 
-def _close_set_lines(a, bearings, occupied, matches, colors):
+def _shared_shadow_inks(counts, palette, colors):
+    """Group tones only when every exposed stroke casts the same shadow."""
+    targets = counts.argmax(1)
+    shades, votes = np.unique(targets[colors], return_counts=True)
+    for shade in shades[votes >= 2]:
+        pens = np.flatnonzero((targets == shade) & (counts[:, shade] > 0))
+        # Keep independently coloured words apart. Within a ramp, the
+        # variation must be small relative to its contrast with the cast.
+        rgb = palette[pens].astype(np.int16)
+        contrast = np.abs(rgb - palette[shade]).max(1).min()
+        if 4 * np.ptp(rgb, axis=0).max() >= contrast:
+            continue
+        destinations = counts[pens].any(0)
+        destinations[pens] = destinations[shade] = False
+        if not destinations.any():
+            yield int(shade), pens
+
+
+def _close_set_lines(a, bearings, occupied, matches, colors, *, source=None):
     """Find full standard strokes where neighbouring rows occupy the cell margins."""
     h, w = a.shape
-    raster = np.pad(a, ((2, 2), (0, 0)), mode="edge")
+    raster = np.pad(a if source is None else source, ((2, 2), (0, 0)), mode="edge")
     claimed = list(occupied)
     dll = native_scan.library() if a.dtype == np.uint8 else None
     candidates = (native_scan.rows(dll.scan_close, 8, a, colors.ctypes.data, len(colors))

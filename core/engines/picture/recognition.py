@@ -802,10 +802,20 @@ class _PictureReader:
                         separate.append(item)
                 matches = separate
         anchor_colors = ()
+        ramps = {}
         if indexed is not None and h >= 12 and w >= 6:
-            close_colors, anchor_colors = field_reader._shadow_ink_colors(a)
+            close_colors, anchor_colors, transitions = field_reader._shadow_ink_colors(a)
             if len(close_colors):
                 field_reader._close_set_lines(a, bearings, occupied, matches, close_colors)
+                if self.source_indexed:
+                    for shade, pens in field_reader._shared_shadow_inks(transitions, palette, close_colors):
+                        # Merge only the foreground used for matching. Sample
+                        # colours and rebuild the original from the source.
+                        ramps[shade] = pens
+                        lookup = np.arange(256, dtype=np.uint8)
+                        lookup[pens] = pens[0]
+                        field_reader._close_set_lines(lookup[a], bearings, occupied, matches,
+                                                      lookup[pens[:1]], source=a)
         taken = occupied + [(m[0][0], m[2], m[0][2], m[3]) for m in matches]
         matches.extend(field_reader._segmented_strip_lines(a, bearings, taken))
         if indexed is not None:
@@ -820,12 +830,12 @@ class _PictureReader:
         else:
             fields = ((*m, 16) for m in editable)
         for field in fields:
-            region = self.field_region(field)
+            region = self.field_region(field, ramps)
             if region is not None:
                 regions.append(region)
         return regions
 
-    def field_region(self, field):
+    def field_region(self, field, ramps):
         a, palette = self.pixels, self.palette
         tables = self.tables
         indexed, colors = self.indexed, self.colors
@@ -863,7 +873,7 @@ class _PictureReader:
             reg = _sample_styles(local_region, local, colors[ids, :3], tables)
             reg["x"] = x
         else:
-            reg = _sample_styles(region, padded, palette, tables)
+            reg = _sample_styles(region, padded, palette, tables, ramp=ramps.get(shadow))
         if unsure:
             # Unframed dots and dashes often come from particles. Keep
             # meaningful punctuation and button symbols, even on their own.

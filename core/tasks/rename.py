@@ -28,7 +28,7 @@ def _create_input_txt(lmt_path, source_encoding):
 
     if not success or not filelist_path:
         log.error("无法生成 filelist.txt。")
-        return False, None, 0, "null"
+        return False, None, 0
 
     log.info(f"成功生成 filelist.txt: {filelist_path}")
     log.info("步骤 2.2: 处理 filelist.txt 并生成 input.txt...")
@@ -43,7 +43,6 @@ def _create_input_txt(lmt_path, source_encoding):
         # 假设 filelist.txt 的结构是 Original\n___\nOriginal\n___...
         # 或者可能是 Original\nUnicode\nOriginal\nUnicode... RPGRewriter 文档不清晰
         # 这里采用原脚本逻辑：查找 "___"，替换为 Unicode 或原名
-        is_line_after_original = False
         last_original_name = ""
         for i, line in enumerate(lines):
             if line.strip() == "___": # 如果是占位符行
@@ -184,21 +183,9 @@ def run_rename(game_path, message_queue, output_mode, source_encoding, *, works_
             message_queue.put(("done", None))
             return
 
-        # 2. 验证文件名 (RPGRewriter -V)
-        message_queue.put(("log", ("normal", "步骤 2.3: 验证文件名 (RPGRewriter -V)...")))
-        return_code_v, stdout_v, stderr_v = rpgrewriter.validate_rename_input(lmt_path)
-        if return_code_v != 0:
-            message_queue.put(("error", f"文件名验证失败。退出码: {return_code_v}"))
-            if stderr_v: message_queue.put(("log", ("error", f"RPGRewriter 错误信息: {stderr_v}")))
-            message_queue.put(("status", "重写文件名失败"))
-            message_queue.put(("done", None))
-            # 清理 input.txt? 可选
-            # file_system.safe_remove(input_txt_path)
-            return
-        message_queue.put(("log", ("normal", "文件名验证通过。")))
-
-        # 3. 重写游戏数据 (RPGRewriter -rewrite)
-        message_queue.put(("log", ("normal", "步骤 2.4: 重写游戏数据 (RPGRewriter -rewrite)...")))
+        # -rewrite -all moves resources and updates their references in one pass.
+        # Record the original identities before RPGRewriter moves any files.
+        message_queue.put(("log", ("normal", "步骤 2.3: 重写游戏数据 (RPGRewriter -rewrite)...")))
         from core.engines import rm_picture_text
 
         game = Path(game_path)

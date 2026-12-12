@@ -503,7 +503,7 @@ def _glyph_pixels(ink, line, start, width, spills, cell_height=16):
     return yy, xx
 
 
-def _sample_styles(region, a, palette, tables):
+def _sample_styles(region, a, palette, tables, *, ramp=None):
     x, top, right, nlines, lines, ink, base, shadow, font_index = region
     # An ASCII O at the end of a signed numeric bonus is a 0, not an
     # English letter. Limit this to a complete CJK attribute/value line.
@@ -534,6 +534,17 @@ def _sample_styles(region, a, palette, tables):
             if len(yy):
                 color = palette[a[top + li * 16 + yy, x + start + xx]]
                 samples.append((li, start, yy, xx, color))
+    # Sparse punctuation can match a system colour by itself even though it
+    # belongs to a gradient. Measure a verified ramp as a single font tile.
+    indices = a[top:top+len(ink), x:right][ink]
+    if ramp is not None and samples and np.ptp(indices) and np.isin(indices, ramp).all():
+        y = np.nonzero(ink)[0] % 16
+        levels = np.unique(y)
+        votes = np.bincount(y*256 + indices, minlength=16*256).reshape(16, 256)
+        tones = votes.argmax(1)
+        # Preserve horizontal colour changes when scanlines do not explain the ink.
+        if np.ptp(tones[levels]) and 4*votes.max(1).sum() >= 3*len(indices):
+            samples = [(*samples[0][:2], levels, np.zeros_like(levels), palette[tones[levels]])]
     selected, markers, custom = _sample_style_slots(samples, tables)
     active = "0"
     text = []
@@ -557,7 +568,7 @@ def _sample_styles(region, a, palette, tables):
         "spills": spills,
         "advances": [[width for _, _, width in line] for line in lines],
         "ink": _pack_mask(ink),
-        "ink_palette": _pack_pixels(a[top : top + ink.shape[0], x:right][ink]),
+        "ink_palette": _pack_pixels(indices),
         "styles": custom,
         "atlas": selected,
     }

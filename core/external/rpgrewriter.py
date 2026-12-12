@@ -126,27 +126,6 @@ def generate_filelist(lmt_path, source_encoding):
             log.error(f"未能找到生成的 filelist.txt 于: {expected_filelist_path}")
         return False, None
 
-def validate_rename_input(lmt_path):
-    """
-    调用 RPGRewriter 使用 input.txt 验证文件名 (相当于原脚本的 -V)。
-    RPGRewriter 需要 input.txt 文件存在于工作目录中。
-
-    Args:
-        lmt_path (str): 游戏 LMT 文件路径。
-
-    Returns:
-        tuple: (return_code, stdout, stderr)
-    """
-    args = ["-V"]
-    # 确保 input.txt 在 lmt_path 所在目录
-    input_txt_path = os.path.join(os.path.dirname(lmt_path), "input.txt")
-    if not os.path.exists(input_txt_path):
-         log.error(f"验证重命名前未找到 input.txt: {input_txt_path}")
-         # 返回错误码，避免执行命令
-         return -1, "", f"未找到 input.txt: {input_txt_path}"
-         
-    return run_rpgrewriter_command(lmt_path, args)
-
 def rewrite_game_data(lmt_path, rewrite_all=True, log_filename=None, *, source_encoding):
     """
     调用 RPGRewriter 重写游戏数据 (-rewrite)。
@@ -226,7 +205,7 @@ def import_text_command(lmt_path, source_encoding, target_encoding, width_table=
         tuple: (return_code, stdout, stderr)
     """
     length_mode = "2" if str(target_encoding) == "65001" else "1"
-    args = ["-import", "-readcode", str(source_encoding), "-filereadcode", str(source_encoding), "-miscreadcode", str(source_encoding), "-writecode", str(target_encoding), "-filewritecode", str(target_encoding), "-miscwritecode", str(target_encoding), "-nolimit", length_mode]
+    args = ["-import", "-keepresourcepaths", "-readcode", str(source_encoding), "-filereadcode", str(source_encoding), "-miscreadcode", str(source_encoding), "-writecode", str(target_encoding), "-filewritecode", str(target_encoding), "-miscwritecode", str(target_encoding), "-nolimit", length_mode]
     # 注意：这个命令不需要交互输入
     if width_table is not None:
         args.extend(["-widthtable", str(width_table)])
@@ -238,7 +217,7 @@ def transcode_game_data(lmt_path, source_encoding, target_encoding):
     input_path = os.path.join(os.path.dirname(lmt_path), ".windy-encoding-input.txt")
     with open(input_path, "w", encoding="utf-8") as output:
         output.write("")
-    args = ["-rewrite", "-all", "-input", ".windy-encoding-input", "-log", "null", "-nolimit", "2"]
+    args = ["-rewrite", "-all", "-keepresourcepaths", "-input", ".windy-encoding-input", "-log", "null", "-nolimit", "2"]
     for argument in ("-readcode", "-filereadcode", "-miscreadcode"):
         args.extend([argument, str(source_encoding)])
     for argument in ("-writecode", "-filewritecode", "-miscwritecode"):
