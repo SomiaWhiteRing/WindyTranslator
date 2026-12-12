@@ -255,6 +255,12 @@ def _right_aligned_rows(region, lines, glyphs, width, wrap, row_indent, use_sour
 
 
 def _protect_margin(region, x, y, width, height, allowed):
+    for dx, dy in region.get("preserved_pixels", ()):
+        px, py = region["x"] + dx - x, region["y"] + dy - y
+        if 0 <= py < height and 0 <= px < width:
+            if allowed is None:
+                allowed = np.ones((height, width), dtype=bool)
+            allowed[py, px] = False
     for row, start, stop in region.get("margin_obstacles", ()):
         left, right = max(x, start), min(x + width, stop)
         if y <= row < y + height and left < right:
@@ -265,14 +271,14 @@ def _protect_margin(region, x, y, width, height, allowed):
 
 
 def _fit_baseline_on_background(region, rows, lines, widths, glyphs, pixels, painted, bg,
-                                x, y, width, height, pitch, clip, *, transparency=None):
+                                x, y, width, height, pitch, clip, *, transparency=None, margin=2):
     """Test the actual glyph pixels when an entire neighbouring scanline isn't blank."""
     scale = region["scale"]
     frame_height = pixels.shape[0] // scale // region.get("grid", (1, 1))[1]
     frame_top = region["y"] // frame_height * frame_height
     bounds = region["placement"]["bounds"]
-    top = max(frame_top, bounds[1] - 2)
-    bottom = min(frame_top + frame_height, bounds[3] + 2)
+    top = max(frame_top, bounds[1] - margin)
+    bottom = min(frame_top + frame_height, bounds[3] + margin)
     if not top <= y < y + height <= bottom:
         return None
     allowed = np.ones((bottom - top, width), dtype=bool)
@@ -310,11 +316,6 @@ def _fit_baseline_on_background(region, rows, lines, widths, glyphs, pixels, pai
             i = min(max(0, (py - row_top) // pitch), len(insets) - 1)
             if insets[i]:
                 allowed[py-top, :max(0, region["x"] + insets[i] - x)] = False
-    for dx, dy in region.get("preserved_pixels", ()):
-        px, py = region["x"] + dx - x, region["y"] + dy - top
-        if 0 <= py < len(allowed) and 0 <= px < width:
-            allowed[py, px] = False
-
     _protect_margin(region, x, top, width, bottom-top, allowed)
     strokes_x, strokes_y = [], []
     for row, (li, start, stop, pos) in enumerate(rows):
@@ -990,12 +991,15 @@ class _RegionPainter:
                     top, bottom = self.auto_space[1], self.auto_space[3]
                     self.clip_top -= self.y - top
                     self.y, self.h = top, bottom - top
-                if lower - self.h <= upper:
+                fits = lower - self.h <= upper
+                if fits:
                     self.clip_top = min(upper, max(self.clip_top, lower - self.h))
-                elif not self.override and self.region.get("placement") and self.region.get("kind") == "fixed":
+                if (not self.override and self.region.get("placement") and self.region.get("kind") == "fixed"
+                        and (not fits or self.region.get("preserved_pixels"))):
                     fit = _fit_baseline_on_background(
                         self.region, self.rows[:self.line_count], self.target_lines, self.widths, self.glyphs, self.surface.pixels,
-                        self.surface.painted, bg, self.x, self.y, self.w, self.h, self.pitch, self.clip_top, transparency=self.surface.transparent
+                        self.surface.painted, bg, self.x, self.y, self.w, self.h, self.pitch, self.clip_top,
+                        transparency=self.surface.transparent, margin=0 if fits else 2,
                     )
                     if fit is not None:
                         self.y, self.clip_top, self.allowed_pixels = fit

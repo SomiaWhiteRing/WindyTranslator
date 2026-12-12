@@ -2072,7 +2072,7 @@ def _has_anchor_japanese(definitions):
                for ch, *_ in definitions)
 
 
-def _anchored_lines(a, bearings, occupied, matches, colors):
+def _anchored_lines(a, bearings, occupied, matches, colors, *, allow_plain=False):
     """Locate standard strokes first; verify each proposed run against its own background."""
     h, w = a.shape
     raster = np.pad(a, ((6, 6), (0, 0)), mode="edge")
@@ -2168,6 +2168,8 @@ def _anchored_lines(a, bearings, occupied, matches, colors):
                 if not re.search("[ぁ-ヺ一-鿿ｦ-ﾟ]", "".join(c for c, _, _ in line)):
                     continue
                 evidence = _anchor_background(raster, row, x, right, ink, line, fg, occupied)
+                if evidence is None and allow_plain and not matches and not occupied:
+                    evidence = _plain_anchor(a, row-4, x, right, ink, line, fg, bearings)
                 if evidence is None:
                     continue
                 base, shade, t, b = evidence
@@ -2193,6 +2195,21 @@ def _anchored_lines(a, bearings, occupied, matches, colors):
                 candidates.append((region, raster, t, b, 6, {"align": "left", "bounds": bounds},
                                    bounds.copy(), True))
     _merge_anchored_lines(matches, candidates, raster)
+
+
+def _plain_anchor(a, y, x, right, ink, line, fg, bearings):
+    """Prove an isolated word. Keep punctuated/segmented rows for the line reader."""
+    if (y < 0 or y+12 > len(a) or x < 6 or right+6 > a.shape[1] or ink[13].any()
+            or not all(ch.isalnum() for ch, _, _ in line)
+            or sum(has_japanese_letters(ch) for ch, _, _ in line) < 2):
+        return
+    band = a[y:y+12, x-6:right+6]
+    bg = band[-1, 0]
+    if (bg == fg or (y and np.any(a[y-1, x:right] == fg))
+            or not np.array_equal(band != bg, np.pad(ink[2:14], ((0, 0), (6, 6))))
+            or not bearings._decode_tracked(ink, "strokes")):
+        return
+    return np.full((16, 1), bg, a.dtype), None, y, y+12
 
 
 def _anchor_background(raster, row, x, right, ink, line, fg, occupied):

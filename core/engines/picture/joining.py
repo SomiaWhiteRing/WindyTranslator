@@ -1927,12 +1927,27 @@ def _join_cell_runs(regions, pixels, palette, tables, *, material_pair=False, ve
                 run = [second]
 
 
+def _clipped_word_edges(source, background, ink, shadows, shade):
+    """Allow neighbouring artwork at the edge of a fully explained word."""
+    if (not np.array_equal(shadows, _cast_shadow(ink)) or np.ptp(source[ink])
+            or np.any(source[shadows] != shade)):
+        return
+    active = ink | shadows
+    paper = background[active]
+    start, last = np.flatnonzero(active.any(1))[[0, -1]]
+    if np.ptp(paper) or np.any(background[start+1:last] != paper[0]):
+        return
+    return int(start), background != paper[0]
+
+
 def _merge_cell_pair(pixels, palette, tables, top, first, second, allow_distinct_fill):
     # Both erase masks must describe the same flat area, including
     # the gap between the top edges of differently clipped cells.
     bases = [zlib.decompress(bytes.fromhex(p["background"])) for p in (first, second)]
     flat = len(set(bases[0] + bases[1])) == 1
-    if not flat and not allow_distinct_fill:
+    clipped = not flat and not allow_distinct_fill
+    if clipped and (first["shadow"] is None or first["shadow"] != second["shadow"]
+                    or first["x"] + first["width"] != second["x"]):
         return False
     x = first["x"]
     y = min(first["y"], second["y"])
@@ -2018,6 +2033,15 @@ def _merge_cell_pair(pixels, palette, tables, top, first, second, allow_distinct
     cast = _shift_ink(ink)
     if np.any(shadows & ~(cast | verified_shadow)):
         return False
+    if clipped:
+        edges = _clipped_word_edges(source, background, ink, shadows, first["shadow"])
+        if edges is None:
+            return False
+        start, border = edges
+        y = top + start
+        protected = np.argwhere(border[start:bottom-top])
+        if len(protected):
+            first["preserved_pixels"] = protected[:, ::-1].tolist()
     bounds = [x, y, default_placement(second)["bounds"][2], bottom]
     if collision:
         first["atlas"] = sampled["atlas"]

@@ -372,6 +372,34 @@ def _desktop_disabled_field_suffix(gray,pixels,x,y,w,h):
     return False
 
 
+def _recessed_control(gray, pixels, x, y, w, h, white, clipped):
+    """A white text field can contain authored text. A selector also has a gray button."""
+    above = max(0, y-128)
+    band = gray[pixels[above:y+2, x:x+w-2]]
+    tops = np.flatnonzero((band[:-1] == 160).all(1) & (band[1:] == 105).all(1)) + above
+    for top in tops:
+        if top >= y-3:
+            below = gray[pixels[y+h:y+h+6, x:x+w-2]]
+            ends = np.flatnonzero((np.isin(below[:-1], (226, 227)) & (below[1:] == 255)).all(1))
+            if not len(ends):
+                continue
+            # Follow the entire rail, including the area beyond the last glyph.
+            rail = gray[pixels[top]]
+            left = np.flatnonzero(rail[:x] != 160)
+            right = np.flatnonzero(rail[x:] != 160)
+            start = int(left[-1])+3 if len(left) else 0
+            stop = x+int(right[0])-1 if len(right) else len(rail)
+            body = gray[pixels[top+2:y+h+ends[0], start:stop]]
+            return not (white and start <= x and x+w <= stop and np.isin(body, (0, 255)).all())
+        # A cropped list has a vertical rail continuing up to the header.
+        if white and clipped and h <= 14 and y-top >= 24:
+            wall = gray[pixels[top+2:y+h, max(0, x-8):x]]
+            if wall.shape[1] >= 3 and ((wall[:, :-2] == 160).all(0)
+                    & (wall[:, 1:-1] == 105).all(0) & (wall[:, 2:] == 255).all(0)).any():
+                return True
+    return False
+
+
 def _editor_dialog_fragment(r, pixels, palette):
     # Classic desktop controls have paired bevels that are independent of
     # the text. Require the chrome plus an uncertain black bitmap reading.
@@ -382,7 +410,7 @@ def _editor_dialog_fragment(r, pixels, palette):
     if not (black or disabled) or r.get("outline"):
         return False
     x, y, w, h = _geometry(r)
-    if not (x >= 3 and (12 if disabled else 20) <= w <= 140 and 10 <= h <= 16):
+    if not (x >= 3 and (12 if disabled else 20) <= w and 10 <= h <= 16):
         return False
     palette = np.asarray(palette, dtype=np.int16)
     gray = np.where((palette == palette[:, :1]).all(axis=1), palette[:,0], -1)
@@ -418,26 +446,14 @@ def _editor_dialog_fragment(r, pixels, palette):
     if not black:
         return False
 
-    # Recessed white field/list. For a cropped list, the actual dark rails
-    # continue vertically beside the candidate to the top of the field.
-    if 100*np.count_nonzero(local == 255) >= 59*local.size:
-        a = gray[pixels[max(0,y-128):y+h+8, x:x+w-2]]
-        above = max(0, y-128)
-        top = np.flatnonzero((a[:-1] == 160).all(axis=1) & (a[1:] == 105).all(axis=1)) + above
-        for yy in top[top <= y]:
-            below = gray[pixels[y+h:min(y+h+6,pixels.shape[0]), x:x+w-2]]
-            if y-3 <= yy and len(below)>1 and ((below[:-1]>=226)&(below[:-1]<=227)&(below[1:]==255)).all(axis=1).any():
-                return True
-            if h > 14 or not r.get("clip_top") or y-yy < 24:
-                continue
-            wall = gray[pixels[yy+2:y+h, max(0,x-8):x]]
-            if wall.shape[1]>=3 and ((wall[:, :-2] == 160).all(0) & (wall[:, 1:-1] == 105).all(0) & (wall[:, 2:] == 255).all(0)).any():
-                return True
-        return False
+    white = 100*np.count_nonzero(local == 255) >= 59*local.size
+    face = 100*np.count_nonzero(local == 240) >= 59*local.size
+    if (white or face) and _recessed_control(gray, pixels, x, y, w, h, white, r.get("clip_top")):
+        return True
 
     # Gray grouped option: two mirrored thin rails surround the label;
     # a nearby recessed white field confirms independent dialog chrome.
-    if w < 36 or 100*np.count_nonzero(local == 240) < 59*local.size:
+    if w < 36 or not face:
         return False
     above = max(0,y-45)
     a = gray[pixels[above:y+h+15, x:x+w]]
@@ -1227,12 +1243,14 @@ def _unclaimed_cast_fragments(entries, source):
     pixels = None
     for key, r in entries.items():
         shade = r.get("shadow")
-        if (shade is None or not r.get("uncertain") or r.get("kind") != "fixed"
+        if (shade is None or r.get("kind") != "fixed"
                 or r["scale"] != 1 or len(r["advances"]) != 1
                 or any(r.get(k) for k in ("grid", "vertical", "template_pixels", "preserved_pixels", "outline"))):
             continue
         x, y, w, h = _geometry(r)
-        if h >= 16:
+        short = len(r["advances"][0]) <= 2
+        if (h > 16 or r.get("source_cell_height", 16) != 16 or r.get("cell_confirmed")
+                or (not short and not r.get("uncertain"))):
             continue
         inks = np.unique(_unpack_pixels(r["ink_palette"]))
         if len(inks) != 1:
@@ -1242,14 +1260,19 @@ def _unclaimed_cast_fragments(entries, source):
         restored = _unpack_pixels(r["background"])
         textured = (restored.size == 16 * w
                     and np.count_nonzero(np.ptp(restored.reshape(16, w), axis=1)) >= h // 2)
-        if not textured:
+        ordinary_cast = False
+        if textured:
+            if not r.get("uncertain") or h == 16:
+                continue
+        else:
             if not r.get("source_shadow"):
                 continue
             clip = r.get("clip_top", 0)
             mask, stroke = (_unpack_mask(r[k], count=16 * w).reshape(16, w)[clip:clip+h].astype(bool)
                             for k in ("ink", "source_shadow"))
-            halo = cardinal_outline(mask)
-            if not np.array_equal(stroke, halo) or not stroke.any():
+            ordinary_cast = short and np.array_equal(stroke, _cast_shadow(mask))
+            outline = h < 16 and r.get("uncertain") and np.array_equal(stroke, cardinal_outline(mask))
+            if not stroke.any() or not (ordinary_cast or outline):
                 continue
         if pixels is None:
             image = load_image(source.read_bytes())
@@ -1272,11 +1295,19 @@ def _unclaimed_cast_fragments(entries, source):
             ink = band == inks[0]
             if not textured:
                 cols = np.flatnonzero(ink.any(0))
-                if len(cols) < step//2 or ink.any(1).sum() < h//2:
+                # Ascender and descender padding is not part of a short glyph.
+                height = mask.any(1).sum() if ordinary_cast else h
+                if len(cols) < step//2 or ink.any(1).sum() < height//2:
                     continue
                 gap = step - 1 - cols[-1] if end == x else cols[0]
                 if gap >= step//2:
                     continue
+                if ordinary_cast:
+                    # For ordinary text require a torn edge, not a neighbouring
+                    # icon, shortcut or amount separated by a blank column.
+                    cast = _cast_shadow(ink)
+                    if gap or cast.sum() < h//2 or not np.all(band[cast] == shade):
+                        continue
             else:
                 # Dithered shadows may use multiple colours, all of which
                 # must be witnessed under the already recognized ink.

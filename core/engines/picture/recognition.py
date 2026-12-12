@@ -820,7 +820,8 @@ class _PictureReader:
         matches.extend(field_reader._segmented_strip_lines(a, bearings, taken))
         if indexed is not None:
             if w >= 8 and len(anchor_colors):
-                field_reader._anchored_lines(a, bearings, occupied, matches, anchor_colors)
+                field_reader._anchored_lines(a, bearings, occupied, matches, anchor_colors,
+                                             allow_plain=self.source_indexed and not self.sheet and self.scale == 1)
             joining._bridge_lines(a, matches, bearings, occupied, palette)
         legend = field_reader._shortcut_labels(menu + matches)
         self.has_key_column = bool(legend)

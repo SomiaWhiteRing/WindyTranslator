@@ -59,6 +59,11 @@ def _proved_source_rows(a, palette, old, decode):
         return []
     r = []
     for (size, ink_color), anchors in _observed_row_inks(a, old).items():
+        # Equal ink on a different paper does not establish a continuation
+        # (e.g. a form caption beside a white text field).
+        anchors = [q for q in anchors if np.count_nonzero(
+            a[q["y"]:q["y"]+q["height"], q["x"]:q["x"]+q["width"]] == bg
+        ) * 2 >= q["width"] * q["height"]]
         if len(anchors) < 2 or len({q['y'] for q in anchors}) < 2 or ink_color == bg:
             continue
         ink = a == ink_color
