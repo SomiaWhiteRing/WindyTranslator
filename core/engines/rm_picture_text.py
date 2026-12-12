@@ -350,7 +350,8 @@ def _recover_picture_label(image, tables, bearings):
     caption = captions._flat_native_caption(pixels, palette, bearings, alpha)
     if caption is not None:
         return [caption]
-    return menus._witnessed_rail_menu_rows(pixels, palette, tables, bearings, alpha)
+    return (menus._witnessed_rail_menu_rows(pixels, palette, tables, bearings, alpha)
+            or captions._complete_solid_rows(pixels, palette, tables, bearings, [], alpha))
 
 
 def _complete_picture_edges(image, tables, bearings, regions):
@@ -415,6 +416,9 @@ def _verify_source_regions(source, tables, bearings, row_profiles, regions, *, n
     opaque = original.info.get("transparency") is None
     palette = _palette(original)
     if japanese and new and source.mode == "P":
+        if len(pixels) <= 16 and len(regions) > 1:
+            rejected = decoration._unread_strip_cells(pixels, regions)
+            regions = [r for r in regions if id(r) not in rejected]
         if len(regions) == 1 and label_reader._uncertain_digit_axis_mark(pixels, regions[0]):
             return []
         if opaque:
@@ -444,6 +448,8 @@ def _verify_source_regions(source, tables, bearings, row_profiles, regions, *, n
         recovered = captions._recover_proved_source_rows(pixels, palette, tables, row_profiles, bearings, regions)
         regions.extend(r for r in recovered if not decoration._source_layer_owns_ink(pixels, r))
         if opaque:
+            if new and any(r.get("height") == 16 and r.get("shadow") is None for r in regions):
+                regions = captions._complete_solid_rows(pixels, palette, tables, bearings, regions)
             regions.extend(captions._witnessed_packed_prose(pixels, palette, tables, row_profiles, bearings, regions))
             if new:
                 sidebar = captions._recover_exact_sidebar_rows(pixels, palette, tables, row_profiles, bearings, regions)
@@ -1016,13 +1022,21 @@ class _ProjectScan:
                         image = load_image(data)
                     regions = _recover_picture_label(image, self.tables, self.bearings)
                     scale = 1
-        if (new_picture and len(regions) == 1 and scale == 1
-                and len(COLOR.sub("", regions[0]["text"])) == 1):
+        if new_picture and len(regions) == 1 and scale == 1:
+            letter = COLOR.sub("", regions[0]["text"])
             # A single unrelated label must not trigger a second read of
             # every image referenced by the project's character banks.
-            if (_program_single_cell(image) and filename in self.runtime_character_candidates
-                    and filename in self.runtime_character_images
-                    or self.is_padded_runtime_character(path, image, regions[0])):
+            if len(letter) == 1 and _program_single_cell(image):
+                # A unit cell belongs to a counter only when the project
+                # actually references all ten matching digit files.
+                stem = actual[:-len(path.suffix)].casefold()
+                if letter in "十百千万億兆位" and stem.count(letter) == 1:
+                    digits = (stem.replace(letter, d) for d in "0123456789")
+                    if all(name in self.preferred and self.usages.get(name) for name in digits):
+                        return
+                if filename in self.runtime_character_candidates and filename in self.runtime_character_images:
+                    return
+            elif len(letter) == 1 and self.is_padded_runtime_character(path, image, regions[0]):
                 return
         if single and 12 <= size[1] <= 16 and self.siblings[_picture_family(path)] > 1:
             found = list(self.known[filename].values()) + regions
@@ -1202,6 +1216,11 @@ class _ProjectScan:
             for key, region in self.assets.items():
                 final[region["file"]][key] = region
             for filename, added in final.items():
+                if self.japanese_source and not self.known.get(filename) and not self.prior_ids.get(filename):
+                    for key in list(decoration._unclaimed_cast_fragments(added, self.originals / filename)):
+                        del self.assets[key], added[key]
+                    if not added:
+                        continue
                 if filename in self.measurements:
                     scanned, measured, kind, header = self.measurements[filename]
                     if len(scanned) == len(added) and all(old is new for old, new in zip(scanned, added.values())):

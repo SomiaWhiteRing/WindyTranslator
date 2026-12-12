@@ -18,6 +18,7 @@ from .bitmap import (
     _MS_UI_GOTHIC,
     _cast_shadow,
     _font_file,
+    _ink_runs,
     _shift_ink,
     _spaced_line,
     _tracked_path_layout,
@@ -983,7 +984,7 @@ def _separate_shortcuts(matches):
         yield from splitter.split(match)
 
 
-def _mixed_picture_lines(a, matcher, occupied, symbol_columns=()):
+def _mixed_picture_lines(a, matcher, occupied, symbol_columns=(), transparency=None):
     """Recover labels beside artwork, with two clean guard rows around the ink."""
     h, w = a.shape
     if h < 14 or w < 12:
@@ -998,6 +999,15 @@ def _mixed_picture_lines(a, matcher, occupied, symbol_columns=()):
         clean, valid, distinctive = _repeated_rows(a, period)
         if not np.any(valid & distinctive):
             continue
+        if period == 1 and isinstance(transparency, int) and not valid.all():
+            # Dense strokes can cover most of a scanline. Only bridge holes
+            # bounded on all four sides by the declared transparent index.
+            fill = clean[:, 0]
+            for start, end in _ink_runs(~valid):
+                if (start and end < h and end - start <= 2
+                        and np.all(fill[start-1:end+1] == transparency)
+                        and np.all(a[start:end, [0, -1]] == transparency)):
+                    valid[start:end] = True
         different = (a != clean) & valid[:, None]
         valid_count = np.r_[0, valid.cumsum()]
         distinct_count = np.r_[0, distinctive.cumsum()]
@@ -1157,7 +1167,7 @@ def _mixed_row_fields(matcher, occupied, padded, strip, columns, groups, clean, 
             )
 
 
-def _panel_lines(a, matcher, occupied, column_hints):
+def _panel_lines(a, matcher, occupied, column_hints, transparency=None):
     crowded = []
     fields = _picture_fields(
         a, matcher, occupied, column_hints=column_hints, crowded=crowded
@@ -1214,7 +1224,7 @@ def _panel_lines(a, matcher, occupied, column_hints):
                     "bounds": [x + offset, y, limits[2], y + 16],
                 }
         yield region, a, y, y + 16, 0, placement, limits, unsure
-    yield from _mixed_picture_lines(a, matcher, occupied, symbol_columns)
+    yield from _mixed_picture_lines(a, matcher, occupied, symbol_columns, transparency)
     # A neighbouring row can occupy the unused ascent or descent of a font
     # cell. Keep its existing rectangle and claim only the free height.
     for region, first, last in crowded:
@@ -2287,14 +2297,15 @@ def _free_matches(a, matcher, occupied, column_hints, indexed, palette):
             )
         )
     else:
-        matches.extend(_panel_lines(a, matcher, occupied, column_hints))
+        transparency = indexed.info.get("transparency") if indexed is not None else None
+        matches.extend(_panel_lines(a, matcher, occupied, column_hints, transparency))
         matches.extend(_short_strip_lines(a, matcher, occupied))
         if indexed is not None:
             matches.extend(
                 _dithered_panel_lines(
                     a,
                     palette,
-                    indexed.info.get("transparency"),
+                    transparency,
                     matcher,
                     occupied,
                 )

@@ -25,6 +25,7 @@ from .bitmap import (
     _spaced_line,
     _unpack_mask,
     _unpack_pixels,
+    load_image,
 )
 
 
@@ -1216,6 +1217,73 @@ def _clipped_artwork_fragment(region, pixels):
     return False
 
 
+def _unclaimed_cast_fragments(entries, source):
+    """Reject incomplete text only after all same-page and peer repairs."""
+    pixels = None
+    for key, r in entries.items():
+        shade = r.get("shadow")
+        if (shade is None or not r.get("uncertain") or r.get("kind") != "fixed"
+                or r["scale"] != 1 or len(r["advances"]) != 1
+                or any(r.get(k) for k in ("grid", "vertical", "template_pixels", "preserved_pixels", "outline"))):
+            continue
+        x, y, w, h = _geometry(r)
+        restored = _unpack_pixels(r["background"])
+        if h >= 16 or restored.size != 16 * w:
+            continue
+        # Flat fields and ordinary vertical gradients have independent evidence.
+        if np.count_nonzero(np.ptp(restored.reshape(16, w), axis=1)) < h // 2:
+            continue
+        inks = np.unique(_unpack_pixels(r["ink_palette"]))
+        if len(inks) != 1:
+            continue
+        if pixels is None:
+            image = load_image(source.read_bytes())
+            if image.mode != "P":
+                return
+            pixels = np.asarray(image)
+        # Dithered shadows can use more than one colour. Require the cast
+        # beside the region to use only colours witnessed under its own ink.
+        body = pixels[y:y+h, x:x+w]
+        shadow_colors = np.unique(body[_cast_shadow(body == inks[0])])
+        if shade not in shadow_colors:
+            continue
+        step = max(r["advances"][0])
+        for l, end in ((x-step, x), (x+w, x+w+step)):
+            if l < 0 or end > pixels.shape[1]:
+                continue
+            if any(q is not r and q["x"] < end and q["x"] + q["width"] > l
+                   and q["y"] < y+h and q["y"] + q["height"] > y for q in entries.values()):
+                continue
+            band = pixels[y:y+h, l:end]
+            ink = band == inks[0]
+            cast = _cast_shadow(ink)
+            if (cast.sum() >= h//2 and np.all(np.isin(band[cast], shadow_colors))
+                    and max(ink.any(0).sum(), ink.any(1).sum()) >= h//2):
+                yield key
+                break
+
+
+def _unread_strip_cells(pixels, regions):
+    """An unparsed cell in the same ink and shadow breaks a continuous strip."""
+    rejected = set()
+    ordered = sorted(regions, key=lambda r: r["x"])
+    for left, right in zip(ordered, ordered[1:]):
+        shade = left.get("shadow")
+        if shade is None or shade != right.get("shadow"):
+            continue
+        if any(r["y"] or r["height"] != len(pixels) or r.get("inline_art")
+               or r.get("kind") != "fixed" or not r.get("ink_palette") for r in (left, right)):
+            continue
+        gap = pixels[:, left["x"] + left["width"]:right["x"]]
+        if gap.shape[1] != max(left["advances"][0] + right["advances"][0]):
+            continue
+        pens = np.intersect1d(_unpack_pixels(left["ink_palette"]), _unpack_pixels(right["ink_palette"]))
+        ink = np.isin(gap, pens)
+        if ink.any(1).sum() >= len(pixels)//2 and np.array_equal(_cast_shadow(ink), gap == shade):
+            rejected.update((id(left), id(right)))
+    return rejected
+
+
 def _unbacked_clipped_label(a, palette, bearings, q):
     """Do not expose a clipped suffix of an exact line over unproved textured fill."""
     h,w = a.shape
@@ -1722,6 +1790,20 @@ def _separate_exact_labels_from_sparse_art(a,palette,bearings,regions):
 
 def _sparse_cell_illustration(pixels, bearings, regions):
     """Keep incidental matches out of a sparsely drawn, glyph-grid illustration."""
+    # On an otherwise unread page, a column of isolated glyphs interleaved
+    # with dense unrecognised lines is not a set of independent labels.
+    if len(regions) >= 4 and all(r.get("shadow") is None and r["width"] <= 36
+                                 and r.get("kind") == "fixed" and not r.get("frame") for r in regions):
+        columns = defaultdict(list)
+        for r in regions:
+            if len(COLOR.sub("", r["text"])) == 1:
+                columns[r["x"]].append(r["y"])
+        for ys in columns.values():
+            if len(ys) < 4 or len(set(np.diff(sorted(ys)))) != 1:
+                continue
+            bg = pixels[0, 0]
+            if all(y >= 12 and (pixels[y-12:y] != bg).any(0).sum() > pixels.shape[1] // 2 for y in ys):
+                return True
     if not regions or any(not q.get("uncertain") or q.get("frame") or q.get("spills")
                           or q.get("shadow") is not None or q.get("kind") != "fixed"
                           or q["height"] != 16 or not q.get("ink") for q in regions):

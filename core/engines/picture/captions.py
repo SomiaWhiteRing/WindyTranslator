@@ -1644,6 +1644,98 @@ def _monochrome_field(mask, letters, palette, tables, bg, fg, bounds, clip):
     return row
 
 
+def _solid_row(band, left, y, bg, fg, palette, tables, bearings):
+    """Require an entire native line, including its blank descent, on proved fill."""
+    ink = band == fg
+    if ink[-1].any() or not np.all(ink | (band == bg)):
+        return None
+    mask = np.pad(ink, ((2, 2), (0, 0)))
+    hit = bearings._decode_tracked(mask, "strokes")
+    if not hit:
+        return None
+    start, letters = hit
+    if sum(has_japanese_letters(ch) for ch, _, _ in letters) < 2:
+        return None
+    if "■" <= letters[0][0] <= "◿":
+        step = letters[0][2]
+        start += step
+        letters = [(ch, x-step, advance) for ch, x, advance in letters[1:]]
+    end = start + sum(c[2] for c in letters)
+    bounds = [left + start, y, left + end, y+12]
+    return _monochrome_field(mask[:, start:end], letters, palette, tables, bg, fg, bounds, 2)
+
+
+def _complete_solid_rows(a, palette, tables, bearings, regions, transparency=None):
+    """Let a whole line replace a prefix or suffix, then check its immediate neighbours."""
+    bg = int(np.bincount(a.ravel()).argmax())
+    if np.count_nonzero(a == bg) * 2 < a.size:
+        return regions
+    height = len(a)
+    if not regions:
+        # On a short framed strip the horizontal border can touch the top
+        # of the letters. Ignore only constant rails outside the text.
+        if not 12 <= height <= 24:
+            return []
+        starts = np.flatnonzero(np.ptp(a[:, 1:-1], axis=1))
+        if not starts.size or starts[0] + 12 > height:
+            return []
+        y = int(starts[0])
+        if np.ptp(a[y:y+12, [0, -1]], axis=0).any():
+            return []
+        band = a[y:y+12, 1:-1]
+        pens = np.unique(band[band != bg])
+        if len(pens) != 1 or pens[0] == transparency:
+            return []
+        row = _solid_row(band, 1, y, bg, pens[0], palette, tables, bearings)
+        return [row] if row else []
+
+    result = list(regions)
+    for (size, fg), anchors in _observed_row_inks(a, regions).items():
+        if size != 12 or fg == bg:
+            continue
+        lines = []
+        for r in anchors:
+            if r.get("shadow") is None:
+                # Font-cell matches include ascenders; tight matches start at the ink.
+                first = int(np.argmax(_unpack_mask(r["ink"], count=16*r["width"]))) // r["width"]
+                lines.append((r["y"] - r.get("clip_top", 0) + first, r))
+        rows = {y for y, _ in lines}
+        if len(rows) < 2:
+            continue
+        ink = a == fg
+        # Reclaim clipped rows first. Their old 16 px boxes can extend
+        # into adjacent 12 px lines even though the ink never overlaps.
+        neighbours = {pos + step for pos in rows for step in (-12, 12)}
+        for y in [*sorted(rows), *sorted(neighbours - rows)]:
+            if y < 1 or y + 12 > height:
+                continue
+            cols = np.flatnonzero(ink[y:y+12].any(0))
+            if len(cols) < 12:
+                continue
+            for run in np.split(cols, np.flatnonzero(np.diff(cols) > 6) + 1):
+                left, right = int(run[0]), int(run[-1]) + 1
+                if right - left < 24 or ink[y-1, left:right].any():
+                    continue
+                if not any(r["x"] < right and r["x"] + r["width"] > left
+                           and abs(pos-y) in (0, 12) for pos, r in lines):
+                    continue
+                overlap = [r for r in result if r["x"] < right and r["x"] + r["width"] > left
+                           and r["y"] < y+12 and r["y"] + r["height"] > y]
+                if overlap and (len(overlap) != 1 or (y, overlap[0]) not in lines):
+                    continue
+                row = _solid_row(a[y:y+12, left:right], left, y, bg, fg, palette, tables, bearings)
+                if not row:
+                    continue
+                if overlap:
+                    text, part = (COLOR.sub("", r["text"]) for r in (row, overlap[0]))
+                    if text == part or not (text.startswith(part) or text.endswith(part)):
+                        continue
+                    result.remove(overlap[0])
+                result.append(row)
+                lines.append((y, row))
+    return result
+
+
 def _short_pitch_monochrome_list(a, palette, tables, bearings):
     """Require one measured line pitch to explain every painted row in a column."""
     height, width = a.shape
