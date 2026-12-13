@@ -100,7 +100,9 @@ def _scanlines(pixels, box, tile, free, palette):
         # independently continue the same paper across the missing row.
         x, y, r, b = box
         visible = tile[free]
-        if not x or r == pixels.shape[1] or not visible.size or np.ptp(visible):
+        if not visible.size or np.ptp(visible):
+            return
+        if not x or r == pixels.shape[1]:
             return
         missing = ~free.any(axis=1)
         if np.all(pixels[y:b, [x - 1, r]][missing] == visible[0]):
@@ -298,14 +300,36 @@ def _backgrounds(pixels, box, ink, palette, outline):
             if np.any(tile[ink] == shade) or (edge and np.ptp(shades)):
                 continue
         free = ~(ink | shadow)
+        if not edge and shade is not None:
+            # A resampled label can displace a cast locally or duplicate
+            # one scanline. Require a single ink layer, shade and paper.
+            actual = tile == shade
+            paper = tile[~(ink | actual)]
+            if paper.size and not np.ptp(paper):
+                dy, dx = np.nonzero(actual ^ shadow)
+                supported = actual & shadow
+                if len(dy) < supported.sum():
+                    aligned = not len(dy) or not np.ptp(dx) or not np.ptp(dy)
+                    if not aligned:
+                        near = np.lib.stride_tricks.sliding_window_view(np.pad(supported, 1), (3, 3))
+                        aligned = near[actual & ~shadow].any((1, 2)).all()
+                    if aligned:
+                        yield np.full_like(tile, paper[0]), edge, actual, ()
+                        continue
         protected = ()
         base = _scanlines(pixels, box, tile, free, palette)
         if base is None:
             base, protected = _border_art(pixels, box, free)
         if base is None:
-            colors = np.unique(tile[free])
+            colors, counts = np.unique(tile[free], return_counts=True)
             if len(colors) == 2:
-                base = _two_tone(pixels, box, free, colors)
+                if (counts.min() == 1 and shadow.any() and not np.ptp(tile[shadow])
+                        and shade not in colors and not np.isin(tile[ink], colors).any()):
+                    # Leave a solitary exposed fleck on the paper. Neither its
+                    # colour nor its position is part of the measured cast.
+                    base = np.where(free, tile, colors[counts.argmax()])
+                else:
+                    base = _two_tone(pixels, box, free, colors)
             if base is None and len(colors) > 1 and not np.isin(tile[ink], colors).any():
                 repeats.append((free, edge, shadow))
         if base is not None:

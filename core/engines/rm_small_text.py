@@ -5,7 +5,7 @@ import struct
 import unicodedata
 from collections import defaultdict
 from functools import lru_cache
-from itertools import chain
+from itertools import chain, groupby, product
 from pathlib import Path
 from typing import NamedTuple
 from zipfile import ZipFile
@@ -42,6 +42,12 @@ class Hit(NamedTuple):
     left: int
     right: int
     shape: Shape
+
+
+class FontIndex(NamedTuple):
+    anchor: Automaton
+    full: dict
+    initials: dict
 
 
 def _glyphs():
@@ -84,17 +90,33 @@ def _glyphs():
             yield face, char, cell
 
 
-@lru_cache(maxsize=1)
-def font_index():
-    """Index the middle eight rows for discovery and full columns for verification."""
+def _narrow_masks(columns, height):
+    """Contract repeated columns without altering any distinct stroke."""
+    if height == 8:
+        runs = [(c, len(list(run))) for c, run in groupby(columns)]
+        counts = (range(1, n + 1) if c else (n,) for c, n in runs)
+        for widths in product(*counts):
+            if 4 <= sum(widths) < len(columns):
+                yield tuple(c for (c, _), count in zip(runs, widths) for _ in range(count))
+    elif height == 12 and len(columns) >= 7:
+        for i in range(1, len(columns)):
+            if columns[i] == columns[i - 1]:
+                yield columns[:i] + columns[i + 1:]
+
+
+def _font_shapes():
+    """Always prefer natural glyphs over compressed or overprinted alternatives."""
     shapes = defaultdict(list)
+    fallback = defaultdict(list)
+    initials = {}
+    fixed = {}
     level = {}
     for face, char, cell in _glyphs():
         if not (
             char.isalnum()
             or unicodedata.category(char).startswith("P")
             or unicodedata.category(char) == "Sc"
-            or char in "+＋－×≠=＝<>＜＞≦≧~～%％○☆★→↓↑←●◎△□◆∞♪"
+            or char in "+＋－×÷≠=＝<>＜＞≦≧~～%％○☆★→↓↑←●◎△□◆∞♪"
         ):
             continue
         h, advance = cell.shape
@@ -107,6 +129,28 @@ def font_index():
         variant = Variant(face, char, left, advance)
         if variant not in options:
             options.append(variant)
+        if has_japanese_letters(char) or char == "ー":
+            for mask in _narrow_masks(tuple(columns.tolist()), h):
+                adjusted = variant._replace(advance=advance - len(columns) + len(mask))
+                alts = fallback[h, np.asarray(mask, "<u2").tobytes()]
+                if adjusted not in alts:
+                    alts.append(adjusted)
+            if face in (2, 4) and advance == h and len(visible) >= 5:
+                # A clipped leftmost stroke may only complete a verified strip.
+                # Keep this separate from discoverable glyphs and reject ties.
+                cropped = cell.copy()
+                cropped[:, left] = 0
+                key = face, np.packbits(cropped).tobytes()
+                initials[key] = None if key in initials else (variant, int(columns[0]))
+                # Overprinting two fixed faces of the same character is
+                # unambiguous only when the full union matches the raster.
+                if face == 2:
+                    fixed[char] = cell
+                elif char in fixed:
+                    union = fixed[char] | cell
+                    span = np.flatnonzero(union.any(0))
+                    data = (1 << np.arange(h, dtype=np.uint16)) @ union[:, span[0]:span[-1]+1]
+                    fallback[h, data.astype("<u2").tobytes()].append(variant._replace(bearing=int(span[0])))
         # Synthetic bold is the same bitmap overprinted one pixel to the right.
         # Keep its original pen advance and require the complete expanded ink.
         if h == 12:
@@ -119,10 +163,20 @@ def font_index():
         if char in "ーｰ" and np.all(columns[1:] == columns[-1]):
             level[h, np.full_like(columns, columns[-1]).tobytes()] = variant
 
+    for key, variants in fallback.items():
+        if len({v.char for v in variants}) == 1:
+            shapes.setdefault(key, variants)
     for key, variant in level.items():
         # An exact glyph (e.g. a minus sign) takes precedence over a levelled stroke.
         shapes.setdefault(key, [variant])
 
+    return shapes, initials
+
+
+@lru_cache(maxsize=1)
+def font_index():
+    """Index the middle eight rows for discovery and full columns for verification."""
+    shapes, initials = _font_shapes()
     seeds = defaultdict(set)
     full = {}
     for (height, data), variants in shapes.items():
@@ -153,7 +207,7 @@ def font_index():
         anchor.add_word(key, (len(key), tuple(sorted(heights))))
     for table in (anchor, *full.values()):
         table.make_automaton()
-    return anchor, full
+    return FontIndex(anchor, full, initials)
 
 
 def _planes(pixels, palette):
@@ -170,9 +224,20 @@ def _planes(pixels, palette):
     # A gradient can cross every fixed threshold. On an indexed image,
     # isolate the ink by removing the dominant fill and shade together.
     if len(used) > 2:
-        foreground = counts > 0
-        foreground[counts.argsort()[-2:]] = False
-        planes.append(foreground)
+        order = counts.argsort()
+        for shade in order[-3:-1]:
+            foreground = counts > 0
+            foreground[[order[-1], shade]] = False
+            planes.append(foreground)
+        # Mixed UI themes may have separate casts for their title and body.
+        # A dark neutral ramp can be excluded as a whole on coloured paper.
+        if counts[order[-1]] * 2 > pixels.size and gray[order[-1]] >= 72:
+            light = (counts > 0) & (gray >= 72)
+            light[order[-1]] = False
+            planes.append(light)
+            # A warm or cool highlight can fade to a neutral grey ramp.
+            red, _, blue = palette.T
+            planes.extend((light & (red >= blue), light & (red <= blue)))
 
     # A dark pen on a dark background may have no threshold crossing.
     # Count colour transitions, irrespective of their absolute brightness.
@@ -233,16 +298,16 @@ def locate(pixels, palette):
     height, width = pixels.shape
     if height < 6 or width < 4:
         return rows
-    anchor, full = font_index()
+    index = font_index()
     # Bound transient masks for large panoramas, while retaining complete cells at seams.
     step = max(64, 512 * 1024 // width)
     for start in range(0, height, step):
         for mask in _planes(pixels[start : start + step + 12], palette):
-            for y, size, columns in _baselines(mask, anchor):
+            for y, size, columns in _baselines(mask, index.anchor):
                 if y >= step or (start and y < 0):
                     continue
                 hits = []
-                for end, shape in full[size].iter(columns):
+                for end, shape in index.full[size].iter(columns):
                     right = end + 1
                     left = right - len(shape.columns) // 2
                     if right - left < 3 and (
