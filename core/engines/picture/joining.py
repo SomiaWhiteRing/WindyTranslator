@@ -2,6 +2,7 @@
 
 import re
 from bisect import bisect_right
+from collections import defaultdict
 from typing import NamedTuple
 
 from core.engines.rm_small_text import Hit, Shape, Variant
@@ -16,11 +17,16 @@ class Letter(NamedTuple):
     def origin(self):
         return self.hit.left - self.variant.bearing
 
+    @property
+    def end(self):
+        return self.origin + self.variant.advance
+
 
 class Line(NamedTuple):
     top: int
     size: int
     letters: tuple[Letter, ...]
+    column_end: int | None = None
 
     @property
     def box(self):
@@ -77,9 +83,14 @@ def _variants(part):
     return tuple(map(Letter, part, reversed(path)))
 
 
+def spacer(x, width, face, size, char="　"):
+    space = Variant(face, char, 0, width)
+    return Letter(Hit(x, x, Shape(size, b"", (space,), 0, False)), space)
+
+
 def _words(group):
     """Resolve a one-cell gap in running text. Leave columns and controls separate."""
-    if len(group) < 2 or any(len(line.letters) < 2 for line in group):
+    if len(group) < 2 or any(len(line.letters) < 2 or line.column_end for line in group):
         return group
     text = "".join(line.text for line in group)
     if not re.search("[ぁ-ゖ]", text) or re.search(r"[:：→←↑↓◆★※【】［］\[\]]", text):
@@ -88,7 +99,7 @@ def _words(group):
     word = list(first.letters)
     for line in group[1:]:
         prev, nxt = word[-1], line.letters[0]
-        x = prev.origin + prev.variant.advance
+        x = prev.end
         if (nxt.origin - x != first.size or prev.variant.face != nxt.variant.face
                 or prev.variant.char in "。！？」』"):
             return group
@@ -98,9 +109,7 @@ def _words(group):
         sprite = first.size == 12 and pair in ("()", "（）")
         if not sprite and re.search("[()（）]", text):
             return group
-        space = Variant(prev.variant.face, "\ufffc" if sprite else "　", 0, first.size)
-        empty = Hit(x, x, Shape(first.size, b"", (space,), 0, False))
-        word.append(Letter(empty, space))
+        word.append(spacer(x, first.size, prev.variant.face, first.size, "\ufffc" if sprite else "　"))
         word.extend(line.letters)
     return [first._replace(letters=tuple(word))]
 
@@ -108,6 +117,7 @@ def _words(group):
 def lines(rows):
     """Competing projections may identify the same ink on neighbouring baselines."""
     choices = []
+    values = defaultdict(set)
     for (top, height), hits in rows.items():
         parts = [[]]
         for hit in _disjoint(hits):
@@ -124,6 +134,11 @@ def lines(rows):
             parts[-1].append(hit)
         for part in parts:
             if not any(h.shape.anchor for h in part):
+                # Numeric columns do not create fields, but their right edges
+                # identify the same column when a long label touches a price.
+                if len(part) >= 2 and all(h.shape.variants[0].char.isdecimal() for h in part[:-1]):
+                    start = part[0].left - part[0].shape.variants[0].bearing
+                    values[height, part[-1].right, part[-1].shape.columns].add((top, start))
                 continue
             score = sum(h.shape.area + height * h.shape.anchor for h in part)
             choices.append((score, Line(top, height, _variants(part))))
@@ -132,6 +147,15 @@ def lines(rows):
     baselines = {}
     for _, line in sorted(choices, key=lambda pair: (-pair[0], pair[1].box)):
         l, t, r, b = line.box
+        column = values.get((line.size, r, line.letters[-1].hit.shape.columns), ())
+        if len(column) >= 2:
+            starts = {start for _, start in column}
+            for j, c in enumerate(line.letters[1:], 1):
+                if (c.origin in starts and c.origin > line.letters[j - 1].end
+                        and re.fullmatch(r"\d+[^\d\s]?", line.text[j:])):
+                    line = line._replace(letters=line.letters[:j], column_end=c.origin)
+                    r = line.box[2]
+                    break
         if not any(
             2 * (min(r, right) - max(l, x)) >= min(r - l, right - x)
             and 2 * (min(b, bottom) - max(t, y)) >= min(b - t, bottom - y)
@@ -157,6 +181,29 @@ def lines(rows):
         else:
             bold.append(line)
     yield from bold
+
+
+def text_rows(lines):
+    """Rejoin gaps inside an isolated block, without treating tracking as spaces."""
+    by_top = defaultdict(list)
+    for line in lines:
+        by_top[line.top].extend(line.letters)
+    size = lines[0].size
+    rows = []
+    for top, letters in sorted(by_top.items()):
+        run = sorted(letters, key=lambda c: c.hit.left)
+        continuous = sum(abs(b.origin - a.end) <= 1 for a, b in zip(run, run[1:])) * 2 >= len(run)
+        word = [run[0]]
+        for prev, c in zip(run, run[1:]):
+            gap = c.origin - prev.end
+            if gap > size or c.hit.left < prev.hit.right:
+                return []
+            if (continuous and gap >= size // 3
+                    and not prev.variant.char.isspace() and not c.variant.char.isspace()):
+                word.append(spacer(prev.end, gap, c.variant.face, size, " " if gap <= size // 2 else "　"))
+            word.append(c)
+        rows.append(Line(top, size, tuple(word)))
+    return rows
 
 
 def interrupted(lines):
@@ -198,6 +245,8 @@ def _prose(rows, group):
     if len(group) < 2:
         return False
     values = [rows[i][2] for i in group]
+    if all(s.startswith(("・", "･")) for s in values):
+        return False
     if (
         values[0].startswith(("（", "("))
         and not values[0].endswith(("）", ")"))

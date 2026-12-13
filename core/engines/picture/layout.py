@@ -18,9 +18,9 @@ from .bitmap import (
     _geometry,
     _indexed,
     _palette,
+    _source_paper,
     _styled_lines,
     _unpack_mask,
-    _unpack_pixels,
     load_image,
 )
 
@@ -133,14 +133,8 @@ def _verify_file_spaces(siblings, read_image, image_scale=None):
                 end = min(end, l)
             elif r > right:
                 end = right
-        pitch = region.get("row_pitch", 16)
-        clip = region.get("clip_top", 0)
-        tiles = _unpack_pixels(region["background"]).reshape(len(region["advances"]), 16, -1)
-        if pitch > 16 or tiles.shape[2] not in (1, w):
-            continue
-        background = np.concatenate([tile[clip:clip+pitch] for tile in tiles[:-1]]
-                                    + [tiles[-1, clip:]])[:h]
-        if len(background) != h:
+        background = _source_paper(region)
+        if len(background) != h or background.shape[1] not in (1, w):
             continue
         if indexed is None:
             palette = np.unique(raster[y*scale:bottom*scale, x*scale:right*scale])
@@ -481,6 +475,9 @@ def _single_picture_type(image, r, scale):
     a = np.asarray(image)[::scale, ::scale]
     h, w = a.shape[:2]
     x, y = r["x"], r["y"]
+    if r.get("placement", {}).get("align") == "center" and h > 32 and x * 2 + r["width"] == w:
+        if all(np.all(strip == a[0, 0]) for strip in (a[:y], a[y+r["height"]:], a[:, :x], a[:, w-x:])):
+            return "dialogue"
     if (
         w <= 320
         and h in (80, 240)

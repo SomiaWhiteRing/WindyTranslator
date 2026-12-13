@@ -22,6 +22,7 @@ from .bitmap import (
     _glyph_pixels,
     _indexed,
     _plain_lines,
+    _source_paper,
     _styled_lines,
     _unpack_mask,
     _unpack_pixels,
@@ -147,22 +148,27 @@ def _upscale_picture_glyph(glyph, scale, baseline):
 
 
 def _source_inline_glyphs(region, canvas, normal):
-    art=region.get("inline_art")
+    art = region.get("inline_art")
     if not art:
-        return normal,{}
-    x,y=region["x"],region["y"]
-    height = min(16, region["height"])
-    background = _unpack_pixels(region["background"]).reshape(16, -1)[:height]
-    glyphs=dict(normal)
-    sprites={}
-    for n,(start,width) in enumerate(art):
-        ch=chr(0xE000+n)
-        raw = canvas[y:y+height, x+start:x+start+width]
+        return normal, {}
+    x, y = region["x"], region["y"]
+    background = _source_paper(region)
+    glyphs = dict(normal)
+    sprites = {}
+    for n, (start, width, *source_row) in enumerate(art):
+        ch = chr(0xE000+n)
+        row = source_row[0] if source_row else 0
+        pitch = region.get("row_pitch", 16)
+        offset = region["source_baselines"][row] if "source_baselines" in region else row * pitch
+        height = min(pitch, region["height"] - offset)
+        raw = canvas[y+offset:y+offset+height, x+start:x+start+width]
         if raw.shape != (height, width):
             raise PictureLayoutError(region,1,0,"原图图案超出范围")
-        sprites[ch]=raw
-        backing=background if background.shape[1]==1 else background[:,start:start+width]
-        bits=np.where(raw!=backing,49,48).astype(np.uint8).tobytes().decode("ascii")
+        sprites[ch] = raw
+        backing = background[offset:offset+height]
+        if backing.shape[1] != 1:
+            backing = backing[:, start:start+width]
+        bits = np.where(raw != backing, 49, 48).astype(np.uint8).tobytes().decode("ascii")
         glyphs[glyph_key(region,ch)] = (width, 0, -2, width, height, bits)
     return glyphs,sprites
 
@@ -217,7 +223,7 @@ def _resize_strip(canvas, r, width):
     return np.concatenate((clean[:, :x], mid, clean[:, x + w :]), axis=1)
 
 
-def _right_aligned_rows(region, lines, glyphs, width, wrap, row_indent, use_source_edge):
+def _aligned_rows(region, lines, glyphs, width, wrap, row_indent, use_source_edge, center):
     """Wrap and position using the same visible extents, including explicit blanks."""
     margins = []
     if use_source_edge:
@@ -259,7 +265,10 @@ def _right_aligned_rows(region, lines, glyphs, width, wrap, row_indent, use_sour
                 left, right, tail = next_left, next_right, next_tail
                 pen += glyph[0]
                 stop += 1
-            rows.append((li, start, stop, anchor - right - tail))
+            pos = anchor - right - tail
+            if center:
+                pos = (pos - (left or 0) + row_indent(i)) // 2
+            rows.append((li, start, stop, pos))
             if stop == len(line):
                 break
             start = stop
@@ -855,20 +864,7 @@ class _RegionPainter:
         self.source_width = self.w
 
     def _restore_background(self):
-        bg = _unpack_pixels(self.region["background"]).reshape(self.line_count * 16, -1)
-        if self.source_baselines:
-            bg = _unpack_pixels(self.region["source_background"]).reshape(self.h, -1)
-        elif self.pitch != 16:
-            bg = np.concatenate(
-                [
-                    bg[i * 16 + self.clip_top : i * 16 + self.clip_top + self.pitch]
-                    for i in range(self.line_count - 1)
-                ]
-                + [bg[(self.line_count - 1) * 16 + self.clip_top :]]
-            )
-            bg = bg[:self.h]
-        else:
-            bg = bg[self.clip_top : self.clip_top + self.h]
+        bg = _source_paper(self.region)
         left, right = self.x, self.x + self.w
         if "limits" in self.region:
             left = max(left, self.region["limits"][0])
@@ -902,8 +898,10 @@ class _RegionPainter:
             # Preserve the alignment anchor when exposing the verified side margins.
             self.x, right = self.auto_space[0], self.auto_space[2]
             self.w = right - self.x
+        self.centered = (self.placement and not self.override and not self.same_letters
+                         and self.region.get("placement", {}).get("align") == "center")
         self.visible_width = not self.surface.can_fit and not self.same_letters and (
-            self.placement is None or self.placement["align"] in ("left", "right")
+            self.placement is None or self.placement["align"] in ("left", "right") or self.centered
         )
 
     def _wrap(self):
@@ -920,9 +918,9 @@ class _RegionPainter:
         self.right_aligned = self.placement and self.placement["align"] == "right" and not self.same_letters
         self.rows = []
         desired = shadow_end = 0
-        if self.right_aligned:
-            self.rows = _right_aligned_rows(self.region, self.target_lines, self.glyphs, self.w, wrap, row_indent,
-                                       use_source_edge=not self.override)
+        if self.right_aligned or self.centered:
+            self.rows = _aligned_rows(self.region, self.target_lines, self.glyphs, self.w, wrap, row_indent,
+                                      use_source_edge=self.right_aligned and not self.override, center=self.centered)
         else:
             for li, line in enumerate(self.target_lines):
                 start = 0
@@ -984,7 +982,7 @@ class _RegionPainter:
                 self.surface.problems.append((self.region, li + 1, col, str(error)))
             self.w = min(max(desired, shadow_end), limit)
             self.surface.canvas = _resize_strip(self.surface.canvas, self.region, self.w)
-        if self.placement and not self.right_aligned and self.placement["align"] != "left":
+        if self.placement and not (self.right_aligned or self.centered) and self.placement["align"] != "left":
             for i, (li, start, stop, indent) in enumerate(self.rows):
                 spare = max(0, self.w - sum(self.widths[li][start:stop]) - indent)
                 self.rows[i] = li, start, stop, indent + (spare // 2 if self.placement["align"] == "center" else spare)

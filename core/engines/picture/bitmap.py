@@ -37,6 +37,19 @@ def _unpack_pixels(encoded):
     return np.frombuffer(zlib.decompress(bytes.fromhex(encoded)), np.uint8)
 
 
+def _source_paper(region):
+    """Convert stored 16-row line cells back into the physical source rectangle."""
+    height = region["height"]
+    if region.get("source_baselines"):
+        return _unpack_pixels(region["source_background"]).reshape(height, -1)
+    pitch = region.get("row_pitch", 16)
+    clip = region.get("clip_top", 0)
+    data = _unpack_pixels(region["background"]).reshape(len(region["advances"]), 16, -1)
+    if pitch == 16:
+        return data.reshape(-1, data.shape[-1])[clip:clip+height]
+    return np.concatenate([tile[clip:clip+pitch] for tile in data[:-1]] + [data[-1, clip:]])[:height]
+
+
 def _unpack_mask(encoded, *, count=None):
     return np.unpackbits(_unpack_pixels(encoded), count=count)
 
