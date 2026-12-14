@@ -126,6 +126,10 @@ def _system_name(game, encoding):
 
 
 class _SystemTables(list):
+    def __init__(self):
+        super().__init__()
+        self.windows = {}
+
     @cached_property
     def packed(self):
         return np.ascontiguousarray(self, dtype=np.uint8)
@@ -170,6 +174,10 @@ def system_tables(game, encoding="932"):
         if system.width < 160 or system.height < 80:
             continue
         rgb = np.array(system.convert("RGB"))
+        # The top-left tile is the System window paper. Several sets can
+        # share the text colours while using different window backgrounds.
+        window = rgb[:32, :32].copy()
+        tables.windows[window.tobytes()] = window
         atlas = rgb[48:80, :160]
         for version in (atlas, _rgb565(atlas)):
             tiles = (
@@ -209,7 +217,10 @@ def _sample_style_slots(samples, tables):
             rgb = np.concatenate([colors for _, _, _, _, colors in samples])
             offsets = np.array([0, *(len(yy) for _, _, yy, _, _ in samples)], np.int32).cumsum(dtype=np.int32)
             votes = np.empty(len(samples), np.int32)
-            selected = native_scan.library().scan_styles(tables.packed.ctypes.data, len(tables),
+            # Keep the array alive through the native call even when two
+            # workers populate the cached property at the same time.
+            packed = tables.packed
+            selected = native_scan.library().scan_styles(packed.ctypes.data, len(packed),
                         coords.ctypes.data, rgb.ctypes.data, offsets.ctypes.data, len(samples), votes.ctypes.data)
             if selected < 0:
                 raise MemoryError()

@@ -104,6 +104,28 @@ def _narrow_masks(columns, height):
                 yield columns[:i] + columns[i + 1:]
 
 
+def _imprint(cell):
+    """One complete drawing pass. Keep the shadow distinguishable from the pen."""
+    layer = np.zeros_like(cell)
+    layer[1:, 1:] = cell[:-1, :-1] * 2
+    layer[cell != 0] = 1
+    return layer
+
+
+def _crossbars(cell, left, right):
+    """Move one horizontal stroke within an otherwise constant vertical stem."""
+    h = len(cell)
+    rows = (cell @ (1 << np.arange(h))).tolist()
+    for y in range(2, h - 2):
+        stem = rows[y-1]
+        if (stem and rows[y-2] == stem == rows[y+1] == rows[y+2]
+                and rows[y] & stem == stem and rows[y].bit_count() >= h // 2):
+            for step in (-1, 1):
+                moved = cell[:, left:right].copy()
+                moved[[y, y+step]] = moved[[y+step, y]]
+                yield ((1 << np.arange(h, dtype=np.uint16)) @ moved).astype("<u2").tobytes()
+
+
 def _font_shapes():
     """Always prefer natural glyphs over compressed or overprinted alternatives."""
     shapes = defaultdict(list)
@@ -129,6 +151,10 @@ def _font_shapes():
         variant = Variant(face, char, left, advance)
         if variant not in options:
             options.append(variant)
+        # Proportional Latin letters and numeric suffixes may sit a row
+        # below the kana. Fixed headings keep their own baseline.
+        if h == 12 and (char.isdecimal() or face == 3 and char.isascii() and char.isalpha()) and not cell[-1].any():
+            fallback[h, (columns << 1).tobytes()].append(variant)
         if has_japanese_letters(char) or char == "ー":
             for mask in _narrow_masks(tuple(columns.tolist()), h):
                 adjusted = variant._replace(advance=advance - len(columns) + len(mask))
@@ -136,17 +162,23 @@ def _font_shapes():
                 if adjusted not in alts:
                     alts.append(adjusted)
             if face in (2, 4) and advance == h and len(visible) >= 5:
-                # A clipped leftmost stroke may only complete a verified strip.
-                # Keep this separate from discoverable glyphs and reject ties.
-                cropped = cell.copy()
-                cropped[:, left] = 0
-                key = face, np.packbits(cropped).tobytes()
-                initials[key] = None if key in initials else (variant, int(columns[0]))
-                # Overprinting two fixed faces of the same character is
-                # unambiguous only when the full union matches the raster.
+                # A cropped or overprinted initial can only complete a
+                # measured strip. Its entire cast is part of the lookup.
+                layer = _imprint(cell)
+                cropped = layer.copy()
+                cropped[cell[:, left] != 0, left] = 0
+                key = face, cropped.tobytes()
+                initials[key] = None if key in initials else char
                 if face == 2:
                     fixed[char] = cell
+                    for data in _crossbars(cell, left, visible[-1]+1):
+                        fallback[h, data].append(variant)
                 elif char in fixed:
+                    # At a cropped left edge a second pass starts one
+                    # pixel earlier and can cover both ink and shadow.
+                    upper = _imprint(fixed[char])[:, 1:]
+                    key = 2, np.where(upper, upper, layer[:, :-1]).tobytes()
+                    initials[key] = None if key in initials else char
                     union = fixed[char] | cell
                     span = np.flatnonzero(union.any(0))
                     data = (1 << np.arange(h, dtype=np.uint16)) @ union[:, span[0]:span[-1]+1]

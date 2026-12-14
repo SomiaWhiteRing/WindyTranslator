@@ -99,8 +99,10 @@ def _verify_file_spaces(siblings, read_image, image_scale=None):
         region.pop("margin_obstacles", None)
         x, y, w, h = _geometry(region)
         right, bottom = x + w, y + h
+        placement = default_placement(region)["bounds"]
+        # The source rectangle may own one extra row of verified shadow.
         if (region.get("kind") != "fixed" or "placement" not in region
-                or box != [x, y, right, bottom] or region["placement"]["bounds"] != box
+                or box != [x, y, right, bottom] or placement not in (box, [x, y, right, bottom-1])
                 or region.get("cell_review") or region.get("sample_phase")):
             continue
         if image is None:
@@ -209,7 +211,7 @@ def _verify_file_spaces(siblings, read_image, image_scale=None):
                     base = row + 1
         if obstacles:
             region["margin_obstacles"] = obstacles
-        if [left, top, end, base] != box:
+        if [left, top, end, base] != placement:
             region["text_space"] = [left, top, end, base]
 
 

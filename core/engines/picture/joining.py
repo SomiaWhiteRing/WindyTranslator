@@ -233,6 +233,19 @@ def _words(group):
     """Resolve a one-cell gap in running text. Leave columns and controls separate."""
     if len(group) < 2 or any(len(line.letters) < 2 or line.column_end for line in group):
         return group
+    if len(group) == 2 and group[0].text[:2] == group[1].text[:2]:
+        # Two matching phrases can have separate pictograms in equal
+        # slots wider than a glyph. The raster proof must verify both.
+        first, second = group
+        width = second.letters[0].origin - first.letters[-1].end
+        x = first.letters[0].origin - width
+        if first.size < width <= first.size * 1.5 and x >= 0:
+            face = first.letters[0].variant.face
+            letters = (
+                spacer(x, width, face, first.size, "\ufffc"), *first.letters,
+                spacer(first.letters[-1].end, width, face, first.size, "\ufffc"), *second.letters,
+            )
+            return [first._replace(letters=letters)]
     text = "".join(line.text for line in group)
     if re.search(r"\d[％%]?[）)]?$", group[0].text) and re.search(r"[:：+＋－-]", group[1].text):
         return text_rows(group) or group
@@ -257,6 +270,29 @@ def _words(group):
     return [first._replace(letters=tuple(word))]
 
 
+def _counter_labels(parts, top, size):
+    """Separate fixed captions from blank numeric slots and their punctuation."""
+    if len(parts) < 2 or not (
+        any(v.char in "%％】" for v in parts[-1][-1].shape.variants)
+        or any(v.char == "×" for v in parts[0][0].shape.variants)
+    ):
+        return
+    runs = [_variants(part) for part in parts]
+    words = ["".join(c.variant.char for c in run) for run in runs]
+    if (words[0] == "×" and len(words) == 2 and re.fullmatch("[一-鿿]", words[1])
+            or words[-1] in ("%", "％") and all(re.fullmatch("[%％]?[一-鿿]", w) for w in words[:-1])):
+        # The percent sign of the preceding value can touch the next label.
+        groups = [(run[-1],) for run in runs if run[-1].hit.shape.anchor]
+    elif (words[0].count("【") == 1 and not words[0].startswith("【")
+          and re.fullmatch(r"[A-Za-z/＋+％%]*[＋+％%]】", "".join(words[1:]))):
+        cut = words[0].index("【")
+        groups = [runs[0][:cut], runs[0][cut+1:]]
+    else:
+        return
+    return [Line(top, size, part, part[-1].end, part[0].origin) for part in groups
+            if any(c.hit.shape.anchor for c in part)]
+
+
 def lines(rows):
     """Competing projections may identify the same ink on neighbouring baselines."""
     choices = []
@@ -276,6 +312,12 @@ def lines(rows):
                 if gap > height // 2:
                     parts.append([])
             parts[-1].append(hit)
+        counters = _counter_labels(parts, top, height)
+        if counters:
+            for line in counters:
+                score = sum(c.hit.shape.area + height * c.hit.shape.anchor for c in line.letters)
+                choices.append((score, line))
+            continue
         for i, part in enumerate(parts):
             if not any(h.shape.anchor for h in part):
                 # A coloured value can sit a pixel above a row of headings.
@@ -305,9 +347,14 @@ def lines(rows):
         if len(column) >= 2:
             starts = {start for _, start in column}
             for j, c in enumerate(line.letters[1:], 1):
-                if (c.origin in starts and c.origin > line.letters[j - 1].end
-                        and re.fullmatch(r"\d+[^\d\s]?", line.text[j:])):
-                    line = line._replace(letters=line.letters[:j], column_end=c.origin)
+                previous = line.letters[j-1]
+                if c.hit.left <= previous.hit.right or not re.fullmatch(r"\d+[^\d\s]?", line.text[j:]):
+                    continue
+                # A longer right-aligned price can begin earlier than
+                # every other row while still sharing their digit columns.
+                spaced = c.origin > previous.end or c.origin == min(starts) and c.hit.left > previous.hit.right + 1
+                if spaced and any(d.origin in starts for d in line.letters[j:] if d.variant.char.isdecimal()):
+                    line = line._replace(letters=line.letters[:j], column_end=max(c.origin, previous.hit.right + 1))
                     r = line.box[2]
                     break
         if not any(

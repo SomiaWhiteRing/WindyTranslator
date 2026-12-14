@@ -34,20 +34,11 @@ class PendingField(NamedTuple):
         pixels = np.asarray(image)
         palette = _palette(image)
         x, y, r, b = self.box
-        colors = np.unique(pixels[y:b][self.band.visible])
-        lookup = {bytes(palette[k]): int(k) for k in colors}
-        covered = ~self.band.visible[:, x:r]
-        values, inverse = np.unique(paper[:, x:r][covered], axis=0, return_inverse=True)
-        if any(bytes(v) not in lookup for v in values):
-            return
-        indices = np.array([lookup[bytes(v)] for v in values], np.uint8)
-        # Two indices may have the same RGB value. Keep exposed indices intact.
-        background = pixels[y:b, x:r].copy()
-        background[covered] = indices[inverse.ravel()]
-        shadow = self.band.shadow
-        shade = int(pixels[y:b, x:r][shadow][0])
-        plate = Plate(background, shade, shadow, 0)
-        return _region([(self.line, self.box, self.ink, plate)], pixels, palette, tables)
+        visible = self.band.visible
+        plate = Plate.from_rgb(pixels[y:b, x:r], palette, pixels[y:b][visible], ~visible[:, x:r],
+                               paper[:, x:r], self.band.shadow)
+        if plate is not None:
+            return _region([(self.line, self.box, self.ink, plate)], pixels, palette, tables)
 
 
 def _substantial(line):
@@ -89,6 +80,25 @@ def _in_column(proof, rows):
     return False
 
 
+def _vertical_runs(proofs, pixels):
+    """Touching square cells with common paper and cast form one vertical label."""
+    ends = {}
+    for proof in proofs:
+        line, (x, y, right, bottom), _, plate = proof
+        if (len(line.letters) != 1 or line.column_end or plate.shade is None or plate.protected or plate.outline
+                or right - x != line.size or bottom - y != line.size or np.ptp(plate.pixels)):
+            continue
+        paper = plate.pixels[0, 0]
+        if (x and np.any(pixels[y:bottom, x-1] != paper)
+                or right < pixels.shape[1] and np.any(pixels[y:bottom, right] != paper)):
+            continue
+        key = x, right, paper, plate.shade
+        run = ends.pop((key, y), [])
+        run.append(proof)
+        ends[key, bottom] = run
+    return {p[1]: run for run in ends.values() if len(run) > 1 for p in run}
+
+
 def _short_label(proof, rows, pixels):
     """One exact cell needs a label boundary or the support of a column."""
     line, (x, y, r, b), ink, plate = proof
@@ -106,6 +116,11 @@ def _short_label(proof, rows, pixels):
         return True
     if len(line.letters) > 1:
         return _icon_edge(pixels[y:b], x, line.size, ink, r)
+    # A unit in the next row may be centred on a half-cell offset.
+    if any(other.column_start and other.column_end and len(other.letters) == 1
+           and other.size == line.size and abs(box[1] - y) == 16 and abs(box[0] - x) <= line.size // 2
+           for other, box, _, _ in rows):
+        return True
     # An isolated value between two full-height rails must be the only ink
     # in its slot. Two unrelated single characters on a template do not count.
     band = pixels[y:b]
@@ -188,6 +203,11 @@ def _complete(proof, pixels):
     line, (x, y, right, bottom), _, plate = proof
     if _balanced(line.text, quotes=True):
         return True
+    # A cropped right edge can omit the closing bracket of a note.
+    # Keep the literal source only when the last cell itself is clipped.
+    if (right == pixels.shape[1] and line.letters[-1].end > right
+            and "[" in line.text and _balanced(line.text + "]", quotes=True)):
+        return True
     # A speaker can use an opening quote alone as a speech marker. Only
     # accept this reading if the continuation area is demonstrably empty.
     if not line.text.startswith("「") or not _balanced(line.text[1:], quotes=True):
@@ -265,6 +285,13 @@ def _icon_edge(band, x, size, ink, right):
     if not shades.size or np.ptp(shades):
         return False
     pen = tile[ink]
+    # An adjacent drawing may share highlights with the lettering. Its
+    # other colours must run right up to the edge of the first cell.
+    neighbour = band[:, x-size:x]
+    foreign = ~np.isin(neighbour, np.unique(tile))
+    if (foreign[:, -1].any() and np.unique(neighbour[foreign]).size > 2
+            and np.array_equal(tile == shades[0], cast) and shades[0] != bg):
+        return True
     for end in range(x, max(size - 1, x - 3), -1):
         if end < x and np.any(band[:, end] != bg):
             break
@@ -287,13 +314,24 @@ def _icon_edge(band, x, size, ink, right):
 
 def _include_sprites(tile, ink, cells):
     """An inline cell must be distinct from the text on otherwise solid paper."""
+    pen = np.unique(tile[ink])
+    if len(pen) == 1:
+        # Repeated inline pictograms may share both ink and cast with
+        # the caption. Verify every pixel of that same two-layer drawing.
+        body = tile == pen[0]
+        cast = _cast_shadow(body)
+        paper = tile[~(body | cast)]
+        if (cast.any() and paper.size and not np.ptp(paper) and not np.ptp(tile[cast])
+                and paper[0] != tile[cast][0] and all(body[:, x:x+w].any() for x, w in cells)):
+            for x, width in cells:
+                ink[:, x:x+width] = body[:, x:x+width]
+            return True
     free = ~ink
     for x, width in cells:
         free[:, x:x + width] = False
     paper = np.unique(tile[free])
     if len(paper) != 1:
         return False
-    pen = np.unique(tile[ink])
     for x, width in cells:
         patch = tile[:, x:x + width]
         if not (patch == paper[0]).any() or np.isin(patch[patch != paper[0]], pen).all():
@@ -380,6 +418,22 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
             start += step
         lines.append("".join(text))
 
+    # A verified trailing cast extends the erasure, not the pen's
+    # placement. Otherwise one extra row lowers the translated baseline.
+    placement = [x, y, right, bottom]
+    tail = height - baselines[-1]
+    last = (len(parts) - 1) * 16 + tail
+    if (first.shade is not None and not first.outline and bottom < len(pixels)
+            and tail < pitch and ink[last-1, :-1].any()
+            and not np.ptp(base[-1]) and base[-1, 0] != first.shade):
+        cast = np.r_[False, ink[last-1, :-1]]
+        if np.array_equal(pixels[bottom, x:right], np.where(cast, first.shade, base[-1])):
+            shadow[last] = cast
+            base = np.vstack((base, base[-1]))
+            bottom += 1
+            height += 1
+            source = pixels[y:bottom, x:right]
+
     bounds = [x, y, right, bottom]
     indices = np.minimum(np.add.outer(baselines, np.arange(16)).ravel(), height - 1)
     row = {
@@ -398,7 +452,7 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
         "background": _pack_pixels(base[indices]),
         "shadow": first.shade,
         "limits": bounds,
-        "placement": {"align": align, "bounds": bounds.copy()},
+        "placement": {"align": align, "bounds": placement},
     }
     if pitch != 16:
         row["row_pitch"] = pitch
@@ -430,43 +484,43 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
 
 
 def _clipped_initial(line, pixels, alpha):
-    """A cut first column must still predict the exact cast of the entire label."""
+    """Recognise an incomplete first cell only with its original shadow intact."""
     size = line.size
-    start = line.letters[0].origin - size
+    offset = line.letters[0].origin - size
     face = line.letters[0].variant.face
-    if (line.top or len(pixels) != size or start < size or face not in (2, 4)
+    if (line.top or len(pixels) != size or (offset < size and offset != -1) or face not in (2, 4)
             or len(line.letters) < 2 or line.letters[-1].end > pixels.shape[1]
-            or any(c.origin != start + i * size or c.variant.face != face or c.variant.advance != size
+            or any(c.origin != offset + i * size or c.variant.face != face or c.variant.advance != size
                    for i, c in enumerate(line.letters, 1))):
         return
+    start = max(0, offset)
+    width = line.letters[0].origin - start
     box = start, 0, line.letters[-1].end, size
     tile = pixels[:, start:box[2]]
-    if np.ptp(tile[:, 0]):
-        return
     ink = _ink(line, box)
-    paper = tile[0, 0]
-    shades = tile[_cast_shadow(ink)]
-    if not shades.size or np.ptp(shades) or shades[0] == paper:
-        return
-    first = tile[:, :size]
-    mask = (first != paper) & (first != shades[0])
-    match = font_index().initials.get((face, np.packbits(mask).tobytes()))
-    if not match or not np.isin(first[mask], tile[ink]).all():
-        return
-    variant, stroke = match
-    ink[:, :size] = mask
-    ink[:, variant.bearing] = stroke >> np.arange(size) & 1
     shadow = _cast_shadow(ink)
-    ink[:, variant.bearing] = False
-    if (not np.array_equal(shadow, tile == shades[0]) or not np.array_equal(ink | shadow, tile != paper)
-            or alpha[tile[ink]].any()):
+    shades = tile[shadow]
+    visible = ~(ink | shadow)
+    visible[:, :width] = False
+    paper = tile[visible]
+    if not paper.size or np.ptp(paper) or not shades.size or np.ptp(shades) or shades[0] == paper[0]:
         return
-    prefix = joining.spacer(start, size, face, size, variant.char)
+    first = tile[:, :width]
+    mask = (first != paper[0]) & (first != shades[0])
+    shadow[:, :width] = first == shades[0]
+    key = face, (mask.astype(np.uint8) + shadow[:, :width].astype(np.uint8) * 2).tobytes()
+    char = font_index().initials.get(key)
+    if not char or not np.isin(first[mask], tile[ink]).all():
+        return
+    ink[:, :width] = mask
+    if np.isin(tile[ink], (paper[0], shades[0])).any() or alpha[tile[ink]].any():
+        return
+    prefix = joining.spacer(start, width, face, size, char)
     return (line._replace(letters=(prefix, *line.letters)), box, ink,
-            Plate(np.full_like(tile, paper), int(shades[0]), shadow, 0))
+            Plate(np.full_like(tile, paper[0]), int(shades[0]), shadow, 0))
 
 
-def _prove_line(line, pixels, palette, occupied, alpha, pending=None):
+def _prove_line(line, pixels, palette, occupied, alpha, pending=None, tables=()):
     # Prefixes remain on the original image, outside the writable region.
     prefix = re.match(r"(?:[◆●]+|[A-Za-zＡ-Ｚａ-ｚ]{1,6}(?:[:：](?!\d)|[+＋](?=[←↑→↓])))", line.text)
     protected = max(0, line.column_start)
@@ -535,7 +589,7 @@ def _prove_line(line, pixels, palette, occupied, alpha, pending=None):
             continue
         if cells and (len(tile) != line.size or not _include_sprites(tile, ink, cells)):
             return
-        plate = prove_background(pixels, box, ink, palette, outline=outline)
+        plate = prove_background(pixels, box, ink, palette, outline=outline, tables=tables)
         if plate is not None:
             return line, box, ink, plate
         if (
@@ -708,7 +762,7 @@ def _block_fields(candidates, pixels, palette, tables, alpha):
     if align == "center":
         parts = _caption(lines, pixels, alpha)
     else:
-        parts = [_prove_line(line, pixels, palette, (), alpha) for line in lines]
+        parts = [_prove_line(line, pixels, palette, (), alpha, tables=tables) for line in lines]
     if not parts or not all(parts):
         return []
     region = _region(parts, pixels, palette, tables, align=align, pitch=pitch)
@@ -739,7 +793,7 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
         if len(lines) == 1 and not existing and not sheet:
             result = _clipped_initial(line, pixels, alpha)
         if not result:
-            result = _prove_line(line, pixels, palette, occupied, alpha, pending)
+            result = _prove_line(line, pixels, palette, occupied, alpha, pending, tables)
         if result:
             occupied.append(result[1])
             proved.append(result)
@@ -750,7 +804,8 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
     elif len(proved) > 1 and not existing and not sheet:
         proved.extend(_grid_labels(proved, pixels, palette, alpha, occupied))
     proved.sort(key=lambda p: (p[1][1], p[1][0]))
-    proved = [p for p in proved if _short_label(p, proved, pixels)]
+    vertical = {} if sheet or existing else _vertical_runs(proved, pixels)
+    proved = [p for p in proved if p[1] in vertical or _short_label(p, proved, pixels)]
     if (proved and (len(proved) < len(lines) or any(not _balanced(p[0].text) for p in proved))
             and joining.interrupted(lines)):
         return []
@@ -763,6 +818,12 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
     regions = []
     used = set()
     for i, proof in enumerate(proved):
+        if column := vertical.get(proof[1]):
+            if proof is column[0]:
+                row = _region(column, pixels, palette, tables, pitch=proof[0].size)
+                row.update(vertical=True, preserve_right_margin=True)
+                regions.append(row)
+            continue
         if i in used:
             continue
         group = groups.get(i)
@@ -805,6 +866,11 @@ def recognize(image, tables, *, existing=(), sheet=False, pending=None):
         and not existing
         and not sheet
     )
+    # Indexed RM pictures ignore PNG tRNS. A nonzero key neither hides
+    # that ink nor proves that the event makes slot zero transparent.
+    transparency = indexed.info.get("transparency")
+    if image.mode == "P" and isinstance(transparency, int) and transparency != 0:
+        transparency = None
     regions = fields(
         pixels,
         palette,
@@ -813,7 +879,7 @@ def recognize(image, tables, *, existing=(), sheet=False, pending=None):
         existing=existing,
         sheet=sheet,
         pending=pending if share else None,
-        transparency=indexed.info.get("transparency"),
+        transparency=transparency,
     )
     if regions:
         return image, scale, regions

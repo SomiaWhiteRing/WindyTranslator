@@ -4,7 +4,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from .bitmap import OUTLINES, _cast_shadow
+from .bitmap import OUTLINES, _cast_shadow, _SystemTables
 
 
 class Plate(NamedTuple):
@@ -13,6 +13,17 @@ class Plate(NamedTuple):
     shadow: np.ndarray
     outline: int
     protected: tuple = ()
+
+    @classmethod
+    def from_rgb(cls, tile, palette, exposed, covered, paper, shadow):
+        """Map only covered pixels back to observed indices, leaving aliases intact."""
+        lookup = {bytes(palette[i]): i for i in np.unique(exposed)}
+        colors, inverse = np.unique(paper[covered], axis=0, return_inverse=True)
+        if any(bytes(c) not in lookup for c in colors):
+            return
+        background = tile.copy()
+        background[covered] = np.array([lookup[bytes(c)] for c in colors])[inverse.ravel()]
+        return cls(background, int(tile[shadow][0]), shadow, 0)
 
 
 class ExposedBand(NamedTuple):
@@ -341,7 +352,33 @@ def _backgrounds(pixels, box, ink, palette, outline):
         yield plate, edge, shadow, ()
 
 
-def prove_background(pixels, box, ink, palette, *, outline=0):
+def _window_paper(pixels, box, ink, palette, windows):
+    """Reverse the engine's nearest-neighbour stretch of the System window."""
+    x, y, r, b = box
+    tile = pixels[y:b, x:r]
+    shadow = _cast_shadow(ink)
+    visible = ~(ink | shadow)
+    if not shadow.any() or np.ptp(tile[shadow]) or np.unique(tile[visible]).size < 2:
+        return
+    shade = int(tile[shadow][0])
+    if shade in tile[ink] or shade in tile[visible]:
+        return
+    yy = (2 * np.arange(y, b) + 1) * 16 // len(pixels)
+    xx = (2 * np.arange(x, r) + 1) * 16 // pixels.shape[1]
+    exposed = palette[tile[visible]]
+    match = None
+    for window in windows:
+        paper = window[np.ix_(yy, xx)]
+        if not np.array_equal(paper[visible], exposed):
+            continue
+        if match is not None and not np.array_equal(match, paper):
+            return
+        match = paper
+    if match is not None:
+        return Plate.from_rgb(tile, palette, tile[visible], ~visible, match, shadow)
+
+
+def prove_background(pixels, box, ink, palette, *, outline=0, tables=()):
     """Test whole layers, never individual pixels guessed to be defects."""
     x, y, r, b = box
     tile = pixels[y:b, x:r]
@@ -361,3 +398,5 @@ def prove_background(pixels, box, ink, palette, *, outline=0):
             shade = int(np.bincount(shades).argmax())
             shadow = seen
         return Plate(base, shade, shadow, edge, protected)
+    if not outline and isinstance(tables, _SystemTables):
+        return _window_paper(pixels, box, ink, palette, tables.windows.values())
