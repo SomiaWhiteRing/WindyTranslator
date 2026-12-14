@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -5986,14 +5987,73 @@ def render_asset(
     return out.getvalue()
 
 
+class PictureSourceMismatch(ValueError):
+    """The bytes already read during the source check do not match."""
+
+    def __init__(self, filename, current, managed):
+        super().__init__(f"{filename}：图片在导出后已被修改")
+        self.current = current
+        self.managed = managed
+
+
 def check_picture_base(game, filename, original):
     current = graphic_path(game, filename).read_bytes()
-    previous = game / "StringScripts_Origin" / "PictureText" / "rendered" / filename
-    if current != original and (
-        not previous.is_file() or previous.read_bytes() != current
-    ):
-        raise ValueError(f"{filename}：图片在导出后已被修改")
+    if current != original:
+        previous = game / "StringScripts_Origin" / "PictureText" / "rendered" / filename
+        managed = previous.read_bytes() if previous.is_file() else None
+        if current != managed:
+            raise PictureSourceMismatch(filename, current, managed)
     return current
+
+
+def _read_regular_picture_snapshot(path, before=None):
+    before = path.lstat() if before is None else before
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("expected a regular picture file")
+    with path.open("rb") as source:
+        opened = os.fstat(source.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise ValueError("picture changed while opening validation source")
+        data = source.read()
+        after = os.fstat(source.fileno())
+    if (len(data), opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or opened.st_size != after.st_size:
+        raise ValueError("picture changed while reading validation source")
+    return opened, data
+
+
+def _read_managed_picture_snapshot(game, filename):
+    path = game / "StringScripts_Origin" / "PictureText" / "rendered" / filename
+    directory = game
+    try:
+        for part in path.relative_to(game).parts[:-1]:
+            directory = directory / part
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                raise ValueError("managed picture directory is not a directory")
+        before = path.lstat()
+    except FileNotFoundError:
+        # An absent entry in a checked path is not an unreadable or empty ledger.
+        return None
+    return _read_regular_picture_snapshot(path, before)[1]
+
+
+def _confirmed_picture_source_edit(game, filename, current_backup, saved_backup, original, conflict):
+    local_stat, local = _read_regular_picture_snapshot(current_backup)
+    saved_stat, saved = _read_regular_picture_snapshot(saved_backup)
+    if os.path.samestat(local_stat, saved_stat) or local != original or saved != original:
+        return False
+    managed = _read_managed_picture_snapshot(game, filename)
+    if managed != conflict.managed:
+        return False
+    try:
+        # Deliberately decode the already-read live bytes; never re-read the live file.
+        for raw in (original, conflict.current, managed):
+            if raw is not None:
+                with load_image(raw) as image:
+                    image.load()
+    except Exception:
+        # Only proof failed. The caller will emit the original local hard diagnosis.
+        return False
+    return True
 
 
 def backup_picture_originals(game, works_dir, originals):
@@ -6029,6 +6089,7 @@ def stage_pictures(
     import_pictures=True,
     backup=None,
     on_staged_source=None,
+    on_source_conflict=None,
 ):
     folder = scripts / "PictureText"
     previous = scripts.parent / "StringScripts_Origin" / "PictureText" / "rendered"
@@ -6086,9 +6147,9 @@ def stage_pictures(
         fit = changed and filename in fitted and regions[0][0].get("kind") == "banner"
         if not changed and filename not in old_pictures:
             continue
-        original = folder / "original" / filename
-        if not original.is_file():
-            original = scripts.parent / "StringScripts_Origin" / "PictureText" / "original" / filename
+        local_original = folder / "original" / filename
+        saved_original = scripts.parent / "StringScripts_Origin" / "PictureText" / "original" / filename
+        original = local_original if local_original.is_file() else saved_original
         if not original.is_file() and backup is not None:
             original = backup / filename
         if not original.is_file():
@@ -6102,6 +6163,16 @@ def stage_pictures(
         try:
             checked_source = check_picture_base(scripts.parent, filename, data)
         except (FileNotFoundError, ValueError) as error:
+            if isinstance(error, PictureSourceMismatch) and changed and on_source_conflict is not None:
+                try:
+                    confirmed = _confirmed_picture_source_edit(
+                        scripts.parent, filename, local_original, saved_original, data, error
+                    )
+                except (OSError, ValueError, TypeError):
+                    confirmed = False
+                if confirmed:
+                    on_source_conflict(filename)
+                    continue
             if on_issue is not None:
                 action = "redraw" if changed else "restore"
                 reason = "source-missing" if isinstance(error, FileNotFoundError) else "source-modified"

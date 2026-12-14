@@ -102,11 +102,17 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
         def remember_staged_source(filename, data):
             staged_sources[filename] = blake2s(data).digest()
 
+        def warn_source_conflict(filename):
+            on_picture_issue(filename, "redraw-source-modified")
+            message_queue.put(("log", ("warning",
+                f"跳过图片「{filename}」：暂存前发现图片已变更，未覆盖。请核对图片后重新扫描。")))
+
         pictures = rm_picture_text.stage_pictures(
             scripts_path, picture_texts, staging_path, target_encoding, font_language,
             on_overflow=warn_overflow, on_issue=on_picture_issue,
             import_pictures=import_pictures, backup=backup,
             on_staged_source=remember_staged_source,
+            on_source_conflict=warn_source_conflict if on_picture_issue is not None else None,
         )
         if errors and failed_previews is not None:
             folder = scripts_path / "PictureText"
@@ -328,10 +334,12 @@ def run_import(game_path, source_encoding, target_encoding, message_queue, outpu
             from core.tasks.picture_preview_cache import record_import_issues
             record_import_issues(Path(game_path), target_encoding, font_language, failures)
             message_queue.put(("log", ("success", "RPGRewriter 导入命令成功完成。")))
-            skipped = diagnostics.counts["commit-source-modified"]
+            skipped_before_stage = diagnostics.counts["redraw-source-modified"]
+            skipped = skipped_before_stage + diagnostics.counts["commit-source-modified"]
             if skipped:
+                reason = "变更或移除的" if skipped_before_stage else "暂存后变更或移除的"
                 message_queue.put(("success",
-                    f"文本已从 StringScripts 文件夹导入到游戏中，跳过 {skipped} 张暂存后变更或移除的图片。"))
+                    f"文本已从 StringScripts 文件夹导入到游戏中，跳过 {skipped} 张{reason}图片。"))
                 message_queue.put(("status", f"文本导入完成（跳过 {skipped} 张图片）"))
             else:
                 message_queue.put(("success", "文本已从 StringScripts 文件夹导入到游戏中。"))
