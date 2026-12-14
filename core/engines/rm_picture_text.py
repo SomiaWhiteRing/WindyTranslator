@@ -46,8 +46,14 @@ COLOR = re.compile(r"\\C\[(1[0-9]|[0-9]|#[0-9A-Fa-f]{6})\]", re.IGNORECASE)
 
 def load_image(data):
     if data.startswith(b"XYZ1"):
+        if len(data) < 8:
+            raise UnidentifiedImageError("incomplete XYZ header")
         width, height = struct.unpack_from("<HH", data, 4)
+        if not width or not height:
+            raise UnidentifiedImageError("empty XYZ image")
         raw = zlib.decompress(data[8:])
+        if len(raw) < 768 + width * height:
+            raise UnidentifiedImageError("incomplete XYZ palette or pixels")
         image = Image.frombytes("P", (width, height), raw[768:])
         image.putpalette(raw[:768])
         return image
