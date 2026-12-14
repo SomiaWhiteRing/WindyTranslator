@@ -24,6 +24,7 @@ class Variant(NamedTuple):
     bearing: int
     advance: int
     bold: bool = False
+    cropped_bottom: bytes = b""
 
 
 class Shape(NamedTuple):
@@ -32,6 +33,7 @@ class Shape(NamedTuple):
     variants: tuple[Variant, ...]
     area: int
     anchor: bool
+    clipped: bool = False
 
     def mask(self):
         columns = np.frombuffer(self.columns, dtype="<u2")
@@ -48,6 +50,7 @@ class FontIndex(NamedTuple):
     anchor: Automaton
     full: dict
     initials: dict
+    runs: dict
 
 
 def _glyphs():
@@ -112,6 +115,40 @@ def _imprint(cell):
     return layer
 
 
+def _strokes(cell):
+    """Horizontal stroke endpoints and their order, without blank bearings."""
+    yy, xx = np.nonzero(cell)
+    mask = cell[yy.min():yy.max()+1, xx.min():xx.max()+1]
+    rows = (mask @ (1 << np.arange(mask.shape[1]))).tolist()
+    starts = [row & ~(row << 1) for row in rows]
+    ends = tuple(a | ((b & ~(b >> 1)) << 16) for a, b in zip(starts, rows))
+    order = tuple(k for k, _ in groupby(a.bit_count() for a in starts))
+    return len(rows), mask.shape[1], order, ends
+
+
+def measured_cell(mask, advance):
+    """Resolve one cell bounded on both sides, never an isolated glyph.
+
+    Resampling can repeat a row or column. The sequence of stroke counts
+    must be identical, and every start and end must be witnessed in both
+    directions within a pixel. Competing readings cancel each other.
+    """
+    def covers(src, dst):
+        padded = (0, *dst, 0)
+        for stroke, a, b, c in zip(src, padded, padded[1:], padded[2:]):
+            near = a | b | c
+            if stroke & ~(near | near << 1 | near >> 1):
+                return False
+        return True
+
+    height, width, order, seen = _strokes(mask)
+    for span in (width, width-1):
+        candidates = font_index().runs.get((advance, height, span, order), ())
+        chars = {char for char, ref in candidates if covers(ref, seen) and covers(seen, ref)}
+        if chars:
+            return chars.pop() if len(chars) == 1 else None
+
+
 def _crossbars(cell, left, right):
     """Move one horizontal stroke within an otherwise constant vertical stem."""
     h = len(cell)
@@ -126,11 +163,46 @@ def _crossbars(cell, left, right):
                 yield ((1 << np.arange(h, dtype=np.uint16)) @ moved).astype("<u2").tobytes()
 
 
+def _edge_shapes(variant, cell, columns, fallback, clipped, runs):
+    """Index small baseline shifts and clipped glyphs without seeding new lines."""
+    h, advance = cell.shape
+    face, char, left = variant.face, variant.char, variant.bearing
+    if h == 12 and (char.isdecimal() or char in ":：+＋・、。×"
+                    or face == 3 and (char.isascii() or "α" <= char <= "ω") and char.isalpha()):
+        if not cell[-1].any():
+            fallback[h, (columns << 1).tobytes()].append(variant)
+        if not cell[0].any():
+            fallback[h, (columns >> 1).tobytes()].append(variant)
+    if char == "、" and len(columns) == 3:
+        fallback[h, columns[:-1].tobytes()].append(variant)
+    if h == 12 and (advance == 6 and char.isdecimal() or advance == h and has_japanese_letters(char)):
+        height, width, order, ends = _strokes(cell)
+        runs[advance, height, width, order].add((char, ends))
+    if len(columns) >= 5 and (has_japanese_letters(char) or "Ａ" <= char <= "Ｚ"):
+        data = columns.tobytes()
+        clipped[h, data[2:]].append(variant._replace(bearing=left+1))
+        clipped[h, data[:-2]].append(variant)
+        for edge in (0, h-1):
+            if cell[edge].any():
+                cut = (columns & ((1 << h) - 1 - (1 << edge))).tobytes()
+                bottom = cell[-1, left:left+len(columns)].tobytes() if edge else b""
+                clipped[h, cut].append(variant._replace(cropped_bottom=bottom))
+        # Disconnected components can have independent baselines.
+        if h == 12 and not columns.all():
+            cut = int(np.argmin(columns))
+            if not (columns[:cut] >> (h-1)).any():
+                moved = columns.copy()
+                moved[:cut] <<= 1
+                fallback[h, moved.tobytes()].append(variant)
+
+
 def _font_shapes():
     """Always prefer natural glyphs over compressed or overprinted alternatives."""
     shapes = defaultdict(list)
     fallback = defaultdict(list)
+    clipped = defaultdict(list)
     initials = {}
+    runs = defaultdict(set)
     fixed = {}
     level = {}
     for face, char, cell in _glyphs():
@@ -138,7 +210,7 @@ def _font_shapes():
             char.isalnum()
             or unicodedata.category(char).startswith("P")
             or unicodedata.category(char) == "Sc"
-            or char in "+＋－×÷≠=＝<>＜＞≦≧~～%％○☆★→↓↑←●◎△□◆∞♪"
+            or char in "+＋－×÷≠=＝<>＜＞≦≧~～%％○☆★→↓↑←●◎△□■◆∞♪"
         ):
             continue
         h, advance = cell.shape
@@ -151,11 +223,9 @@ def _font_shapes():
         variant = Variant(face, char, left, advance)
         if variant not in options:
             options.append(variant)
-        # Proportional Latin letters and numeric suffixes may sit a row
-        # below the kana. Fixed headings keep their own baseline.
-        if h == 12 and (char.isdecimal() or face == 3 and char.isascii() and char.isalpha()) and not cell[-1].any():
-            fallback[h, (columns << 1).tobytes()].append(variant)
-        if has_japanese_letters(char) or char == "ー":
+        _edge_shapes(variant, cell, columns, fallback, clipped, runs)
+        letter = has_japanese_letters(char) or "Ａ" <= char <= "Ｚ"
+        if letter or char == "ー":
             for mask in _narrow_masks(tuple(columns.tolist()), h):
                 adjusted = variant._replace(advance=advance - len(columns) + len(mask))
                 alts = fallback[h, np.asarray(mask, "<u2").tobytes()]
@@ -192,23 +262,26 @@ def _font_shapes():
             shapes[h, stroke.tobytes()].append(variant._replace(bold=True))
         # The long vowel mark also appears drawn as a level rule. Keep
         # the measured width and baseline, including the leading pixel.
-        if char in "ーｰ" and np.all(columns[1:] == columns[-1]):
+        if char in "ーｰ一" and np.count_nonzero(columns != columns[-1]) == 1:
             level[h, np.full_like(columns, columns[-1]).tobytes()] = variant
 
     for key, variants in fallback.items():
-        if len({v.char for v in variants}) == 1:
-            shapes.setdefault(key, variants)
+        if len({unicodedata.normalize("NFKC", v.char) for v in variants}) == 1:
+            if key in shapes and variants[0].char == "×":
+                shapes[key].extend(variants)
+            else:
+                shapes.setdefault(key, variants)
     for key, variant in level.items():
         # An exact glyph (e.g. a minus sign) takes precedence over a levelled stroke.
         shapes.setdefault(key, [variant])
 
-    return shapes, initials
+    return shapes, initials, clipped, runs
 
 
 @lru_cache(maxsize=1)
 def font_index():
     """Index the middle eight rows for discovery and full columns for verification."""
-    shapes, initials = _font_shapes()
+    shapes, initials, clipped, runs = _font_shapes()
     seeds = defaultdict(set)
     full = {}
     for (height, data), variants in shapes.items():
@@ -234,12 +307,20 @@ def font_index():
             full[height] = Automaton()
         full[height].add_word(key, Shape(height, data, tuple(variants), area, strong))
 
+    for (height, data), variants in clipped.items():
+        if (height, data) in shapes or len({v.char for v in variants}) != 1:
+            continue
+        key = data.decode("utf-16-le")
+        area = sum(ord(c).bit_count() for c in key)
+        if area >= 8 and len(set(key)) >= 2 and key[0] != "\0" and key[-1] != "\0":
+            full[height].add_word(key, Shape(height, data, tuple(variants), area, False, clipped=True))
+
     anchor = Automaton()
     for key, heights in seeds.items():
         anchor.add_word(key, (len(key), tuple(sorted(heights))))
     for table in (anchor, *full.values()):
         table.make_automaton()
-    return FontIndex(anchor, full, initials)
+    return FontIndex(anchor, full, initials, runs)
 
 
 def _planes(pixels, palette):

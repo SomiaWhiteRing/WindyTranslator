@@ -3,13 +3,13 @@
 import re
 import unicodedata
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from itertools import pairwise
 from typing import NamedTuple
 
 import numpy as np
 
-from core.engines.rm_small_text import Hit, Shape, Variant
+from core.engines.rm_small_text import Hit, Shape, Variant, measured_cell
 
 BUTTON = re.compile(r"[\[［][^\[\]［］]+[\]］]")
 
@@ -93,7 +93,8 @@ def _variants(part):
     text = "".join(c.variant.char for c in letters)
     for i, letter in enumerate(letters):
         char = letter.variant.char
-        if char not in "０OＯ‖｡､" and not ("Α" <= char <= "Я"):
+        if (char not in "０OＯ‖｡､х" and not "Α" <= char <= "Я"
+                and not "Ａ" <= char <= "ｚ"):
             continue
         choices = {v.char for v in letter.hit.shape.variants}
         before = text[i - 1] if i else ""
@@ -105,6 +106,12 @@ def _variants(part):
                 prefer = "OＯ"
             else:
                 prefer = "Ｏ" if char in "ΟО" else char
+        elif "Ａ" <= char <= "ｚ" and any(c.isascii() and c.isalpha() for c in before + after):
+            prefer = unicodedata.normalize("NFKC", char)
+        elif char == "х" and after.isdecimal():
+            prefer = "×"
+        elif "А" <= char <= "Я" and any(c.isdecimal() for c in choices) and not re.search("[А-Я]", before + after):
+            prefer = sorted(c for c in choices if c.isdecimal())
         elif char == "‖":
             prefer = "Ⅱ"
         elif char in "｡､":
@@ -131,8 +138,19 @@ def punctuation(line, pixels):
     band = pixels[line.top:line.top + line.size]
     letters = []
     for i, pen in enumerate(line.letters):
+        if pen.variant.char == "　" and pen.variant.advance == line.size and i:
+            prev = letters[-1].hit
+            colors = band[:, prev.left:prev.right][prev.shape.mask().astype(bool)]
+            if colors.size and not np.ptp(colors):
+                mark = band[:, pen.origin:pen.end] == colors[0]
+                if mark.any():
+                    pen = _filled_cell(pen, mark)
+        if (pen.variant.char == "O" and letters and letters[-1].variant.char.isdecimal()
+                and letters[-1].end == pen.origin and pen.variant.advance == 6
+                and measured_cell(pen.hit.shape.mask(), 6) == "0"):
+            pen = pen._replace(variant=pen.variant._replace(char="0"))
         letters.append(pen)
-        if pen.variant.face != 3 or not pen.hit.shape.area:
+        if not pen.hit.shape.area or pen.dy:
             continue
         x = pen.end
         following = line.letters[i+1] if i+1 < len(line.letters) else None
@@ -145,11 +163,17 @@ def punctuation(line, pixels):
         period = pen.variant.char in "0123456789%" or (
             following and following.origin - x == 2 and pen.variant.char.isalnum()
         )
-        if not middle and not period:
+        half = following and stop - x == 6 and following.variant.char.isalpha()
+        if not half and (pen.variant.face != 3 or not middle and not period):
             continue
         cell = band[:, pen.hit.left:pen.hit.right]
-        yy, xx = np.nonzero(np.isin(band[:, x:stop], cell[pen.hit.shape.mask() != 0]))
-        if middle and yy.tolist() == [5, 5, 6, 6] and xx.tolist() == [1, 2, 1, 2]:
+        mark = np.isin(band[:, x:stop], cell[pen.hit.shape.mask() != 0])
+        yy, xx = np.nonzero(mark)
+        if half and len(yy) >= 8 and (char := measured_cell(mark, 6)):
+            variant = Variant(pen.variant.face, char, 0, 6)
+            columns = (1 << np.arange(12, dtype=np.uint16)) @ mark
+            shape = Shape(12, columns.astype("<u2").tobytes(), (variant,), len(yy), False)
+        elif middle and yy.tolist() == [5, 5, 6, 6] and xx.tolist() == [1, 2, 1, 2]:
             variant = Variant(3, "・", 1, 6)
             shape = Shape(12, (3 << 5).to_bytes(2, "little") * 2, (variant,), 4, False)
         elif period and len(yy) == 1 and yy[0] in (9, 10) and xx[0] < 2:
@@ -160,6 +184,21 @@ def punctuation(line, pixels):
         left = x + variant.bearing
         letters.append(Letter(Hit(left, left + len(shape.columns) // 2, shape), variant))
     return line._replace(letters=tuple(letters))
+
+
+def _filled_cell(cell, mark):
+    """A full-cell gap may contain a stretched glyph or a symmetric pictogram."""
+    columns = (1 << np.arange(len(mark), dtype=np.uint16)) @ mark
+    left, right = np.flatnonzero(columns)[[0, -1]]
+    body = columns[left:right+1]
+    if char := measured_cell(mark, len(mark)):
+        v = cell.variant._replace(char=char)
+        shape = Shape(len(mark), columns.astype("<u2").tobytes(), (v,), int(mark.sum()), False)
+        return Letter(Hit(cell.origin, cell.end, shape), v)
+    if (len(body) >= len(mark)-1 and np.array_equal(body, body[::-1])
+            and mark.any(1).sum() >= len(mark)-1):
+        return spacer(cell.origin, len(mark), cell.variant.face, len(mark), "\ufffc")
+    return cell
 
 
 def _button(line, start, stop):
@@ -178,6 +217,16 @@ def _button(line, start, stop):
 def _controls(line):
     """Find independent key labels, or a selection flanked by two arrow controls."""
     text = line.text
+    # A colon closes a caption before the rating symbols or a blank slot.
+    caption_end = re.match(r"(?:[一-鿿][:：](?=\d+[a-zA-Zａ-ｚＡ-Ｚ]+$)|.*[:：](?=★*$))", text)
+    if caption_end:
+        caption = line.letters[:caption_end.end()]
+        return [line._replace(letters=caption, column_end=caption[-1].end)]
+    # A name enclosed by matching bullets and followed by a caption
+    # shares the baseline. Leave both bullets outside the writable cells.
+    framed = re.fullmatch(r"([■●◆])(.+?)\1([一-鿿]+)", text)
+    if framed:
+        return [_slot(line.top, line.size, line.letters[slice(*framed.span(i))]) for i in (2, 3)]
     buttons = list(BUTTON.finditer(text))
     if (len(buttons) >= 2 and not any(re.search(r"[:：]", b[0]) for b in buttons)
             and not re.search(r"[ぁ-ヿ一-鿿]", BUTTON.sub("", text))):
@@ -193,17 +242,54 @@ def _controls(line):
         letters = [line.letters[0]]
         for a, b in pairwise(line.letters):
             gap = b.origin - a.end
-            if gap == line.size // 2 and (b.variant.char.isascii() and b.variant.char.isalpha()
-                                          or b.variant.char in "「『"):
+            if line.size // 3 <= gap <= line.size // 2 and (
+                    b.variant.char.isascii() and b.variant.char.isalpha() or b.variant.char in "「『"
+                    or a.variant.char.isascii() and a.variant.char.isalpha() and b.hit.shape.anchor):
                 letters.append(spacer(a.end, gap, a.variant.face, line.size, " "))
             letters.append(b)
         line = line._replace(letters=tuple(letters))
     return [line]
 
 
+def without_art(line, pixels):
+    """Retry a rejected edge only for weak marks embedded in a separate drawing."""
+    band = pixels[line.top:line.top+line.size]
+    if len(band) != line.size or len(line.letters) < 3:
+        return
+    for end in (0, -1):
+        letters = line.letters if not end else line.letters[::-1]
+        for i, c in enumerate(letters[:-2]):
+            if c.hit.shape.anchor or c.hit.shape.clipped or c.variant.char.isdecimal() or not c.hit.shape.area:
+                break
+            nxt = letters[i+1]
+            a, b = c.hit.left, c.hit.right
+            patch = band[:, max(0, b-line.size):b] if not end else band[:, a:a+line.size]
+            if np.unique(patch).size < 4:
+                break
+            mark = band[:, a:b][c.hit.shape.mask().astype(bool)]
+            neighbour = band[:, nxt.hit.left:nxt.hit.right]
+            if np.isin(mark, neighbour).all() and nxt.variant.char != "】":
+                break
+            if nxt.hit.shape.anchor or nxt.variant.char.isdecimal() or nxt.variant.char in "【】":
+                part = letters[i+1:]
+                return line._replace(letters=part[::-1] if end else part)
+
+
 def field_lines(line, pixels):
     """Cut at visible panel rails, then isolate controls and inline values."""
     band = pixels[max(0, line.top):line.box[3]]
+    # A full-width value enclosed by rails separates single-cell headings
+    # even when the rule itself is only one pixel wide.
+    if (len(line.letters) >= 3 and all(c.hit.shape.anchor and c.variant.advance == line.size
+                                       for c in line.letters)
+            and all(b.origin > a.end for a, b in pairwise(line.letters))):
+        for c in line.letters[1:-1]:
+            rail = band[:, c.origin-1]
+            if (not np.ptp(rail) and np.array_equal(rail, band[:, c.end])
+                    and not np.any(band[:, c.origin:c.end] == rail[0])):
+                for label in line.letters:
+                    yield _slot(line.top, line.size, (label,))
+                return
     cuts = [0]
     for j, (left, right) in enumerate(pairwise(line.letters), 1):
         if right.hit.left - left.hit.right < 4:
@@ -224,14 +310,15 @@ def field_lines(line, pixels):
                 i = value.start(1)
                 c = run.letters[i]
                 if run.letters[i-1].end < c.origin and c.end < run.letters[i+1].origin:
-                    yield run._replace(letters=(c,), column_start=c.origin, column_end=c.end)
+                    yield _slot(line.top, line.size, (c,))
                     continue
         yield from _controls(run)
 
 
 def _words(group):
     """Resolve a one-cell gap in running text. Leave columns and controls separate."""
-    if len(group) < 2 or any(len(line.letters) < 2 or line.column_end for line in group):
+    if len(group) < 2 or any(len(line.letters) < 2 or line.column_end or line.box[3] != line.top + line.size
+                              for line in group):
         return group
     if len(group) == 2 and group[0].text[:2] == group[1].text[:2]:
         # Two matching phrases can have separate pictograms in equal
@@ -256,63 +343,140 @@ def _words(group):
     for line in group[1:]:
         prev, nxt = word[-1], line.letters[0]
         x = prev.end
-        if (nxt.origin - x != first.size or prev.variant.face != nxt.variant.face
+        gap = nxt.origin - x
+        if gap > first.size:
+            # A punctuation bearing at the end of a fragment was chosen
+            # without the next word. A whole slot fixes that bearing.
+            for v in prev.hit.shape.variants:
+                if (v.char == prev.variant.char and nxt.origin - (prev.hit.left - v.bearing + v.advance) == first.size):
+                    word[-1] = prev = Letter(prev.hit, v)
+                    x, gap = prev.end, first.size
+                    break
+        if (not first.size // 2 < gap <= first.size or prev.variant.face != nxt.variant.face
                 or prev.variant.char in "。！？」』"):
             return group
         # Parentheses enclosing one full cell may frame an inline sprite.
         # Neither a space nor a sprite supplies ink to the glyph matcher.
         pair = prev.variant.char + nxt.variant.char
         sprite = first.size == 12 and pair in ("()", "（）")
-        if not sprite and re.search("[()（）]", text):
+        if not sprite and re.search("[()（）]", text) and not first.text.startswith("・"):
             return group
-        word.append(spacer(x, first.size, prev.variant.face, first.size, "\ufffc" if sprite else "　"))
+        word.append(spacer(x, gap, prev.variant.face, first.size, "\ufffc" if sprite else "　"))
         word.extend(line.letters)
     return [first._replace(letters=tuple(word))]
 
 
-def _counter_labels(parts, top, size):
+def _slot(top, size, letters):
+    return Line(top, size, letters, letters[-1].end, letters[0].origin)
+
+
+def _counter_labels(parts, top, size, pixels):
     """Separate fixed captions from blank numeric slots and their punctuation."""
-    if len(parts) < 2 or not (
-        any(v.char in "%％】" for v in parts[-1][-1].shape.variants)
-        or any(v.char == "×" for v in parts[0][0].shape.variants)
-    ):
+    if len(parts) < 2 or not (len(parts[-1]) == 1
+                               or any(v.char in "%％】" for v in parts[-1][-1].shape.variants)):
         return
     runs = [_variants(part) for part in parts]
     words = ["".join(c.variant.char for c in run) for run in runs]
-    if (words[0] == "×" and len(words) == 2 and re.fullmatch("[一-鿿]", words[1])
-            or words[-1] in ("%", "％") and all(re.fullmatch("[%％]?[一-鿿]", w) for w in words[:-1])):
-        # The percent sign of the preceding value can touch the next label.
-        groups = [(run[-1],) for run in runs if run[-1].hit.shape.anchor]
+    if words[-1].endswith(("%", "％")) and all(re.fullmatch(r"[\d%％]*[一-鿿]?[\d%％]*", w) for w in words):
+        # A value or the preceding percent sign can touch the next caption.
+        groups = [(c,) for run in runs for c in run if c.hit.shape.anchor]
+    elif len(words) == 2 and words[1] in ("%", "％"):
+        groups = [runs[0]]
+    elif (len(words) % 2 == 0 and re.fullmatch("[一-鿿]", words[-1])
+          and all(unit == words[-1] for unit in words[1::2])):
+        # An unrecognised character between two words is not a counter.
+        # A writable label and its suffix require an actual blank slot.
+        for word, label, unit in zip(words[::2], runs[::2], runs[1::2]):
+            if word == "×":
+                continue
+            start, end = label[-1].end, unit[0].origin
+            if end - start < size or np.ptp(pixels[top:top+size, start:end], axis=1).any():
+                return
+            if not (word.startswith("【") and word.endswith("】")) and (
+                    end - start > size * 1.5 or len(words) == 2 and len(word) == 1):
+                return
+        groups = runs
     elif (words[0].count("【") == 1 and not words[0].startswith("【")
           and re.fullmatch(r"[A-Za-z/＋+％%]*[＋+％%]】", "".join(words[1:]))):
         cut = words[0].index("【")
         groups = [runs[0][:cut], runs[0][cut+1:]]
     else:
         return
-    return [Line(top, size, part, part[-1].end, part[0].origin) for part in groups
-            if any(c.hit.shape.anchor for c in part)]
+    return [_slot(top, size, part) for part in groups if any(c.hit.shape.anchor for c in part)]
 
 
-def lines(rows):
+def _parts(top, height, hits, rows, marks):
+    """Resolve overlapping hits and split a baseline at gaps wider than a half-cell."""
+    # A strong glyph may contain a short mark on the neighbouring
+    # baseline. Do not let that fragment join a different word.
+    other = [h for y in (top-1, top+1) for h in rows.get((y, height), ()) if h.shape.anchor]
+    parts = [[]]
+    for hit in _disjoint(hits):
+        if not hit.shape.anchor and any(a.left <= hit.left and a.right >= hit.right for a in other):
+            continue
+        char = hit.shape.variants[0].char
+        if char in "○×х":
+            marks[height, char == "○"].append((hit.left, top))
+        part = parts[-1]
+        if part and hit.left - part[-1].right > 1:
+            prev = part[-1]
+            gap = min(
+                abs(hit.left - v.bearing - (prev.left - p.bearing + p.advance))
+                for v in hit.shape.variants
+                for p in prev.shape.variants
+            )
+            if gap > height // 2:
+                parts.append([])
+        parts[-1].append(hit)
+    if not parts[0]:
+        return []
+    if len(parts) > 1 and not any(h.shape.anchor for h in parts[0]):
+        head = _variants(parts[0])
+        if "".join(c.variant.char for c in head).startswith("\\>"):
+            body = _variants(parts[1])
+            gap = body[0].origin - head[-1].end
+            if 0 < gap <= height and any(c.hit.shape.anchor for c in body):
+                mark = "\ufffc" if gap == height and head[-1].variant.char in "「『" else "　"
+                cell = spacer(head[-1].end, gap, head[-1].variant.face, height, mark)
+                parts[:2] = [[*parts[0], cell.hit, *parts[1]]]
+    return parts
+
+
+def _column_label(line, values, marks):
+    """Separate a right-aligned price or repeated indicator from its caption."""
+    column = values.get((line.size, line.box[2], line.letters[-1].hit.shape.columns), ())
+    if len(column) >= 2:
+        starts = {start for _, start in column}
+        for j, c in enumerate(line.letters[1:], 1):
+            previous = line.letters[j-1]
+            if c.hit.left <= previous.hit.right or not re.fullmatch(r"\d+[^\d\s]?", line.text[j:]):
+                continue
+            # A longer right-aligned price can begin earlier than
+            # every other row while still sharing their digit columns.
+            spaced = c.origin > previous.end or c.origin == min(starts) and c.hit.left > previous.hit.right + 1
+            if spaced and any(d.origin in starts for d in line.letters[j:] if d.variant.char.isdecimal()):
+                return line._replace(letters=line.letters[:j], column_end=max(c.origin, previous.hit.right + 1))
+    for first, symbols in ((True, "○"), (False, "×х")):
+        c = line.letters[0 if first else -1]
+        if (c.variant.char in symbols and len(line.letters) > 1
+                and any(abs(c.hit.left-x) <= 1 and abs(line.top-y) >= line.size
+                        for x, y in marks[line.size, first])):
+            if first:
+                line = line._replace(letters=line.letters[1:], column_start=min(c.end, line.letters[1].hit.left))
+            else:
+                line = line._replace(letters=line.letters[:-1], column_end=c.hit.left)
+    return line
+
+
+def lines(rows, pixels):
     """Competing projections may identify the same ink on neighbouring baselines."""
     choices = []
     values = defaultdict(set)
     slots = []
+    marks = defaultdict(list)
     for (top, height), hits in rows.items():
-        parts = [[]]
-        for hit in _disjoint(hits):
-            part = parts[-1]
-            if part and hit.left - part[-1].right > 1:
-                prev = part[-1]
-                gap = min(
-                    abs(hit.left - v.bearing - (prev.left - p.bearing + p.advance))
-                    for v in hit.shape.variants
-                    for p in prev.shape.variants
-                )
-                if gap > height // 2:
-                    parts.append([])
-            parts[-1].append(hit)
-        counters = _counter_labels(parts, top, height)
+        parts = _parts(top, height, hits, rows, marks)
+        counters = _counter_labels(parts, top, height, pixels)
         if counters:
             for line in counters:
                 score = sum(c.hit.shape.area + height * c.hit.shape.anchor for c in line.letters)
@@ -328,60 +492,93 @@ def lines(rows):
                 # Numeric columns do not create fields, but their right edges
                 # identify the same column when a long label touches a price.
                 if len(part) >= 2 and all(h.shape.variants[0].char.isdecimal() for h in part[:-1]):
-                    start = part[0].left - part[0].shape.variants[0].bearing
+                    # Use the whole run to resolve the first digit's
+                    # bearing, just as for a number touching a label.
+                    start = _variants(part)[0].origin
                     values[height, part[-1].right, part[-1].shape.columns].add((top, start))
                 continue
             score = sum(h.shape.area + height * h.shape.anchor for h in part)
             choices.append((score, Line(top, height, _variants(part))))
 
     selected = []
-    baselines = {}
+    ordered = []
     for _, line in sorted(choices, key=lambda pair: (-pair[0], pair[1].box)):
         l, t, r, b = line.box
         if len(line.letters) == 1 and any(
             abs(t - y) == 1 and line.size == h and a <= l and r <= z and z - a <= h * 1.5
             for y, h, a, z in slots
         ):
-            line = line._replace(column_start=line.letters[0].origin, column_end=line.letters[0].end)
-        column = values.get((line.size, r, line.letters[-1].hit.shape.columns), ())
-        if len(column) >= 2:
-            starts = {start for _, start in column}
-            for j, c in enumerate(line.letters[1:], 1):
-                previous = line.letters[j-1]
-                if c.hit.left <= previous.hit.right or not re.fullmatch(r"\d+[^\d\s]?", line.text[j:]):
-                    continue
-                # A longer right-aligned price can begin earlier than
-                # every other row while still sharing their digit columns.
-                spaced = c.origin > previous.end or c.origin == min(starts) and c.hit.left > previous.hit.right + 1
-                if spaced and any(d.origin in starts for d in line.letters[j:] if d.variant.char.isdecimal()):
-                    line = line._replace(letters=line.letters[:j], column_end=max(c.origin, previous.hit.right + 1))
-                    r = line.box[2]
-                    break
+            line = _slot(t, line.size, line.letters)
+        line = _column_label(line, values, marks)
+        # Compare the confirmed letters. A duplicate comma or number on
+        # another baseline must not hide a unique intervening character.
+        anchors = [c.hit for c in line.letters if c.hit.shape.anchor]
+        if not anchors:
+            continue
+        start, end = anchors[0].left, anchors[-1].right
         if not any(
-            2 * (min(r, right) - max(l, x)) >= min(r - l, right - x)
+            2 * (min(end, right) - max(start, x)) >= min(end - start, right - x)
             and 2 * (min(b, bottom) - max(t, y)) >= min(b - t, bottom - y)
             for x, y, right, bottom in selected
         ):
             selected.append(line.box)
-            baselines.setdefault((line.top, line.size), []).append(line)
-    ordered = [line for group in baselines.values() for line in _words(sorted(group, key=lambda l: l.box[0]))]
-    # A one-pixel baseline change may split a continuous bold run. Keep
-    # the measured origin of every glyph; never warp either fragment.
-    bold = []
+            ordered.append(line)
+    # A wide name can touch its category on some rows. Use the other
+    # rows' independent opening brackets to locate the column boundary.
+    baselines = list(_stepped(ordered))
+    starts = {}
+    for line in baselines:
+        starts[line.top] = min(starts.get(line.top, line.box[0]), line.box[0])
+    tags = Counter((l.size, l.box[0]) for l in baselines
+                   if not l.column_start and starts[l.top] < l.box[0] and l.text.startswith("【") and "】" in l.text)
+    by_row = defaultdict(list)
+    for line in baselines:
+        j = line.text.rfind("【")
+        if j >= 0 and "】" in line.text[j:] and tags[line.size, line.letters[j].hit.left] >= 2:
+            left = line.letters[j].hit.left
+            edge = left if j and line.letters[j-1].hit.right >= left-1 else left-1
+            if j:
+                yield line._replace(letters=line.letters[:j], column_end=edge)
+            yield line._replace(letters=line.letters[j:], column_start=max(line.column_start, edge))
+            continue
+        by_row[line.top, line.size].append(line)
+    for group in by_row.values():
+        yield from _words(group)
+
+
+def _stepped(ordered):
+    """Keep a word together when adjacent glyphs change baseline by a pixel."""
+    # Glyphs on a stepped baseline can share a projected comma or digit.
+    # Drop the duplicate span, keeping each glyph at its measured height.
+    shifted = []
     for line in sorted(ordered, key=lambda item: item.box[0]):
-        if len(line.letters) < 2 or not all(ch.variant.bold for ch in line.letters):
+        if line.column_end:
             yield line
             continue
-        for i, prev in enumerate(bold):
+        for i, prev in enumerate(shifted):
             top = min(prev.top, line.top)
-            if (prev.size == line.size and max(prev.box[3], line.box[3]) - top == line.size + 1
-                    and 0 <= line.box[0] - prev.box[2] < line.size // 2):
-                letters = tuple(c._replace(dy=c.dy+v.top-top) for v in (prev, line) for c in v.letters)
-                bold[i] = Line(top, line.size, letters)
+            if (prev.size != line.size or line.column_start or prev.column_end
+                    or abs(prev.top + prev.letters[-1].dy - line.top) != 1
+                    or max(prev.box[3], line.box[3]) - top > line.size + 2):
+                continue
+            common = sum(c.hit.right <= prev.box[2] for c in line.letters)
+            inc = line.letters[common:]
+            if not inc:
+                continue
+            if common:
+                pairs = zip(prev.letters[-common:], line.letters)
+                if any(a.hit[:2] != b.hit[:2] or a.hit.shape.anchor for a, b in pairs):
+                    continue
+            if (0 <= inc[0].hit.left - prev.box[2] <= line.size // 2
+                    and (common or abs(inc[0].origin - prev.letters[-1].end) <= 1
+                         or all(c.variant.bold for c in prev.letters + inc))):
+                letters = tuple(c._replace(dy=c.dy+y-top)
+                                for y, part in ((prev.top, prev.letters), (line.top, inc)) for c in part)
+                shifted[i] = prev._replace(top=top, letters=letters)
                 break
         else:
-            bold.append(line)
-    yield from bold
+            shifted.append(line)
+    yield from shifted
 
 
 def text_rows(lines):
@@ -421,7 +618,25 @@ def interrupted(lines):
 def paragraphs(rows):
     """Select consecutive prose, with labels, columns and missing rows as boundaries."""
     group = []
+    delimiters = None
     for i, (x, y, text) in enumerate(rows):
+        value = unicodedata.normalize("NFKC", text)
+        shared = (i > 0 and rows[i - 1][1] == y) or (i + 1 < len(rows) and rows[i + 1][1] == y)
+        if delimiters:
+            if (not shared and y - rows[i-1][1] == 16 and abs(x - rows[group[0]][0]) <= 12
+                    and not text.startswith(("・", "●", "◆", "★", "【"))):
+                group.append(i)
+                left, right, depth = delimiters
+                depth += value.count(left) - value.count(right)
+                if depth <= 0:
+                    yield group
+                    group, delimiters = [], None
+                else:
+                    delimiters = left, right, depth
+                continue
+            if len(group) > 1:
+                yield group
+            group, delimiters = [], None
         # A short-pitch continuation can have a vertically centred label
         # beside it. Only group the description column across that label.
         if text.endswith(("、", "､", "，")):
@@ -432,9 +647,16 @@ def paragraphs(rows):
                 if yy - y >= 12 and abs(xx - x) <= 1:
                     yield [i, j]
                     break
-        shared = (i > 0 and rows[i - 1][1] == y) or (i + 1 < len(rows) and rows[i + 1][1] == y)
-        opening = re.search(r"[(（][^）)]*$", text)
-        eligible = not shared and (text.startswith(("「", "『")) or opening
+        if not shared:
+            for left, right in ("()", "【】"):
+                depth = value.count(left) - value.count(right)
+                if depth > 0 and right not in value[value.rfind(left):]:
+                    yield from _sentences(rows, group)
+                    group, delimiters = [i], (left, right, depth)
+                    break
+            if delimiters:
+                continue
+        eligible = not shared and (text.startswith(("「", "『"))
                                    or not re.search(r"[:：→←↑↓◆★※【】［］\[\]]", text))
         if group:
             _, py, prev = rows[group[-1]]
@@ -442,7 +664,6 @@ def paragraphs(rows):
                 eligible
                 and y - py == 16
                 and -1 <= x - rows[group[0]][0] <= 12
-                and not opening
                 and not prev.endswith(("」", "』"))
                 and not text.startswith(("「", "『"))
             ):
@@ -472,7 +693,13 @@ def _prose(rows, group):
     if len(group) < 2:
         return False
     values = [rows[i][2] for i in group]
-    if all(s.startswith(("・", "･")) for s in values):
+    markers = sum(s.startswith(("・", "･")) for s in values)
+    if markers == len(values):
+        return False
+    # A single bullet can introduce a whole explanation. Without a
+    # bullet, repeated complete actions are separate menu choices.
+    if (not markers and all(s.endswith(("。", "！", "？")) for s in values)
+            and max(Counter(s[-4:] for s in values).values()) * 2 > len(values)):
         return False
     if re.search(r"[(（][^）)]*$", values[0]) and values[-1].endswith(("）", ")")):
         return True

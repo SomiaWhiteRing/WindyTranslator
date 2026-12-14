@@ -13,6 +13,7 @@ class Plate(NamedTuple):
     shadow: np.ndarray
     outline: int
     protected: tuple = ()
+    source_only: bool = False
 
     @classmethod
     def from_rgb(cls, tile, palette, exposed, covered, paper, shadow):
@@ -66,26 +67,38 @@ class ExposedBand(NamedTuple):
             return paper
 
 
-def _border_art(pixels, box, free):
-    """Keep marks continuing into the field from above or below on flat paper."""
+def _border_art(pixels, box, ink, shadow, shade):
+    """Keep neighbouring artwork, including pixels covering the projected cast."""
     x, y, r, b = box
     tile = pixels[y:b, x:r]
-    interior = tile[1:-1][free[1:-1]]
+    free = ~(ink | shadow)
+    interior = tile[1:-1, 2:-2][free[1:-1, 2:-2]]
     if not interior.size or np.ptp(interior):
         return None, ()
     paper = interior[0]
     marks = free & (tile != paper)
+    if shade is not None:
+        marks |= shadow & (tile != paper) & (tile != shade)
     if not marks.any():
         return None, ()
+    remaining = marks.copy()
     for row, outside in ((0, y - 1), (-1, b)):
         cols = np.flatnonzero(marks[row])
-        if not cols.size:
+        if cols.size and 0 <= outside < len(pixels):
+            adjacent = pixels[outside, np.clip(x + cols[:, None] + [-1, 0, 1], 0, pixels.shape[1] - 1)]
+            remaining[row, cols] &= ~(adjacent == tile[row, cols, None]).any(1)
+    for edge, outside in ((slice(0, 2), x - 1), (slice(-2, None), r)):
+        if not remaining[:, edge].any() or not 0 <= outside < pixels.shape[1]:
             continue
-        if not 0 <= outside < len(pixels):
-            return None, ()
-        adjacent = pixels[outside, np.clip(x + cols[:, None] + [-1, 0, 1], 0, pixels.shape[1] - 1)]
-        if not (adjacent == tile[row, cols, None]).any(1).all():
-            return None, ()
+        adjacent = pixels[y:b, outside]
+        rows, cols = np.nonzero(remaining[:, edge])
+        visible = tile[:, edge][rows, cols]
+        if (not np.ptp(adjacent) and (visible == adjacent[0]).all()
+                or not np.ptp(tile[ink]) and np.unique(adjacent).size >= 3 and not np.isin(visible, tile[ink]).any()
+                and np.all(np.any(adjacent[np.clip(rows[:, None]+[-1, 0, 1], 0, len(tile)-1)] != paper, axis=1))):
+            remaining[:, edge] = False
+    if remaining.any():
+        return None, ()
     positions = tuple(map(tuple, np.argwhere(marks)[:, ::-1].tolist()))
     return np.where(marks, tile, paper), positions
 
@@ -315,30 +328,34 @@ def _backgrounds(pixels, box, ink, palette, outline):
             # A resampled label can displace a cast locally or duplicate
             # one scanline. Require a single ink layer, shade and paper.
             actual = tile == shade
-            paper = tile[~(ink | actual)]
-            if paper.size and not np.ptp(paper):
-                dy, dx = np.nonzero(actual ^ shadow)
-                supported = actual & shadow
-                if len(dy) < supported.sum():
-                    aligned = not len(dy) or not np.ptp(dx) or not np.ptp(dy)
-                    if not aligned:
-                        near = np.lib.stride_tricks.sliding_window_view(np.pad(supported, 1), (3, 3))
-                        aligned = near[actual & ~shadow].any((1, 2)).all()
-                    if aligned:
+            supported = actual & shadow
+            extra = actual & ~shadow
+            if np.count_nonzero(actual ^ shadow) < supported.sum():
+                dy, dx = np.nonzero(extra)
+                aligned = not len(dy) or len(dy) > 1 and (not np.ptp(dx) or not np.ptp(dy))
+                if not aligned:
+                    near = np.lib.stride_tricks.sliding_window_view(np.pad(supported | ink, 1), (3, 3))
+                    aligned = near[extra].any((1, 2)).all()
+                if aligned:
+                    paper = tile[~(ink | actual)]
+                    if paper.size and not np.ptp(paper):
                         yield np.full_like(tile, paper[0]), edge, actual, ()
                         continue
+                    shadow = shadow | extra
+                    free &= ~extra
         protected = ()
         base = _scanlines(pixels, box, tile, free, palette)
         if base is None:
-            base, protected = _border_art(pixels, box, free)
+            base, protected = _border_art(pixels, box, ink, shadow, shade)
         if base is None:
             colors, counts = np.unique(tile[free], return_counts=True)
             if len(colors) == 2:
                 if (counts.min() == 1 and shadow.any() and not np.ptp(tile[shadow])
-                        and shade not in colors and not np.isin(tile[ink], colors).any()):
+                        and not np.isin(tile[ink], colors).any()):
                     # Leave a solitary exposed fleck on the paper. Neither its
                     # colour nor its position is part of the measured cast.
                     base = np.where(free, tile, colors[counts.argmax()])
+                    protected = tuple(map(tuple, np.argwhere(base != colors[counts.argmax()])[:, ::-1].tolist()))
                 else:
                     base = _two_tone(pixels, box, free, colors)
             if base is None and len(colors) > 1 and not np.isin(tile[ink], colors).any():
@@ -398,5 +415,19 @@ def prove_background(pixels, box, ink, palette, *, outline=0, tables=()):
             shade = int(np.bincount(shades).argmax())
             shadow = seen
         return Plate(base, shade, shadow, edge, protected)
+    if not outline and not np.ptp(tile[ink]):
+        # Flood-filled lettering can retain its old dark paper in
+        # enclosed counters. Restore those holes only for source redraw.
+        colors, counts = np.unique(tile[~ink], return_counts=True)
+        if len(colors) == 2 and not np.isin(colors, tile[ink]).any():
+            paper, dark = colors[counts.argsort()[::-1]]
+            holes = tile == dark
+            if (not holes[[0, -1]].any() and not holes[:, [0, -1]].any()
+                    and np.all(palette[dark] <= palette[paper])):
+                exposed = tile == paper
+                touching = np.roll(exposed, 1, 0) | np.roll(exposed, -1, 0)
+                touching |= np.roll(exposed, 1, 1) | np.roll(exposed, -1, 1)
+                if not (holes & touching & ~_cast_shadow(ink)).any():
+                    return Plate(np.full_like(tile, paper), int(dark), holes, 0, source_only=True)
     if not outline and isinstance(tables, _SystemTables):
         return _window_paper(pixels, box, ink, palette, tables.windows.values())
