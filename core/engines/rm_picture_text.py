@@ -5993,6 +5993,7 @@ def check_picture_base(game, filename, original):
         not previous.is_file() or previous.read_bytes() != current
     ):
         raise ValueError(f"{filename}：图片在导出后已被修改")
+    return current
 
 
 def backup_picture_originals(game, works_dir, originals):
@@ -6027,6 +6028,7 @@ def stage_pictures(
     on_issue=None,
     import_pictures=True,
     backup=None,
+    on_staged_source=None,
 ):
     folder = scripts / "PictureText"
     previous = scripts.parent / "StringScripts_Origin" / "PictureText" / "rendered"
@@ -6098,7 +6100,7 @@ def stage_pictures(
                 continue
         data = original.read_bytes()
         try:
-            check_picture_base(scripts.parent, filename, data)
+            checked_source = check_picture_base(scripts.parent, filename, data)
         except (FileNotFoundError, ValueError) as error:
             if on_issue is not None:
                 action = "redraw" if changed else "restore"
@@ -6131,5 +6133,7 @@ def stage_pictures(
         destination = graphic_path(stage, filename)
         destination.parent.mkdir(exist_ok=True, parents=True)
         destination.write_bytes(data)
+        if on_staged_source is not None:
+            on_staged_source(filename, checked_source)
         outputs.append((filename, changed))
     return outputs
