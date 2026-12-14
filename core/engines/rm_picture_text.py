@@ -2670,6 +2670,8 @@ def _close_set_lines(a, bearings, occupied, matches):
 
 
 def _anchor_candidates(a, colors, bearings):
+    if not len(colors) or not len(bearings.anchors):
+        return
     h, w = a.shape
     for fg in colors:
         pixels = np.pad(a == fg, ((4, 4), (0, 0)))
