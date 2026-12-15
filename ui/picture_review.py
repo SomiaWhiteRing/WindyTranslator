@@ -42,10 +42,13 @@ ACTIONS = {"write": "写入", "restore": "恢复", "keep": "保留当前", "skip
 VIEWS = ("原图", "清底", "译图", "当前文件")
 
 
-class Review(ttk.Frame):
+class PictureBrowser(ttk.Frame):
+    """Shared thumbnail list, image viewer and actions for one selected file."""
+
     def __init__(self, dialog):
         super().__init__(dialog, padding=(7, 3, 7, 6))
         self.dialog = dialog
+        self.data = dialog.model
         self.name = self.edit = self.photo = self.image = self.drag = self.box = None
         self.jobs = ThreadPoolExecutor(2)
         self.original = ""
@@ -101,18 +104,7 @@ class Review(ttk.Frame):
         tree.bind("<Double-1>", lambda _: self.translate())
         bottom = ttk.Frame(left)
         bottom.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(5, 0))
-        self.decision = ttk.Menubutton(bottom, text="处理素材")
-        self.decision.pack(side="left")
-        menu = tk.Menu(self.decision, tearoff=False)
-        self.decision.configure(menu=menu)
-        for value, label in (("keep", "保留当前图片"), ("ignore", "非文字"), ("external", "转外部修图"), ("", "撤销标记")):
-            menu.add_command(label=label, command=lambda v=value: self.mark(v))
-        menu.add_separator()
-        menu.add_command(label="未补译项使用原文", command=lambda: self.mark("use-source"))
-        menu.add_command(label="撤销校正", command=lambda: self.suggest(reset=True))
-        menu.add_command(label="建立素材清单", command=self.build_inventory)
-        self.menu = menu
-        ttk.Button(bottom, text="导出清单…", command=self.report).pack(side="right")
+        self.options(bottom)
 
     def _inspector(self):
         main = ttk.Frame(self)
@@ -121,7 +113,7 @@ class Review(ttk.Frame):
         main.rowconfigure(2, weight=1, minsize=96)
         self.head = ttk.Label(main, anchor="w", width=1)
         self.head.grid(row=0, column=0, sticky="ew", pady=(1, 5))
-        bar = ttk.Frame(main)
+        self.view_bar = bar = ttk.Frame(main)
         bar.grid(row=1, column=0, sticky="ew", pady=(0, 4))
         self.view = tk.StringVar(self, VIEWS[0])
         for v in VIEWS:
@@ -129,10 +121,9 @@ class Review(ttk.Frame):
                                   command=self.preview)
             if v != "译图" or self.dialog.panel.project.readable:
                 tab.pack(side="left")
-        self.restore = tk.BooleanVar(self)
-        self.check_mode = ttk.Checkbutton(bar, text="模拟关闭图片导入", variable=self.restore, command=self.check)
-        self.rescan = ttk.Button(bar, text="重扫对比", command=self.suggest)
-        self.cancel_button = ttk.Button(bar, text="取消", command=self.cancel)
+        self.hide = tk.BooleanVar(self)
+        self.hide_check = ttk.Checkbutton(bar, text="隐藏框", variable=self.hide, command=self.toggle_boxes)
+        self.hide_check.pack(side="left", padx=7)
         self.scale_label = ttk.Button(bar, text="适合窗口", width=9, command=lambda: self.draw(fit=True, whole=True))
         self.scale_label.pack(side="right")
         canvas = self.canvas = tk.Canvas(main, height=130, width=180, background="#e4e7eb",
@@ -147,117 +138,30 @@ class Review(ttk.Frame):
         canvas.bind("<B3-Motion>", lambda e: canvas.scan_dragto(e.x, e.y, gain=1))
         self.detail = ttk.Label(main, width=1, anchor="w")
         self.detail.grid(row=3, column=0, pady=4, sticky="ew")
-        self.editor = editor = ttk.Frame(main)
-        editor.grid(row=4, column=0, sticky="nsew")
-        editor.columnconfigure(0, weight=1, uniform="edit")
-        editor.columnconfigure(2, weight=1, uniform="edit")
-        self.items = items = tk.Listbox(editor, exportselection=False, height=5, width=1,
-                                       selectmode="extended", relief="solid", bd=1, highlightthickness=0)
-        items.grid(row=0, column=0, sticky="nsew")
-        items.bind("<<ListboxSelect>>", lambda _: self.select())
-        scroll = ttk.Scrollbar(editor, command=items.yview)
-        scroll.grid(row=0, column=1, sticky="ns", padx=(0, 6))
-        items.configure(yscrollcommand=scroll.set)
-        self.entry = tk.Text(editor, width=1, height=4, undo=True, wrap="char", padx=5, pady=5,
-                             highlightthickness=0, relief="solid", bd=1)
-        self.entry.grid(row=0, column=2, sticky="nsew")
-        self.entry.bind("<<Modified>>", self.typing)
-        self.entry.tag_configure("blank", background="#ffde9e")
-        actions = self.actions = ttk.Frame(main)
-        actions.grid(row=5, column=0, sticky="ew", pady=(5, 0))
-        self.buttons = {}
-        for label, fn in (("补选", self.add), ("拆分", self.split), ("合并", self.merge),
-                          ("撤下", self.remove), ("保护", self.protect), ("撤销", self.undo),
-                          ("校正", self.correct), ("译文与排版", self.translate)):
-            button = ttk.Button(actions, text=label, command=fn, width=-5, padding=(6, 2))
-            button.pack(side="left", padx=(0, 3))
-            self.buttons[label] = button
+        self.build_editor(main)
 
     def info(self, text="", error=False):
         self.notice.configure(text=text, foreground="#9c291c" if error else "")
-
-    def show(self, page, name=None, key=None):
-        self.data = self.dialog.model
-        self.page = page
-        self.focus_key = key
-        self.check_mode.pack_forget()
-        self.rescan.pack_forget()
-        self.restore.set(False)
-        self.decision.state(["!disabled" if self.data.project.readable else "disabled"])
-        if not self.data.project.readable:
-            self.decision.pack_forget()
-            self.save_btn.pack_forget()
-            self.next_btn.pack_forget()
-        if page == "check":
-            self.check_mode.pack(side="right", padx=5)
-        elif self.data.project.readable:
-            self.rescan.pack(side="right", padx=5)
-        self.kind.set("全部状态")
-        self.folder.set("全部目录")
-        self.plan = {}
-        self.refresh(name or self.name)
-        if page == "check":
-            self.check()
-
-    def refresh(self, preferred=None):
-        self.states = {n: status(self.data, n, self.dialog.error_files) for n in self.data.library.records}
-        legacy = any(r.get("unscanned") for r in self.data.library.records.values())
-        self.menu.entryconfigure("建立素材清单", state="normal" if legacy else "disabled")
-        directories = {n.rpartition("/")[0] or "Picture" for n in self.states}
-        self.folder.configure(values=["全部目录", *sorted(directories)])
-        labels = [*ACTIONS.values()] if self.page == "check" else [
-            LABEL[s] for s in dict.fromkeys(self.states.values()) if self.page == "all" or s in PENDING]
-        if self.page == "all" and LABEL["hint"] not in labels and any(
-                r.get("candidates") for r in self.data.library.records.values()):
-            labels.append(LABEL["hint"])
-        self.kind.configure(values=["全部状态", *labels])
-        if self.kind.get() not in labels:
-            self.kind.current(0)
-        self.filter(preferred)
 
     def schedule_filter(self):
         if self.filter_job:
             self.after_cancel(self.filter_job)
         self.filter_job = self.after(140, self.filter)
 
-    def filter(self, preferred=None):
-        self.filter_job = None
-        if not self.leave():
-            return
-        preferred = preferred or self.name
-        query = self.query.get().casefold().strip()
-        folder, kind = self.folder.get(), self.kind.get()
+    def display_files(self, rows, preferred):
         tree = self.files
         tree.delete(*tree.get_children())
         self.name = self.edit = self.image = self.box = None
         self.canvas.delete("all")
         self.head.configure(text="")
         self.detail.configure(text="")
-        self.items.delete(0, "end")
         self.fields.clear()
         self.editor.grid_remove()
-        self.text("")
-        order = PENDING if self.page == "pending" else ()
         self.visible = []
-        for name in sorted(self.states, key=lambda n: (order.index(self.states[n]) if self.states[n] in order else len(order), n)):
-            state = self.states[name]
-            if order and state not in order:
-                continue
-            if folder != "全部目录" and (name.rpartition("/")[0] or "Picture") != folder:
-                continue
-            record = self.data.library.records[name]
-            label = (ACTIONS[self.plan.get(name, ("none", ""))[0]] if self.page == "check" else LABEL[state])
-            if kind == LABEL["hint"] and record.get("candidates"):
-                label = kind
-            elif kind not in ("全部状态", label):
-                continue
-            if (query and query not in name.casefold() and query not in self.data.file_names.get(name, "").casefold()
-                    and not any(query in self.data.search_terms[k] for k in self.data.grouped.get(name, ()))
-                    and not any(query in c["text"].casefold() for c in record.get("candidates", ()))):
-                continue
+        for name, label, warning in rows:
             self.visible.append(name)
             tree.insert("", "end", iid=name, text=name.rsplit("/", 1)[-1], values=(label,),
-                        image=self.loaded.get(name, ""), tags=("pending",) if state in PENDING else ())
+                        image=self.loaded.get(name, ""), tags=("pending",) if warning else ())
         self.count.configure(text=f"{len(self.visible)} 张图片")
         self.info()
         if self.visible:
@@ -303,37 +207,6 @@ class Review(ttk.Frame):
         self.thumb_job = None
         self.thumbnails()
 
-    def browse(self, _=None):
-        chosen = self.files.selection()
-        if not chosen:
-            return
-        if len(chosen) > 1:
-            self.info(f"已选 {len(chosen)} 张")
-            return
-        name, = chosen
-        if self.name == name:
-            return
-        if not self.leave():
-            if self.name:
-                self.files.selection_set(self.name)
-            return
-        self.name = name
-        self.menu.entryconfigure("撤销校正", state="normal" if self.data.library.decisions.get(name, {}).get("edited")
-                                 else "disabled")
-        self.menu.entryconfigure("未补译项使用原文", state="normal" if self.states[name] == "replaced" else "disabled")
-        action = self.plan.get(name, ("none", ""))[0]
-        view = {"write": VIEWS[2], "skip": VIEWS[3], "keep": VIEWS[3]}.get(action, VIEWS[0])
-        self.view.set(view if self.page == "check" else VIEWS[0])
-        self.zoom = 1
-        self.edit = self.image = self.box = None
-        self.canvas.delete("all")
-        actual = self.data.file_names.get(name, name)
-        self.head.configure(text=f"{actual}    {LABEL[self.states[name]]}")
-        self.rescan.configure(text="建立识别记录" if self.states[name] == "unscanned" else "重扫对比")
-        self.info()
-        self.populate()
-        self.preview(fit=True)
-
     def preview(self, fit=False):
         if not self.name:
             return
@@ -354,6 +227,11 @@ class Review(ttk.Frame):
                 return rendered or original, issues[0][-1] if issues else ""
             return picture.load_image(source_bytes(data, name)).convert("RGBA"), ""
 
+        self.load_preview(read, name, fit)
+
+    def load_preview(self, read, name, fit):
+        if self.open_job:
+            self.open_job.cancel()
         future = self.open_job = self.jobs.submit(read)
 
         def ready():
@@ -363,7 +241,7 @@ class Review(ttk.Frame):
                 self.after(18, ready)
                 return
             try:
-                self.image, problem = future.result()
+                self.image, problem = self.preview_result(future.result())
             except (OSError, ValueError, RuntimeError) as exc:
                 self.image = None
                 problem = str(exc)
@@ -371,6 +249,9 @@ class Review(ttk.Frame):
                 self.info(problem, True)
             self.draw(fit)
         self.after(5, ready)
+
+    def preview_result(self, result):
+        return result
 
     def draw(self, fit=False, anchor=None, *, whole=False):
         c = self.canvas
@@ -431,9 +312,168 @@ class Review(ttk.Frame):
         self.canvas.create_rectangle(*(self.origin[i % 2]+v*self.zoom for i, v in enumerate(box)),
                                      tags="overlay", **options)
 
+    def toggle_boxes(self):
+        if self.hide.get():
+            self.dialog.hidden_boxes.add(self.name)
+        else:
+            self.dialog.hidden_boxes.discard(self.name)
+        self.outline()
+
+    def stop(self):
+        self.stop_event.set()
+        self.jobs.shutdown(wait=False, cancel_futures=True)
+
+
+class Review(PictureBrowser):
+    def options(self, bottom):
+        self.decision = ttk.Menubutton(bottom, text="处理素材")
+        self.decision.pack(side="left")
+        menu = tk.Menu(self.decision, tearoff=False)
+        self.decision.configure(menu=menu)
+        for value, label in (("keep", "保留当前图片"), ("ignore", "非文字"), ("external", "转外部修图"), ("", "撤销标记")):
+            menu.add_command(label=label, command=lambda v=value: self.mark(v))
+        menu.add_separator()
+        menu.add_command(label="未补译项使用原文", command=lambda: self.mark("use-source"))
+        menu.add_command(label="撤销校正", command=lambda: self.suggest(reset=True))
+        menu.add_command(label="建立素材清单", command=self.build_inventory)
+        self.menu = menu
+        ttk.Button(bottom, text="导出清单…", command=self.report).pack(side="right")
+
+    def build_editor(self, main):
+        self.restore = tk.BooleanVar(self)
+        self.check_mode = ttk.Checkbutton(self.view_bar, text="模拟关闭图片导入", variable=self.restore, command=self.check)
+        self.rescan = ttk.Button(self.view_bar, text="重扫对比", command=self.suggest)
+        self.cancel_button = ttk.Button(self.view_bar, text="取消", command=self.cancel)
+        self.editor = editor = ttk.Frame(main)
+        editor.grid(row=4, column=0, sticky="nsew")
+        editor.columnconfigure(0, weight=1, uniform="edit")
+        editor.columnconfigure(2, weight=1, uniform="edit")
+        self.items = items = tk.Listbox(editor, exportselection=False, height=5, width=1,
+                                       selectmode="extended", relief="solid", bd=1, highlightthickness=0)
+        items.grid(row=0, column=0, sticky="nsew")
+        items.bind("<<ListboxSelect>>", lambda _: self.select())
+        scroll = ttk.Scrollbar(editor, command=items.yview)
+        scroll.grid(row=0, column=1, sticky="ns", padx=(0, 6))
+        items.configure(yscrollcommand=scroll.set)
+        self.entry = tk.Text(editor, width=1, height=4, undo=True, wrap="char", padx=5, pady=5,
+                             highlightthickness=0, relief="solid", bd=1)
+        self.entry.grid(row=0, column=2, sticky="nsew")
+        self.entry.bind("<<Modified>>", self.typing)
+        self.entry.tag_configure("blank", background="#ffde9e")
+        actions = self.actions = ttk.Frame(main)
+        actions.grid(row=5, column=0, sticky="ew", pady=(5, 0))
+        self.buttons = {}
+        for label, fn in (("补选", self.add), ("拆分", self.split), ("合并", self.merge),
+                          ("撤下", self.remove), ("保护", self.protect), ("撤销", self.undo),
+                          ("校正", self.correct), ("译文校对", self.translate)):
+            button = ttk.Button(actions, text=label, command=fn, width=-5, padding=(6, 2))
+            button.pack(side="left", padx=(0, 3))
+            self.buttons[label] = button
+
+    def show(self, page, name=None, key=None):
+        self.data = self.dialog.model
+        self.page = page
+        self.focus_key = key
+        self.check_mode.pack_forget()
+        self.rescan.pack_forget()
+        self.restore.set(False)
+        self.decision.state(["!disabled" if self.data.project.readable else "disabled"])
+        if not self.data.project.readable:
+            self.decision.pack_forget()
+            self.save_btn.pack_forget()
+            self.next_btn.pack_forget()
+        if page == "check":
+            self.check_mode.pack(side="right", padx=5)
+        elif self.data.project.readable:
+            self.rescan.pack(side="right", padx=5)
+        self.kind.set("全部状态")
+        self.folder.set("全部目录")
+        self.plan = {}
+        self.refresh(name or self.name)
+        if page == "check":
+            self.check()
+
+    def refresh(self, preferred=None):
+        self.states = {n: status(self.data, n, self.dialog.error_files) for n in self.data.library.records}
+        legacy = any(r.get("unscanned") for r in self.data.library.records.values())
+        self.menu.entryconfigure("建立素材清单", state="normal" if legacy else "disabled")
+        directories = {n.rpartition("/")[0] or "Picture" for n in self.states}
+        self.folder.configure(values=["全部目录", *sorted(directories)])
+        labels = [*ACTIONS.values()] if self.page == "check" else [
+            LABEL[s] for s in dict.fromkeys(self.states.values()) if self.page == "all" or s in PENDING]
+        if self.page == "all" and LABEL["hint"] not in labels and any(
+                r.get("candidates") for r in self.data.library.records.values()):
+            labels.append(LABEL["hint"])
+        self.kind.configure(values=["全部状态", *labels])
+        if self.kind.get() not in labels:
+            self.kind.current(0)
+        self.filter(preferred)
+
+    def filter(self, preferred=None):
+        self.filter_job = None
+        if not self.leave():
+            return
+        preferred = preferred or self.name
+        query = self.query.get().casefold().strip()
+        folder, kind = self.folder.get(), self.kind.get()
+        self.items.delete(0, "end")
+        self.text("")
+        rows = []
+        order = PENDING if self.page == "pending" else ()
+        for name in sorted(self.states, key=lambda n: (order.index(self.states[n]) if self.states[n] in order else len(order), n)):
+            state = self.states[name]
+            if order and state not in order:
+                continue
+            if folder != "全部目录" and (name.rpartition("/")[0] or "Picture") != folder:
+                continue
+            record = self.data.library.records[name]
+            label = (ACTIONS[self.plan.get(name, ("none", ""))[0]] if self.page == "check" else LABEL[state])
+            if kind == LABEL["hint"] and record.get("candidates"):
+                label = kind
+            elif kind not in ("全部状态", label):
+                continue
+            if (query and query not in name.casefold() and query not in self.data.file_names.get(name, "").casefold()
+                    and not any(query in self.data.search_terms[k] for k in self.data.grouped.get(name, ()))
+                    and not any(query in c["text"].casefold() for c in record.get("candidates", ()))):
+                continue
+            rows.append((name, label, state in PENDING))
+        self.display_files(rows, preferred)
+
+    def browse(self, _=None):
+        chosen = self.files.selection()
+        if not chosen:
+            return
+        if len(chosen) > 1:
+            self.info(f"已选 {len(chosen)} 张")
+            return
+        name, = chosen
+        if self.name == name:
+            return
+        if not self.leave():
+            if self.name:
+                self.files.selection_set(self.name)
+            return
+        self.name = name
+        self.hide.set(name in self.dialog.hidden_boxes)
+        self.menu.entryconfigure("撤销校正", state="normal" if self.data.library.decisions.get(name, {}).get("edited")
+                                 else "disabled")
+        self.menu.entryconfigure("未补译项使用原文", state="normal" if self.states[name] == "replaced" else "disabled")
+        action = self.plan.get(name, ("none", ""))[0]
+        view = {"write": VIEWS[2], "skip": VIEWS[3], "keep": VIEWS[3]}.get(action, VIEWS[0])
+        self.view.set(view if self.page == "check" else VIEWS[0])
+        self.zoom = 1
+        self.edit = self.image = self.box = None
+        self.canvas.delete("all")
+        actual = self.data.file_names.get(name, name)
+        self.head.configure(text=f"{actual}    {LABEL[self.states[name]]}")
+        self.rescan.configure(text="建立识别记录" if self.states[name] == "unscanned" else "重扫对比")
+        self.info()
+        self.populate()
+        self.preview(fit=True)
+
     def outline(self):
         self.canvas.delete("overlay")
-        if not self.image or self.view.get() != VIEWS[0]:
+        if not self.image or self.view.get() != VIEWS[0] or self.hide.get():
             return
         selected = self.items.curselection()
         for i, (key, (box, _)) in enumerate(self.fields.items()):
@@ -442,7 +482,7 @@ class Review(ttk.Frame):
                 space = [v*r["scale"] for v in picture.placement_limits(r)]
                 if space != box:
                     self.rect(space, outline="#457abe", dash=(3, 3))
-            self.rect(box, outline="#067749" if isinstance(key, str) else "#d46100",
+            self.rect(box, outline="#ff9818" if i in selected else "#009b9e" if isinstance(key, str) else "#d46100",
                       width=3 if i in selected else 1, dash=() if isinstance(key, str) else (4, 3))
         for box in (self.edit.protected if self.edit else self.data.library.decisions.get(self.name, {}).get("protected", ())):
             self.rect(box, outline="#8c3546", fill="#b93a53", stipple="gray25")
@@ -458,6 +498,8 @@ class Review(ttk.Frame):
         if self.drag:
             x, y = self.drag
             r, b = self.point(event)
+            if self.hide.get() and abs(x-r) >= 3 and abs(y-b) >= 3:
+                self.hide_check.invoke()
             self.box = [min(x, r), min(y, b), max(x, r), max(y, b)]
             self.outline()
 
@@ -583,7 +625,7 @@ class Review(ttk.Frame):
         editable = self.name and self.data.project.readable and not self.op
         values = {"补选": self.box or hint, "拆分": len(known) == len(keys) == 1,
                   "合并": len(known) == len(keys) > 1, "撤下": known, "保护": self.box or hint,
-                  "撤销": self.dirty(), "校正": len(keys) == 1, "译文与排版": self.name in self.data.grouped}
+                  "撤销": self.dirty(), "校正": len(keys) == 1, "译文校对": self.name in self.data.grouped}
         for label, button in self.buttons.items():
             button.state(["!disabled" if editable and values[label] else "disabled"])
             button.pack_forget()
@@ -815,7 +857,3 @@ class Review(ttk.Frame):
             self.edit = None
             self.populate()
         return True
-
-    def stop(self):
-        self.stop_event.set()
-        self.jobs.shutdown(wait=False, cancel_futures=True)

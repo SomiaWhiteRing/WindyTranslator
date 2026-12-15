@@ -6,15 +6,6 @@ from tkinter import ttk
 
 from core.tasks.supplement import TYPES
 from core.tasks.translation_progress import ProgressProject
-from core.engines.picture_blocks import PICTURE_TYPES
-
-
-def picture_type_filter(parent, changed, *, initial="picture"):
-    choices = {"picture": "全部图片", **PICTURE_TYPES}
-    box = ttk.Combobox(parent, values=list(choices.values()), state="readonly", width=10)
-    box.set(choices[initial])
-    box.bind("<<ComboboxSelected>>", lambda _: changed(tuple(choices)[box.current()]))
-    return box
 
 
 def search_box(parent, hint, changed):
