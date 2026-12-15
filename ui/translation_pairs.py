@@ -118,7 +118,11 @@ class TranslationPairs(tk.Toplevel):
         if not self.panel.enabled or self.panel.fault == "busy":
             return
         try:
-            self.project.save(edits)
+            from core.config import target_language_code
+
+            app = self.panel.app
+            self.project.save(edits, picture_output=(app.get_output_profile(self.project.game)["target_encoding"],
+                              target_language_code(app.config.get("translate_config", {}))))
         except (OSError, ValueError, RuntimeError) as error:
             self.panel.app.log_message(str(error), "error")
             return

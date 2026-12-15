@@ -25,6 +25,7 @@ class Variant(NamedTuple):
     advance: int
     bold: bool = False
     cropped_bottom: bytes = b""
+    missing_column: int = 0  # negative for a cropped left edge
 
 
 class Shape(NamedTuple):
@@ -53,13 +54,13 @@ class FontIndex(NamedTuple):
     runs: dict
 
 
-def _glyphs():
+def _glyphs(wanted=None):
     archive = Path(get_modules_path()) / "PictureFonts" / "misaki-gothic.zip"
     with ZipFile(archive) as fonts:
         for edition in ("2021", "2012"):
             for code, advance, data in struct.iter_unpack("<IB8s", fonts.read(edition + ".columns")):
                 columns = np.frombuffer(data[:advance], np.uint8)
-                if columns.size:
+                if columns.size and (wanted is None or chr(code) in wanted):
                     yield 0, chr(code), np.unpackbits(columns[:, None], axis=1).T
 
     chars = {}
@@ -68,7 +69,7 @@ def _glyphs():
             char = code.to_bytes(1 if code < 256 else 2, "big").decode("cp932")
         except UnicodeDecodeError:
             continue
-        if len(char) == 1 and char.isprintable() and char.strip():
+        if len(char) == 1 and char.isprintable() and char.strip() and (wanted is None or char in wanted):
             chars[char] = None
 
     folder = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
@@ -175,13 +176,14 @@ def _edge_shapes(variant, cell, columns, fallback, clipped, runs):
             fallback[h, (columns >> 1).tobytes()].append(variant)
     if char == "、" and len(columns) == 3:
         fallback[h, columns[:-1].tobytes()].append(variant)
-    if h == 12 and (advance == 6 and char.isdecimal() or advance == h and has_japanese_letters(char)):
+    western = advance * 2 == h and (char.isdecimal() or h == 10 and char.isascii() and char.isalpha())
+    if h in (10, 12) and (western or advance == h and has_japanese_letters(char)):
         height, width, order, ends = _strokes(cell)
         runs[advance, height, width, order].add((char, ends))
     if len(columns) >= 5 and (has_japanese_letters(char) or "Ａ" <= char <= "Ｚ"):
         data = columns.tobytes()
-        clipped[h, data[2:]].append(variant._replace(bearing=left+1))
-        clipped[h, data[:-2]].append(variant)
+        clipped[h, data[2:]].append(variant._replace(bearing=left+1, missing_column=-int(columns[0])))
+        clipped[h, data[:-2]].append(variant._replace(missing_column=int(columns[-1])))
         for edge in (0, h-1):
             if cell[edge].any():
                 cut = (columns & ((1 << h) - 1 - (1 << edge))).tobytes()

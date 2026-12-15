@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import re
@@ -114,7 +115,7 @@ def _export_rm_scripts(
     picture_ready = False
     clean_export = False
     if works_dir:
-        record_picture_scan_locked(game_path, works_dir, source_encoding, False)
+        record_picture_scan_locked(game_path, works_dir, source_encoding, False, exporting=True)
     max_attempts = 50
     for attempts in range(1, max_attempts + 1):
         message_queue.put(("log", ("normal", f"导出尝试 #{attempts}/{max_attempts}...")))
@@ -128,6 +129,7 @@ def _export_rm_scripts(
                         source_encoding,
                         originals=originals,
                         inventory_scripts=inventory_scripts,
+                        inventory_path=picture_data.parent / "pictures.json",
                         file_names=file_names,
                         report_status=lambda text: message_queue.put(("status", text)),
                         on_issue=diagnostics.record,
@@ -255,7 +257,14 @@ def _finish_rm_export(
         # 备份失败只是一个警告，导出本身还是成功的
     else:
         if works_dir and not problem_files:
-            record_picture_scan_locked(game_path, works_dir, source_encoding, True)
+            from core.engines.rm_picture_text import picture_storage
+
+            storage = picture_storage(Path(game_path), works_dir)
+            records = json.loads((inventory_scripts.parent / "pictures.json").read_text(encoding="utf-8"))
+            file_system.write_json_atomic(storage / "inventory.json", records, indent=None)
+            record_picture_scan_locked(game_path, works_dir, source_encoding, True, exporting=True)
+            if records:
+                message_queue.put(("picture_result", (game_path, len(records), True)))
     if works_dir and not problem_files and os.path.isdir(backup_path):
         from .supplement import inventory
 

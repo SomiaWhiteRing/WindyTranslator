@@ -291,6 +291,7 @@ class _TranslationJob:
         self.selected, self.retry = selected_entries, retry
         self.started = time.time()
         self.results = {}
+        self.excluded_pictures = set()
 
     def load(self, world_dict_config):
         self.messages.put(("status", "正在准备翻译任务 (全局预切分)..."))
@@ -421,6 +422,7 @@ class _TranslationJob:
         if (picture_folder / "layout.json").is_file():
             from core.config import DEFAULT_CONFIG, target_language_code
             from core.engines import rm_picture_text as picture
+            from core.engines.picture.catalog import Library
             from core.utils.output_mode import get_profile
 
             profile = get_profile(DEFAULT_CONFIG, self.game, self.works)
@@ -429,6 +431,8 @@ class _TranslationJob:
                 profile["target_encoding"], target_language_code(translate_config)
             )
             self.config["_picture_bounds"] = self.picture_bounds
+            excluded = Library(self.picture_bounds.originals.parent).excluded()
+            self.excluded_pictures = {k for k, r in self.picture_bounds.assets.items() if r["file"] in excluded}
         control_profile = control_tokens.profile_from_game(self.game)
         self.config["_control_code_profile"] = control_profile
         if self.detected and self.detected.engine == "wolf":
@@ -487,6 +491,10 @@ class _TranslationJob:
             if item.get("picture_ref"):
                 continue
             existing = prior.get(key)
+            if item.get("picture_id") in self.excluded_pictures:
+                if existing:
+                    out[key] = existing
+                continue
             if self.selected is not None:
                 if key not in self.selected.get(file_name, ()):
                     continue

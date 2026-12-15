@@ -120,8 +120,10 @@ def _verify_file_spaces(siblings, read_image, image_scale=None):
         cols, rows = region.get("grid", (1, 1))
         fw, fh = width // cols, height // rows
         left_edge, top_edge = x // fw * fw, y // fh * fh
-        left = left_edge
+        left = x if region.get("preserve_left_margin") else left_edge
         end = right if region.get("preserve_right_margin") else left_edge + fw
+        if "slot_width" in region:
+            end = min(end, x + region["slot_width"])
         # Keep every neighbouring field's horizontal slot, even when its
         # letters end early. Never cross a frame or a non-background pixel.
         for other, (l, t, r, b) in zip(siblings, boxes):
@@ -363,7 +365,7 @@ def picture_pixel_origin(region):
     return x - 2*pad, y - 2*pad
 
 
-def manual_placement_limits(region, image_size):
+def _frame_bounds(region, image_size):
     if phase := region.get("sample_phase"):
         dx, dy, pad = phase
         return [pad, pad, pad + (image_size[0] - dx + 1)//2, pad + (image_size[1] - dy + 1)//2]
@@ -373,6 +375,12 @@ def manual_placement_limits(region, image_size):
     frame = region["frame"] - 1 if region.get("grid") and region.get("frame") else 0
     left, top = frame % cols * width, frame // cols * height
     return [left, top, left + width, top + height]
+
+
+def manual_placement_limits(region, image_size):
+    frame = _frame_bounds(region, image_size)
+    space = placement_limits(region)
+    return [(max if i < 2 else min)(a, b) for i, (a, b) in enumerate(zip(frame, space))]
 
 
 def checked_placement(region, setting, image_size):

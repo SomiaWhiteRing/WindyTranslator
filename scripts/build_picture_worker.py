@@ -34,7 +34,7 @@ def main():
         str(project / "core" / "tasks" / "picture_scan_worker.py"),
     ], cwd=project)
     if status == 0:
-        (output / "dist" / "WindyPictureWorker" / "picture-glyphs-v2").touch()
+        (output / "dist" / "WindyPictureWorker" / "picture-glyphs-v3").touch()
     return status
 
 

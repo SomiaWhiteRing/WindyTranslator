@@ -76,8 +76,13 @@ def _cast_shadow(ink):
 
 def load_image(data):
     if data.startswith(b"XYZ1"):
-        width, height = struct.unpack_from("<HH", data, 4)
-        raw = zlib.decompress(data[8:])
+        try:
+            width, height = struct.unpack_from("<HH", data, 4)
+            raw = zlib.decompress(data[8:])
+        except (struct.error, zlib.error) as error:
+            raise UnidentifiedImageError("invalid XYZ data") from error
+        if not width or not height or len(raw) < 768 + width * height:
+            raise UnidentifiedImageError("incomplete XYZ image")
         image = Image.frombytes("P", (width, height), raw[768:])
         image.putpalette(raw[:768])
         return image

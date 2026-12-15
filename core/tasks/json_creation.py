@@ -352,6 +352,9 @@ def run_create_json(game_path, works_dir, message_queue):
                 json_file.flush()
                 os.fsync(json_file.fileno())
             os.replace(temporary_json_path, json_path)
+            if (Path(game_path) / "RPG_RT.lmt").is_file():
+                from core.utils.output_mode import picture_catalog_ready
+                picture_catalog_ready(game_path, works_dir)
             message_queue.put(("success", f"按文件组织的未翻译 JSON 文件创建成功: {json_path}"))
             message_queue.put(("status", "创建 JSON 文件完成"))
             message_queue.put(("done", None))

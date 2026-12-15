@@ -208,24 +208,37 @@ def _save_project_document(config, game_path, path, document, mode=None, legacy_
     return previous_document
 
 
-def picture_scan_completed(game_path, works_dir):
+def picture_scan_state(game_path, works_dir):
     document = _read_project_document(project_settings_path(game_path, works_dir))
     record = document.get("game_paths", {}).get(project_key(game_path), {})
-    return record.get("picture_text_scan_schema") == 1
+    if record.get("picture_text_scan_schema") == 1:
+        return "exported" if record.get("picture_catalog_pending") else "ready"
+    return "failed" if record.get("picture_catalog_pending") else "legacy"
 
 
-def record_picture_scan_locked(game_path, works_dir, encoding, completed):
+def record_picture_scan_locked(game_path, works_dir, encoding, completed, *, exporting=False):
     path = project_settings_path(game_path, works_dir)
     document = _read_project_document(path)
     records = document.setdefault("game_paths", {})
     key = project_key(game_path)
+    record = records.setdefault(key, {"source_encoding": str(encoding)})
     if completed:
-        records.setdefault(key, {"source_encoding": str(encoding)})["picture_text_scan_schema"] = 1
-    elif "picture_text_scan_schema" in records.get(key, {}):
-        records[key].pop("picture_text_scan_schema")
+        record["picture_text_scan_schema"] = 1
     else:
-        return
+        record.pop("picture_text_scan_schema", None)
+    if exporting:
+        record["picture_catalog_pending"] = True
+    else:
+        record.pop("picture_catalog_pending", None)
     write_json_atomic(path, document)
+
+
+def picture_catalog_ready(game_path, works_dir):
+    path = project_settings_path(game_path, works_dir)
+    document = _read_project_document(path)
+    record = document.get("game_paths", {}).get(project_key(game_path), {})
+    if record.get("picture_text_scan_schema") == 1 and record.pop("picture_catalog_pending", False):
+        write_json_atomic(path, document)
 
 
 def record_game_encoding_locked(game_path, works_dir, encoding):

@@ -15,6 +15,7 @@ from threading import Lock
 from core.tasks.picture_preview_cache import PicturePreviewCache
 from core.engines import picture_blocks
 from core.engines import rm_picture_text as picture
+from core.engines.picture.catalog import Library
 from core.tasks.json_release import _extract_marker_type, _is_multiline_block_marker
 from core.tasks.translate import _reuse_translation_result
 from core.utils.task_control import exclusive_work
@@ -41,7 +42,7 @@ def _picture_blocks(lines):
 
 
 class PictureTranslations:
-    def __init__(self, project, encoding, language):
+    def __init__(self, project, encoding, language, *, only=None):
         self.project = project
         self.game = Path(project.game)
         self.scripts = self.game / "StringScripts"
@@ -50,7 +51,13 @@ class PictureTranslations:
         self.originals = self.storage / "original"
         self.rendered = picture.load_rendered_pictures(self.storage)
         self.file_names = picture.load_picture_filenames(self.storage)
-        self.assets, self.atlases = picture.load_layout(self.folder)
+        self.assets, self.atlases = picture.load_layout(self.folder) if (self.folder / "layout.json").is_file() else ({}, [])
+        if only is not None:
+            self.assets = {k: r for k, r in self.assets.items() if r["file"] in only}
+        self.library = Library(self.storage)
+        if only is None:
+            self.library.include_files(self.game, self.file_names,
+                                       {r["file"] for r in self.assets.values()} | self.rendered.keys())
         self.placements = picture.load_placements(self.folder)
         self.encoding, self.language = str(encoding), language
         self.settings = picture_blocks.editor_settings(self.folder)
@@ -112,14 +119,19 @@ class PictureTranslations:
                     if identifier in self.assets and text != self.assets[identifier]["text"]:
                         live[identifier].add(text)
         released = self.settings.get("released")
+        self.live = {k: min(values) for k, values in live.items() if values}
         self.search_terms = {}
+        self.unconfirmed = defaultdict(list)
         for key, region in self.assets.items():
+            if not project.readable:
+                self.grouped[region["file"]].append(key)
+                self.values[key] = region["text"]
+                self.fit[region["file"]] = False
+                self.search_terms[key] = self.text_search_terms(region["text"])
+                continue
             if region.get("cell_review"):
-                if region.get("cell_anchor") in self.refs:
-                    name = region["file"]
-                    self.grouped[name].append(key)
-                    self.values[key] = region["text"]
-                    self.search_terms[key] = self.text_search_terms(region["text"])
+                self.unconfirmed[region["file"]].append(key)
+                self.search_terms[key] = self.text_search_terms(region["text"])
                 continue
             if key not in self.refs:
                 continue
@@ -290,6 +302,8 @@ class PictureTranslations:
                 if fit or changed
                 else None
             )
+            if rendered is not None and (protected := self.library.decisions.get(filename, {}).get("protected")):
+                picture.check_protected(original, rendered, protected, regions[0][0])
         except (ValueError, OSError) as exc:
             return (
                 original,
@@ -351,59 +365,7 @@ class PictureTranslations:
                 self.glyphs.update(glyphs)
                 self.missing.update(batch - glyphs.keys())
 
-    def _confirm_cells(self, confirmations, additions, new_refs, changes):
-        following = defaultdict(list)
-        catalog_path = self.project.output.parent.parent / "untranslated/translation.json"
-        catalog = json.loads(catalog_path.read_text("utf-8-sig"))
-        # Keep candidates sharing an anchor in their exported layout order.
-        inserted_rows = {}
-        for key, region in self.assets.items():
-            if key not in confirmations:
-                continue
-            anchor = region["cell_anchor"]
-            additions[anchor].append((key, region["text"]))
-            new_refs[key] = []
-            for name, anchor_entry in self.refs[anchor]:
-                occurrence = int(anchor_entry.rsplit(" ", 1)[1])
-                entry = picture_blocks.entry_key(key, occurrence, region["text"])
-                pair = (name, entry)
-                row = dict(catalog[name][anchor_entry], picture_id=key,
-                           text_to_translate=region["text"], picture_type=region["picture_type"])
-                if new_refs[key]:
-                    row["picture_ref"] = list(new_refs[key][0])
-                else:
-                    row.pop("picture_ref", None)
-                inserted_rows[pair] = row
-                new_refs[key].append(pair)
-                following[name, anchor_entry].append(pair)
-
-        affected = {name for name, _ in following}
-        for name in affected:
-            rows = {}
-            for entry, meta in catalog[name].items():
-                rows[entry] = meta
-                for pair in following.get((name, entry), ()):
-                    rows[pair[1]] = inserted_rows[pair]
-            catalog[name] = rows
-        changes[catalog_path] = json.dumps(catalog, ensure_ascii=False, indent=2).encode("utf8")
-        for tree in (self.scripts, self.game / "StringScripts_Origin"):
-            folder = tree / "PictureText"
-            if not (folder / "layout.json").is_file():
-                continue
-            layout = json.loads((folder / "layout.json").read_text("utf8"))
-            for key in confirmations:
-                region = layout["assets"][key]
-                region.pop("cell_review")
-                region["cell_confirmed"] = True
-            changes[folder / "layout.json"] = json.dumps(layout, ensure_ascii=False).encode("utf8")
-            blocks = json.loads((folder / "blocks.json").read_text("utf8"))
-            for alias, block in blocks.items():
-                if any(anchor in block for anchor in additions):
-                    blocks[alias] = _rewrite_picture_blocks(block, {}, additions)
-            changes[folder / "blocks.json"] = json.dumps(blocks, ensure_ascii=False).encode("utf8")
-        return catalog, affected, following
-
-    def save(self, edits, widths, placements=None, *, confirmations=(), confirm=None):
+    def save(self, edits, widths, placements=None):
         # Update all references in the current scripts so retrying Import immediately
         # uses the correction. Keep unrelated released texts and partial JSON files.
         with exclusive_work(self.project.game, self.project.works_dir):
@@ -414,16 +376,10 @@ class PictureTranslations:
             )
             changes = {}
             catalog = self.project.source
-            additions = defaultdict(list)
-            new_refs = {}
-            if confirm is not None:
-                confirmations = {*confirmations, confirm}
-            if confirmations:
-                catalog, affected, following = self._confirm_cells(confirmations, additions, new_refs, changes)
             scripts = defaultdict(dict)
             for key, value in edits.items():
                 region = self.assets[key]
-                refs = new_refs[key] if key in new_refs else self.refs[key]
+                refs = self.refs[key]
                 for name, _ in refs:
                     scripts[self.scripts / name][key] = value
                 name, entry = refs[0]
@@ -457,7 +413,8 @@ class PictureTranslations:
             settings = dict(
                 self.settings,
                 result_file=self.output.name,
-                fit_width=sorted(k for k, on in {**self.fit, **widths}.items() if on),
+                fit_width=sorted(k for k, on in {**dict.fromkeys(self.settings.get("fit_width", ()), True),
+                                                 **self.fit, **widths}.items() if on),
             )
             if placements is not None and placements != self.placements:
                 sizes = {}
@@ -477,15 +434,10 @@ class PictureTranslations:
                 ):
                     if folder.is_dir():
                         changes[folder / "placements.json"] = payload
-            if confirmations:
-                for tree in (self.scripts, self.game / "StringScripts_Origin"):
-                    if (tree / "PictureText/layout.json").is_file():
-                        for name in affected:
-                            scripts.setdefault(tree / name, {})
             for path, values in scripts.items():
                 raw = path.read_bytes()
                 codec = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf8"
-                changes[path] = _rewrite_picture_blocks(raw.decode(codec), values, additions).encode(codec)
+                changes[path] = _rewrite_picture_blocks(raw.decode(codec), values).encode(codec)
             if edits or width_rows_changed:
                 changes[self.output] = (
                     json.dumps(results, ensure_ascii=False, indent=4) + "\n"
@@ -495,21 +447,12 @@ class PictureTranslations:
                     json.dumps(settings, ensure_ascii=False, indent=4) + "\n"
                 ).encode("utf8")
             _save_project_changes(changes)
-            if confirmations:
-                self.project.source = catalog
-                self.refs.update(new_refs)
-                for key in confirmations:
-                    self.assets[key].pop("cell_review")
-                    self.assets[key]["cell_confirmed"] = True
-                for group, items in self.project.groups.items():
-                    self.project.groups[group] = [
-                        pair for item in items for pair in (item, *following.get(item, ()))
-                    ]
             if edits or widths:
                 self.settings = settings
             if placements is not None:
                 self.placements = placements.copy()
             self.values.update(edits)
+            self.live.update(edits)
             self.fit.update(widths)
             for key in edits:
                 self.conflicts.pop(key, None)
@@ -545,22 +488,17 @@ def _save_project_changes(changes):
             tmp_path.unlink(missing_ok=True)
 
 
-def _rewrite_picture_blocks(text, values, additions):
+def _rewrite_picture_blocks(text, values):
     lines = io.StringIO(text, newline="").readlines()
     rewritten = []
     last = 0
     for start, end, identifier, _ in _picture_blocks(lines):
-        if identifier not in values and identifier not in additions:
+        if identifier not in values:
             continue
         nl = "\r\n" if lines[start].endswith("\r\n") else "\n"
         rewritten.extend(lines[last:start])
-        if identifier in values:
+        if values[identifier] is not None:
             rewritten.append(picture_blocks.format_block(identifier, values[identifier]).replace("\n", nl))
-        else:
-            rewritten.extend(lines[start:end])
-        for key, original in additions.get(identifier, ()):
-            block = picture_blocks.format_block(key, values.get(key, original))
-            rewritten.append(nl + block.replace("\n", nl))
         last = end
     rewritten.extend(lines[last:])
     return "".join(rewritten)

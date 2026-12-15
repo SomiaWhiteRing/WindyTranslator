@@ -14,6 +14,8 @@ class Plate(NamedTuple):
     outline: int
     protected: tuple = ()
     source_only: bool = False
+    sampled_repeat: bool = False
+    inner_shadow: int | None = None
 
     @classmethod
     def from_rgb(cls, tile, palette, exposed, covered, paper, shadow):
@@ -223,7 +225,7 @@ def _periodic(pixels, box, tile, free):
         phases = (rows % period) * period + columns
         plate = _repeat_plate(band, area, phases, tile, free)
         if plate is not None:
-            return plate
+            return plate, period
         if pairs.sum() >= period:
             # A stripe need not repeat vertically. Test the independent
             # rows and the two diagonal projections without guessing holes.
@@ -231,12 +233,12 @@ def _periodic(pixels, box, tile, free):
             phases = np.arange(len(tile))[:, None] * period + columns
             plate = _repeat_plate(strip, np.s_[:, area[1]], phases, tile, free, row_period=period)
             if plate is not None:
-                return plate
+                return plate, period
             for slope in (-1, 1):
                 phases = (columns + slope * rows) % period
                 plate = _repeat_plate(band, area, phases, tile, free)
                 if plate is not None:
-                    return plate
+                    return plate, period
 
 
 def _layered(pixels, box, tile, free):
@@ -321,7 +323,18 @@ def _backgrounds(pixels, box, ink, palette, outline):
         if shadow.any():
             shades = tile[shadow]
             shade = int(np.bincount(shades).argmax())
-            if np.any(tile[ink] == shade) or (edge and np.ptp(shades)):
+            if np.any(tile[ink] == shade):
+                continue
+            if edge and np.ptp(shades):
+                # On a three-colour, isolated label, the actual rim may
+                # have a broken pixel. Preserve its observed silhouette.
+                actual = tile == shade
+                free = tile[~(ink | actual)]
+                if (not free.size or np.ptp(free) or np.ptp(tile[ink])
+                        or 32 * np.count_nonzero(shadow ^ actual) > shadow.sum()
+                        or np.count_nonzero(pixels != free[0]) != actual.sum() + ink.sum()):
+                    continue
+                yield np.full_like(tile, free[0]), edge, actual, (), False
                 continue
         free = ~(ink | shadow)
         if not edge and shade is not None:
@@ -339,7 +352,7 @@ def _backgrounds(pixels, box, ink, palette, outline):
                 if aligned:
                     paper = tile[~(ink | actual)]
                     if paper.size and not np.ptp(paper):
-                        yield np.full_like(tile, paper[0]), edge, actual, ()
+                        yield np.full_like(tile, paper[0]), edge, actual, (), False
                         continue
                     shadow = shadow | extra
                     free &= ~extra
@@ -358,19 +371,43 @@ def _backgrounds(pixels, box, ink, palette, outline):
                     protected = tuple(map(tuple, np.argwhere(base != colors[counts.argmax()])[:, ::-1].tolist()))
                 else:
                     base = _two_tone(pixels, box, free, colors)
+                if base is None and shade is None and not np.ptp(tile[ink]) and not np.isin(tile[ink], colors).any():
+                    # A different coloured border around an inset character
+                    # is artwork. Only the common exposed paper can replace ink.
+                    paper, edge_color = colors[counts.argsort()[::-1]]
+                    accent = tile == edge_color
+                    yy, xx = np.nonzero(accent)
+                    inside = ink[yy.min():yy.max()+1, xx.min():xx.max()+1]
+                    if np.ptp(xx) <= len(tile) and inside.any() and (
+                            accent[yy.min(), xx.min():xx.max()+1].all()
+                            and accent[yy.max(), xx.min():xx.max()+1].all()
+                            and accent[yy.min():yy.max()+1, xx.min()].all()
+                            and not inside[[0, -1]].any()):
+                        base = np.where(ink, paper, tile)
+                        protected = tuple(zip(xx.tolist(), yy.tolist()))
             if base is None and len(colors) > 1 and not np.isin(tile[ink], colors).any():
                 repeats.append((free, edge, shadow))
         if base is not None:
-            yield base, edge, shadow, protected
+            yield base, edge, shadow, protected, False
     for free, edge, shadow in repeats:
-        plate = _periodic(pixels, box, tile, free)
-        if plate is None:
-            plate = _layered(pixels, box, tile, free)
-        yield plate, edge, shadow, ()
+        result = _periodic(pixels, box, tile, free)
+        if result is None:
+            yield _layered(pixels, box, tile, free), edge, shadow, (), True
+            continue
+        plate, period = result
+        # An exposed, textured scanline repeating across the panel
+        # witnesses a common fill, not just a pattern behind one word.
+        above, below = pixels[max(0, y - 2):y], pixels[b:b + 2]
+        # Leave the bezel out, but require two complete repeats in the interior.
+        border = len(tile) // 2
+        margin = np.vstack((above, below))[:, border:-border]
+        across = (margin[:, :-period] == margin[:, period:]).all(1)
+        witnessed = margin.shape[1] >= 2*period and np.any(across & (np.ptp(margin, axis=1) != 0))
+        yield plate, edge, shadow, (), not witnessed
 
 
 def _window_paper(pixels, box, ink, palette, windows):
-    """Reverse the engine's nearest-neighbour stretch of the System window."""
+    """Match the game's tiled or stretched System window at the original phase."""
     x, y, r, b = box
     tile = pixels[y:b, x:r]
     shadow = _cast_shadow(ink)
@@ -384,13 +421,14 @@ def _window_paper(pixels, box, ink, palette, windows):
     xx = (2 * np.arange(x, r) + 1) * 16 // pixels.shape[1]
     exposed = palette[tile[visible]]
     match = None
+    tiled = np.ix_(np.arange(y, b) % 32, np.arange(x, r) % 32)
     for window in windows:
-        paper = window[np.ix_(yy, xx)]
-        if not np.array_equal(paper[visible], exposed):
-            continue
-        if match is not None and not np.array_equal(match, paper):
-            return
-        match = paper
+        for paper in (window[np.ix_(yy, xx)], window[tiled]):
+            if not np.array_equal(paper[visible], exposed):
+                continue
+            if match is not None and not np.array_equal(match, paper):
+                return
+            match = paper
     if match is not None:
         return Plate.from_rgb(tile, palette, tile[visible], ~visible, match, shadow)
 
@@ -399,7 +437,21 @@ def prove_background(pixels, box, ink, palette, *, outline=0, tables=()):
     """Test whole layers, never individual pixels guessed to be defects."""
     x, y, r, b = box
     tile = pixels[y:b, x:r]
-    for base, edge, shadow, protected in _backgrounds(pixels, box, ink, palette, outline):
+    if outline == 2:
+        # A stroke around both the pen and its one-pixel cast. All
+        # three layers must have distinct, completely observed colours.
+        cast = _cast_shadow(ink)
+        shades = tile[cast]
+        if shades.size and not np.ptp(shades):
+            for edge, rim in _rims(ink | cast, 1):
+                border, paper = tile[rim], tile[~(ink | cast | rim)]
+                if not border.size or not paper.size or np.ptp(border) or np.ptp(paper):
+                    continue
+                colors = {int(shades[0]), int(border[0]), int(paper[0])}
+                if len(colors) == 3 and colors.isdisjoint(tile[ink].tolist()):
+                    return Plate(np.full_like(tile, paper[0]), int(border[0]), rim | cast, edge,
+                                 inner_shadow=int(shades[0]))
+    for base, edge, shadow, protected, repeated in _backgrounds(pixels, box, ink, palette, outline):
         if base is None or np.any(tile[ink] == base[ink]):
             continue
         shade = None
@@ -414,7 +466,7 @@ def prove_background(pixels, box, ink, palette, *, outline=0, tables=()):
                 continue
             shade = int(np.bincount(shades).argmax())
             shadow = seen
-        return Plate(base, shade, shadow, edge, protected)
+        return Plate(base, shade, shadow, edge, protected, sampled_repeat=repeated)
     if not outline and not np.ptp(tile[ink]):
         # Flood-filled lettering can retain its old dark paper in
         # enclosed counters. Restore those holes only for source redraw.

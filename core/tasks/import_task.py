@@ -96,12 +96,16 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             message_queue.put(("picture_overflow", (error.picture_id, str(error))))
 
         storage = rm_picture_text.picture_storage(Path(game_path), works_dir)
+        from core.engines.picture.catalog import Library
+        library = Library(storage)
+        outcomes = {}
         rendered = rm_picture_text.load_rendered_pictures(storage)
         file_names = rm_picture_text.load_picture_filenames(storage)
         pictures = rm_picture_text.stage_pictures(
             scripts_path, picture_texts, staging_path, target_encoding, font_language,
             on_overflow=warn_overflow, on_issue=on_picture_issue,
             import_pictures=import_pictures, storage=storage, rendered=rendered, file_names=file_names,
+            library=library, outcomes=outcomes,
         )
         if errors and failed_previews is not None:
             folder = scripts_path / "PictureText"
@@ -182,10 +186,33 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
                     changes.append((path, staged_file))
             if ini_temp_path is not None:
                 changes.append((Path(game_path) / "RPG_RT.ini", ini_temp_path))
-            from core.utils.file_system import write_json_atomic
-            update_state = (lambda: write_json_atomic(storage / "rendered.json", updated_rendered)
-                            ) if updated_rendered != rendered else None
-            _commit_import_files(changes, staging_path, update_state)
+            from core.tasks.picture_translation import _save_project_changes
+            state = {}
+            if updated_rendered != rendered:
+                state[storage / "rendered.json"] = json.dumps(updated_rendered).encode("utf-8")
+            if library.records:
+                resolved = False
+                for name, record in library.records.items():
+                    action, reason = outcomes.get(name, ("none", ""))
+                    if import_pictures and name in outcomes and action in ("write", "none") and (
+                            library.decisions.get(name, {}).pop("awaiting", None)):
+                        resolved = True
+                    if action == "none":
+                        record.pop("result", None)
+                    else:
+                        record["result"] = [action, reason]
+                state[storage / "inventory.json"] = json.dumps(library.records, ensure_ascii=False).encode("utf-8")
+                if resolved:
+                    state[storage / "decisions.json"] = json.dumps(library.decisions, ensure_ascii=False).encode("utf-8")
+            _commit_import_files(changes, staging_path, lambda: _save_project_changes(state))
+            if library.records:
+                message_queue.put(("picture_result", (game_path, len(library.pending()), False)))
+            if outcomes:
+                from collections import Counter
+                counts = Counter(op for op, _ in outcomes.values())
+                summary = (f"图片写入 {counts['write']}，恢复 {counts['restore']}，"
+                           f"保留 {counts['keep']}，跳过 {counts['skip']}，未变化 {counts['none']}")
+                message_queue.put(("log", ("normal", summary)))
         return result
 
 

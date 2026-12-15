@@ -26,7 +26,7 @@ def _command():
     root = Path(file_system.get_application_path())
     binary = root / "modules" / "PictureScan" / "worker" / "WindyPictureWorker.exe"
     # Old helpers contain their own recognizer and would silently use old rules.
-    if binary.is_file() and binary.with_name("picture-glyphs-v2").is_file():
+    if binary.is_file() and binary.with_name("picture-glyphs-v3").is_file():
         return [str(binary)]
     return None
 
@@ -148,6 +148,7 @@ def _main(request):
             file_names=settings["file_names"], source_language=settings["source_language"],
             on_issue=issue, report_status=lambda text: emit("status", text),
             map_references=refs,
+            inventory_path=Path(request).parent / "pictures.json",
         )
     except Exception as exc:
         log.exception("图片扫描助手失败")

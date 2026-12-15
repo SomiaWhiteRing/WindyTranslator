@@ -68,6 +68,7 @@ class TranslationProgress(ttk.Frame):
         self.picture_focus = None
         self.picture_warnings = (None, {})
         self.picture_editor = None
+        self.picture_requested = False
         self.path = ""
         self.generation = 0
         self.loading = None
@@ -149,11 +150,12 @@ class TranslationProgress(ttk.Frame):
             return
         self.loading = request
         loaded = queue.SimpleQueue()
+        language = self.app.config.get("translate_config", {}).get("source_language", "日语")
 
         def worker():
             try:
                 encoding = None if files_only else self.app.get_output_profile(path)["source_encoding"]
-                loaded.put(ProgressProject(path, self.app.works_dir, encoding, files_only=files_only))
+                loaded.put(ProgressProject(path, self.app.works_dir, encoding, files_only=files_only, source_language=language))
             except Exception as error:
                 loaded.put(error)
 
@@ -165,7 +167,7 @@ class TranslationProgress(ttk.Frame):
                 return
             self.loading = None
             result = loaded.get()
-            readable = isinstance(result, ProgressProject) and result.readable
+            readable = isinstance(result, ProgressProject) and (result.readable or result.has_pictures)
             self.app.main_window.set_progress_tab_visible(readable)
             if not readable:
                 self.project = None
@@ -182,6 +184,9 @@ class TranslationProgress(ttk.Frame):
                 if getattr(result, "scan_error", ""):
                     self.app.log_message(result.scan_error, "warning")
             self.recount()
+            if self.picture_requested and not files_only:
+                self.picture_requested = False
+                self.open_pictures(result=True)
             if self.editor and self.editor.winfo_exists():
                 self.editor.refresh()
 
@@ -299,7 +304,13 @@ class TranslationProgress(ttk.Frame):
             self.selected.update(eligible)
         self.controls()
 
-    def open_pictures(self):
+    def open_picture_result(self):
+        self.picture_requested = True
+        self.app.main_window.set_progress_tab_visible(True)
+        self.master.select(self)
+        self.refresh()
+
+    def open_pictures(self, *, result=False):
         if not self.enabled or not self.project or not self.project.has_pictures:
             return
         if self.picture_editor and self.picture_editor.winfo_exists():
@@ -311,7 +322,7 @@ class TranslationProgress(ttk.Frame):
         path, warnings = self.picture_warnings
         self.picture_editor = PictureTranslationDialog(self, self.app.get_output_profile(self.path)["target_encoding"],
             target_language_code(self.app.config.get("translate_config", {})), focus,
-            import_warnings=warnings if path == self.path else None)
+            import_warnings=warnings if path == self.path else None, result=result)
         self.picture_focus = None
 
     def open_file(self, index):

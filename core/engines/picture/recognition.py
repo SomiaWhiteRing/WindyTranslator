@@ -46,6 +46,8 @@ def _substantial(line):
     # Single cells still require evidence from their layout.
     if len(text) == 1:
         return line.letters[0].hit.shape.anchor and has_japanese_letters(text)
+    if re.fullmatch(r"\W*([ｦ-ﾝ])\1+\W*", text):
+        return False
     if line.column_start and line.column_end and re.fullmatch("[A-Za-z][A-Za-z .-]+", text):
         return True
     if sum(has_japanese_letters(c) for c in text) < 2:
@@ -129,7 +131,7 @@ def _short_label(proof, rows, pixels):
     if np.ptp(plate.pixels) or plate.shade is None:
         return False
     paper = plate.pixels[0, 0]
-    if (len(rows) == 1 and len(pixels) <= 2 * line.size
+    if (len(rows) == 1 and (len(pixels) <= 2 * line.size or plate.outline and len(pixels) <= 3 * line.size)
             and np.count_nonzero(pixels != paper) == ink.sum() + plate.shadow.sum()):
         return True
     if len(line.letters) > 1:
@@ -225,7 +227,7 @@ def _empty_tail(proof, pixels):
 
 def _complete(proof, pixels):
     line, (x, _, right, bottom), _, _ = proof
-    if _balanced(line.text, quotes=True):
+    if line.strip or _balanced(line.text, quotes=True):
         return True
     # A cropped right edge can omit the closing bracket of a note.
     # Keep the literal source only when the last cell itself is clipped.
@@ -427,6 +429,7 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
         if (
             line.size != size
             or plate.shade != first.shade
+            or plate.inner_shadow != first.inner_shadow
             or plate.outline != first.outline or plate.source_only != first.source_only
             or (plate.protected and len(parts) > 1)
         ):
@@ -501,7 +504,11 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
     }
     if pitch != 16:
         row["row_pitch"] = pitch
-    if len(parts) == 1 and parts[0][0].column_end is not None:
+    if len(parts) == 1 and size == 10 and (lift := max(c.dy for c in parts[0][0].letters)):
+        placement[1] += lift
+    if len(parts) == 1 and parts[0][0].strip:
+        row["slot_width"] = parts[0][0].column_end - x
+    elif len(parts) == 1 and parts[0][0].column_end is not None:
         row["preserve_right_margin"] = True
     if any(start != i * pitch for i, start in enumerate(baselines)):
         row["source_baselines"] = baselines
@@ -510,6 +517,8 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
         row["placement"]["row_indents"] = offsets
     if first.protected:
         row["preserved_pixels"] = first.protected
+    if any(part[3].sampled_repeat for part in parts):
+        row["sampled_repeat"] = True
     if first.shade is not None:
         row["source_shadow"] = _pack_mask(shadow)
         if first.source_only:
@@ -519,6 +528,8 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
             row["source_shadow_colors"] = _pack_pixels(original)
     if first.outline:
         row["outline"] = first.outline
+        if first.inner_shadow is not None:
+            row["inner_shadow"] = first.inner_shadow
     if sprites:
         row["inline_art"] = sprites
     elif {c.variant.bold for line, *_ in parts for c in line.letters if c.hit.shape.anchor} == {True}:
@@ -569,9 +580,12 @@ def _clipped_initial(line, pixels, alpha):
 
 def _without_prefix(line, pixels):
     # Prefixes remain on the original image, outside the writable region.
-    prefix = re.match(r"(?:[◆●■]+|[A-Za-zＡ-Ｚａ-ｚ]{1,6}(?:[:：](?!\d)|[+＋](?=[←↑→↓])))", line.text)
+    prefix = re.match(r"(?:[◆●■←→↑↓]+|[A-Za-zＡ-Ｚａ-ｚ]{1,6}(?:[:：](?!\d)|[+＋](?=[←↑→↓])))", line.text)
     protected = max(0, line.column_start)
-    if prefix:
+    if len(line.letters) > 1 and line.text.startswith((":", "：")) and line.box[0] > line.size:
+        protected = max(protected, line.letters[0].hit.right)
+        line = line._replace(letters=line.letters[1:])
+    elif prefix:
         protected = max(protected, line.letters[prefix.end() - 1].hit.right)
         line = line._replace(letters=line.letters[prefix.end() :])
     elif (len(pixels) == line.size and len(line.letters) > 1 and unicodedata.category(line.text[0]).startswith("P")
@@ -845,15 +859,37 @@ def _block_fields(candidates, pixels, palette, tables, alpha):
     return None if align == "left" else []
 
 
-def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sheet=False, pending=None):
-    """Only this gate may turn candidate text into editable fields."""
+def transparency_mask(transparency, mode=None):
     alpha = np.zeros(256, bool)
-    if isinstance(transparency, int):
+    # Indexed RM pictures ignore nonzero PNG transparency keys.
+    if isinstance(transparency, int) and (mode != "P" or not transparency):
         alpha[transparency] = True
     elif isinstance(transparency, bytes):
         alpha[: len(transparency)] = np.frombuffer(transparency, np.uint8) != 255
+    return alpha
+
+
+def _quoted_parts(proved):
+    # A space before a highlighted value is not spare width. The surrounding
+    # quotation witnesses completeness without joining across the reserved slot.
+    indexes = set()
+    for i, (first, (x, y, right, _), *_) in enumerate(proved[:-2]):
+        if not first.text.startswith(("「", "『")) or _balanced(first.text, quotes=True):
+            continue
+        middle, (left, t, _, _), *_ = proved[i+1]
+        last, (end_x, end_y, _, _), *_ = proved[i+2]
+        if (t == y and left - right >= first.size // 2 and first.size <= end_y - y <= first.size * 2
+                and abs(end_x - x) <= first.size * 2 and last.text.endswith(("」", "』"))
+                and _balanced(first.text + middle.text + last.text, quotes=True)):
+            indexes.update((i, i+1, i+2))
+    return indexes
+
+
+def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sheet=False, pending=None, mode=None):
+    """Only this gate may turn candidate text into automatic fields."""
+    alpha = transparency_mask(transparency, mode)
     occupied = [(r["x"], r["y"], r["x"] + r["width"], r["y"] + r["height"]) for r in existing]
-    lines = [joining.punctuation(line, pixels) for line in lines]
+    lines = [line for line in lines if joining.UNKNOWN not in line.text]
     if lines and not existing and not sheet:
         regions = _block_fields(lines, pixels, palette, tables, alpha)
         if regions is not None:
@@ -888,10 +924,19 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
         if banner:
             return [banner]
     rows = [(box[0], box[1], line.text) for line, box, _, _ in proved]
+    quoted = _quoted_parts(proved)
     groups = {} if existing else {g[0]: g for g in joining.paragraphs(rows)}
     regions = []
     used = set()
     for i, proof in enumerate(proved):
+        if i in quoted:
+            row = _region([proof], pixels, palette, tables)
+            if i+1 < len(rows) and rows[i+1][1] == rows[i][1]:
+                row["preserve_right_margin"] = True
+            elif rows[i-1][1] == rows[i][1]:
+                row["preserve_left_margin"] = True
+            regions.append(row)
+            continue
         if column := vertical.get(proof[1]):
             if proof is column[0]:
                 row = _region(column, pixels, palette, tables, pitch=column[1][1][1]-column[0][1][1])
@@ -924,14 +969,33 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
     return regions
 
 
-def recognize(image, tables, *, existing=(), sheet=False, pending=None):
+def _unread(lines, regions, scale, pixels):
+    """Keep locations for review, never speculative text in the translation catalog."""
+    for line in lines:
+        x, y, right, bottom = line.box
+        if any(r["x"] < right and r["y"] <= y + line.size // 2 < r["y"] + r["height"]
+               and x < r["x"] + r["width"] for r in regions):
+            continue
+        if not _substantial(line):
+            continue
+        line = joining.unresolved(line, pixels)
+        anchors = sum(c.hit.shape.anchor for c in line.letters)
+        item = {"box": [max(0, v * scale) for v in (x, y, right, bottom)], "text": line.text,
+                "size": line.size, "scale": scale}
+        if joining.UNKNOWN in line.text or anchors >= 3:
+            item["blocking"] = True
+            item["reason"] = "reading" if joining.UNKNOWN in line.text else "incomplete"
+        yield item
+
+
+def raster(image, *, whole):
     indexed = _indexed(image)
     if indexed is None:
         return
     pixels = np.asarray(indexed)
     palette = _palette(indexed)
     scale = 1
-    if not sheet and not existing and not any(d % 2 for d in pixels.shape):
+    if whole and not any(d % 2 for d in pixels.shape):
         small = pixels[::2, ::2]
         if (
             np.array_equal(small, pixels[1::2, ::2])
@@ -939,7 +1003,15 @@ def recognize(image, tables, *, existing=(), sheet=False, pending=None):
             and np.array_equal(small, pixels[1::2, 1::2])
         ):
             pixels, scale = small, 2
-    candidates = list(joining.lines(locate(pixels, palette), pixels))
+    return pixels, palette, scale, indexed.info.get("transparency")
+
+
+def recognize(image, tables, *, existing=(), sheet=False, pending=None, review=None):
+    source = raster(image, whole=not (sheet or existing))
+    if source is None:
+        return
+    pixels, palette, scale, transparency = source
+    candidates = list(joining.candidates(locate(pixels, palette), pixels))
     # Cross-image evidence is limited to a whole, isolated, opaque line.
     share = (
         pending is not None
@@ -950,11 +1022,6 @@ def recognize(image, tables, *, existing=(), sheet=False, pending=None):
         and not existing
         and not sheet
     )
-    # Indexed RM pictures ignore PNG tRNS. A nonzero key neither hides
-    # that ink nor proves that the event makes slot zero transparent.
-    transparency = indexed.info.get("transparency")
-    if image.mode == "P" and isinstance(transparency, int) and transparency != 0:
-        transparency = None
     regions = fields(
         pixels,
         palette,
@@ -963,7 +1030,16 @@ def recognize(image, tables, *, existing=(), sheet=False, pending=None):
         existing=existing,
         sheet=sheet,
         pending=pending if share else None,
-        transparency=transparency,
+        transparency=transparency, mode=image.mode,
     )
+    if regions and any(r.get("sampled_repeat") for r in regions):
+        # A map visible through a dialogue window can repeat under just a
+        # name or a syllable. Verify the surface across the text column.
+        missing = list(_unread(candidates, regions, scale, pixels))
+        regions = [r for r in regions if not r.get("sampled_repeat") or not any(
+            h.get("blocking") and abs(h["box"][0] - r["x"] * scale) <= h["size"] * scale
+            and abs(h["box"][1] - r["y"] * scale) <= h["size"] * 2 * scale for h in missing)]
+    if review is not None:
+        review.extend(_unread(candidates, regions, scale, pixels))
     if regions:
         return image, scale, regions

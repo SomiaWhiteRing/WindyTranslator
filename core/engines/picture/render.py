@@ -14,6 +14,7 @@ from core.engines.picture_blocks import PictureLayoutError, PictureWidthError
 from core.utils.message_widths import query_glyphs
 from core.utils.text_processing import has_japanese_letters
 
+from .background import _rims
 from .bitmap import (
     OUTLINES,
     COLOR,
@@ -106,14 +107,12 @@ def _inline_styled_lines(region, text):
     art=region.get("inline_art")
     if not art:
         default = region.get("source_default_style", "0")
-        if (default == "0" and region.get("atlas") is None and region.get("ink_palette")
-                and not COLOR.search(text)):
-            source = region.get("text", "")
-            tags = set(COLOR.findall(source))
-            if COLOR.match(source) and len(tags) == 1:
-                measured = next(iter(tags))
-                if measured.startswith("#") and measured in region.get("styles", {}):
-                    default = measured
+        if default == "0" and region.get("styles") and not COLOR.search(text):
+            # When every original letter has a measured style, the System
+            # default may have no contrast with this panel at all.
+            tags = Counter(style for row in _styled_lines(region["text"]) for char, style in row if char.strip())
+            if tags and tags.keys() <= region["styles"].keys():
+                default = tags.most_common(1)[0][0]
         return _styled_lines(text, default)
     if any(0xE000<=ord(c)<0xE100 for c in text):
         raise PictureLayoutError(region,1,0,"图案占位符无效")
@@ -815,6 +814,24 @@ class _RegionPainter:
     def _select_colors(self):
         self.observed_ids = ()
         self.retained_ramps={}
+        # A quantized indexed picture may have both an approximate System
+        # match and an exact sampled ramp. Prefer the source indices when
+        # that single ramp accounts for every foreground pixel on the line.
+        if (not self.same_letters and self.region.get("styles") and self.region.get("ink_palette")
+                and self.surface.original.mode == "P" and self.surface.transparent is None
+                and len(self.original_lines) == 1 and not self.sprites):
+            ids = _unpack_pixels(self.region["ink_palette"])
+            yy, _ = np.nonzero(_unpack_mask(self.region["ink"], count=16*self.region["width"]).reshape(16, -1))
+            colors = np.asarray(self.surface.colors, dtype=np.int32)
+            for tag in self.region["styles"]:
+                tile = self._texture(tag)
+                if (len(yy) == len(ids) and len(ids) and np.array_equal(tile[(yy+2) % 16, 0], colors[ids])
+                        and not np.ptp(tile, axis=1).any() and not np.isin(ids, _source_paper(self.region)).any()):
+                    ramp = np.unique(ids)
+                    self.retained_ramps[tag] = ramp.tolist()
+                    if self.automatic_style:
+                        self.target_lines = [[(char, tag) for char, _ in row] for row in self.target_lines]
+                    break
         if self.surface.reuse_palette and not self.automatic_style and not self.override and not self.same_letters:
             reserved = self.surface.reserved
             # On an opaque, full palette the original pen can be slot zero.
@@ -1033,7 +1050,7 @@ class _RegionPainter:
                         self.y, self.clip_top, self.allowed_pixels = fit
                         self.h = len(self.allowed_pixels)
                 self.baseline_shift = self.y - self.placement["bounds"][1] + original_clip - self.clip_top
-        if self.placement and not self.override and self.allowed_pixels is None:
+        if self.placement and self.allowed_pixels is None:
             self.allowed_pixels = _protect_margin(self.region, self.x, self.y, self.w, self.h, None)
 
     def _begin_paint(self):
@@ -1221,12 +1238,7 @@ class _RegionPainter:
                 fits[blocked] = False
         if not fits.all():
             sy, sx, yy, xx = sy[fits], sx[fits], yy[fits], xx[fits]
-        if casts_shadow and self.outline:
-            for dy, dx in self.outline:
-                dy, dx = sy + dy, sx + dx
-                fits = (dy >= 0) & (dy < self.h) & (dx >= 0) & (dx < self.w)
-                self.draw_shadow(dy[fits], dx[fits], self.region["shadow"])
-        elif casts_shadow:
+        if casts_shadow and not self.outline:
             dy, dx = self.region.get("shadow_offset", (1, 1))
             py, px = sy + dy, sx + dx
             fits = (py >= 0) & (py < self.h) & (px >= 0) & (px < self.w)
@@ -1280,6 +1292,16 @@ class _RegionPainter:
         return index
 
     def _finish_paint(self):
+        if self.outline:
+            pen = self.touched == 2
+            if (shade := self.region.get("inner_shadow")) is not None:
+                cast = _cast_shadow(pen)
+                self.draw_shadow(*np.nonzero(cast), shade)
+                pen |= cast
+            for edge, rim in _rims(pen, self.rim):
+                if edge == len(self.outline):
+                    self.draw_shadow(*np.nonzero(rim), self.region["shadow"])
+                    break
         if self.prior is not None:
             if self.first_contact is not None:
                 line, column, char, px, py = self.first_contact

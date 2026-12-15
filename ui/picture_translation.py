@@ -76,6 +76,8 @@ class PictureRow(ttk.Frame):
 
         self.region_select = ttk.Combobox(self, state="readonly", width=16, postcommand=self.region_choices)
         self.region_select.bind("<<ComboboxSelected>>", self.switch_region)
+        ttk.Button(self, text="校正原文", padding=(5, 0), width=8,
+                   command=lambda: dialog.show("all", self.name, self.key)).grid(row=0, column=1, sticky="e", padx=4)
         self.fit = tk.BooleanVar(self)
         self.check = ttk.Checkbutton(
             self,
@@ -83,7 +85,6 @@ class PictureRow(ttk.Frame):
             variable=self.fit,
             command=self.fit_changed,
         )
-        self.confirm_button = ttk.Button(self, command=self.confirm_cell)
         self.boxes = []
         for col in (1, 2):
             frame = ttk.Frame(self)
@@ -188,22 +189,11 @@ class PictureRow(ttk.Frame):
             box.delete("1.0", "end")
             box.insert("1.0", text)
             box.edit_modified(False)
-            if i == 0 or self.dialog.awaiting_confirmation(self.key):
+            if i == 0:
                 box.configure(state="disabled")
             else:
                 box.edit_reset()
-        if self.dialog.awaiting_confirmation(self.key):
-            char = COLOR.sub("", self.dialog.model.assets[self.key]["text"])
-            self.confirm_button.configure(text=f"确认识别为「{char}」")
-            self.confirm_button.grid(row=0, column=2, sticky="e")
-        else:
-            self.confirm_button.grid_remove()
         self.mark()
-
-    def confirm_cell(self):
-        self.dialog.confirmations.add(self.key)
-        self.load_text()
-        self.dialog.changed(self.name)
 
     def switch_region(self, _):
         self.select_region(self.region_keys[self.region_select.current()])
@@ -240,7 +230,7 @@ class PictureRow(ttk.Frame):
         label = COLOR.sub("", region["text"]).partition("\n")[0][:18]
         if self.dialog.problems.get(key):
             label += " · 无法导入"
-        elif self.dialog.awaiting_confirmation(key) or self.review(key):
+        elif self.review(key):
             label += " · 待确认"
         return frame + label
 
@@ -379,7 +369,7 @@ class PictureRow(ttk.Frame):
             self.switch_region(None)
         self.selected = True
         self.draw(reset=True)
-        if self.review(k) and not self.dialog.awaiting_confirmation(k):
+        if self.review(k):
             self.show_layout()
 
     def placement(self, key):
@@ -477,8 +467,7 @@ class PictureRow(ttk.Frame):
             if switched:
                 self.load_text()
             self.outline()
-            if not self.dialog.awaiting_confirmation(key):
-                self.show_layout()
+            self.show_layout()
             return
         if self.layout_bar is not None:
             self.close_layout()
@@ -648,10 +637,11 @@ class PictureRow(ttk.Frame):
 
 class PictureTranslationDialog(tk.Toplevel):
     def __init__(
-        self, panel, encoding, language, focus_file=None, *, subtype="picture", import_warnings=None
+        self, panel, encoding, language, focus_file=None, *, subtype="picture", import_warnings=None, result=False
     ):
         super().__init__(panel)
         self.panel, self.focus_file = panel, focus_file
+        self.result = result
         self.import_warnings = import_warnings or {}
         self.title("图片翻译")
         self.geometry("1140x670")
@@ -691,7 +681,6 @@ class PictureTranslationDialog(tk.Toplevel):
         self.views = {}
         self.tabs, self.positions, self.region_choice = {}, {}, {}
         self.zooms = {}
-        self.confirmations = set()
         self.dirty_texts, self.dirty_widths, self.dirty_layout = set(), set(), set()
         self.problems, self.revision, self.ready_at = {}, {}, {}
         self.error_files = set()
@@ -703,9 +692,24 @@ class PictureTranslationDialog(tk.Toplevel):
         self.cache_pixels = 0
         self.active = None
         self.paint_timer = None
-        self.rowconfigure(2, weight=1)
+        self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
-        toolbar = ttk.Frame(self, padding=(6, 5))
+        self.review = None
+        self.mode = tk.StringVar(self, "translate")
+        self.page = "translate"
+        self.nav = {}
+        bar = ttk.Frame(self, padding=(6, 4))
+        bar.grid(row=0, column=0, sticky="ew")
+        for value, label in (("translate", "翻译"), ("pending", "待处理"), ("all", "全部素材"), ("check", "导入检查")):
+            tab = ttk.Radiobutton(bar, style="Toolbutton", variable=self.mode, text=label, value=value,
+                                  command=lambda v=value: self.show(v), padding=(11, 3))
+            tab.pack(side="left", padx=(0, 2))
+            self.nav[value] = tab
+        self.body = body = ttk.Frame(self)
+        body.grid(row=1, column=0, sticky="nsew")
+        body.rowconfigure(2, weight=1)
+        body.columnconfigure(0, weight=1)
+        toolbar = ttk.Frame(body, padding=(6, 5))
         toolbar.grid(row=0, column=0, columnspan=2, sticky="ew")
         toolbar.columnconfigure(1, weight=1)
         self.type_box = picture_type_filter(toolbar, self.change_type, initial=subtype)
@@ -715,14 +719,14 @@ class PictureTranslationDialog(tk.Toplevel):
         self.issues_first = tk.BooleanVar(self, value=False)
         ttk.Checkbutton(toolbar, text="待修改条目置顶", variable=self.issues_first,
                         command=self.filter_list).grid(row=0, column=2, sticky="w")
-        header = ttk.Frame(self, padding=(6, 3))
+        header = ttk.Frame(body, padding=(6, 3))
         header.grid(row=1, column=0, sticky="ew")
         columns(header)
         for i, title in enumerate(("图片演示", "原文", "译文")):
             ttk.Label(header, text=title).grid(row=0, column=i, sticky="w", padx=4)
-        self.sheet = tk.Canvas(self, highlightthickness=0, borderwidth=0, yscrollincrement=16)
+        self.sheet = tk.Canvas(body, highlightthickness=0, borderwidth=0, yscrollincrement=16)
         self.sheet.grid(row=2, column=0, sticky="nsew")
-        scroll = ttk.Scrollbar(self, command=self.scroll_view)
+        scroll = ttk.Scrollbar(body, command=self.scroll_view)
         scroll.grid(row=2, column=1, sticky="ns")
         self.sheet.configure(
             yscrollcommand=lambda a, b: (scroll.set(a, b), self.schedule_paint())
@@ -731,7 +735,7 @@ class PictureTranslationDialog(tk.Toplevel):
         self.sheet.bind("<ButtonPress-1>", self.drag_start)
         self.sheet.bind("<B1-Motion>", self.drag_list)
         self.bind("<MouseWheel>", self.wheel)
-        footer = ttk.Frame(self, padding=(8, 5))
+        footer = ttk.Frame(body, padding=(8, 5))
         footer.grid(row=3, column=0, columnspan=2, sticky="ew")
         self.count = ttk.Label(footer)
         self.count.pack(side="left")
@@ -743,10 +747,88 @@ class PictureTranslationDialog(tk.Toplevel):
         self.save_button.pack(side="right", padx=6)
         self.status = ttk.Label(footer, text="读取图片文字…", anchor="w")
         self.status.pack(side="left", fill="x", expand=True, padx=6)
-        self.bind("<Control-s>", lambda _: self.save())
+        self.bind("<Control-s>", lambda _: self.save() if self.page == "translate" else self.review.save())
+        self.bind("<Control-Return>", lambda _: self.review.save(advance=True) if self.page != "translate" else self.save())
+        self.bind("<Escape>", lambda _: self.review.cancel() if self.page != "translate" else None)
         self.bind("<ButtonPress-1>", self.leave_layout, add="+")
         self.bind("<FocusIn>", self.leave_layout, add="+")
         self.poll_timer = self.after(20, self.poll)
+
+    def show(self, page, name=None, key=None):
+        self.mode.set(self.page)
+        if not self.model:
+            return
+        if self.page != "translate" and not self.review.leave():
+            return
+        if (self.page == "translate" and self.has_edits() and page != "translate" and
+                (not messagebox.askokcancel("图片翻译", "保存译文后切换？", parent=self) or not self.save())):
+            return
+        self.page = page
+        self.mode.set(page)
+        if page == "translate":
+            if self.review:
+                self.review.grid_remove()
+            self.body.grid()
+            if name in self.model.grouped:
+                if name not in self.names or key and key not in self.visible_keys[name]:
+                    self.type_box.set("全部图片")
+                    self.subtype = "picture"
+                    self.query.set("")
+                    if self.search_timer:
+                        self.after_cancel(self.search_timer)
+                    self.apply_search()
+                if key in self.model.grouped[name]:
+                    self.region_choice[name] = key
+                    if name in self.views:
+                        self.views[name].select_region(key)
+                    self.focus_key(key)
+                self.focus_file = name
+                self.sheet.yview_moveto(self.names.index(name) / len(self.names))
+            self.schedule_paint()
+        else:
+            self.body.grid_remove()
+            if self.review is None:
+                from .picture_review import Review
+                self.review = Review(self)
+            self.review.grid(row=1, column=0, sticky="nsew")
+            self.review.show(page, name, key)
+
+    def install(self, model):
+        """Discard previews tied to an old layout without reopening the dialog."""
+        for _, _, stop in self.preview_jobs.values():
+            stop.set()
+        for row in self.views.values():
+            row.destroy()
+        self.views.clear()
+        self.sheet.delete("all")
+        for collection in (self.pending, self.cache, self.preview_jobs, self.checked, self.unverified,
+                           self.cache_misses, self.error_files, self.problems, self.revision, self.ready_at):
+            collection.clear()
+        self.cache_pixels = 0
+        self.cache_window = self.thumbnail_window = ()
+        self.active = self.match_filter = None
+        self.validation = iter(())
+        self.panel.project = model.project
+        self.panel.recount()
+        self.model = model
+        self.texts = model.values.copy()
+        self.placements = model.placements.copy()
+        self.widths = model.fit.copy()
+        self.problems.update(model.known_problems)
+        self.error_files.update(model.assets[k]["file"] for k in self.problems)
+        self.filter_list()
+        self.update_tabs()
+
+    def update_tabs(self):
+        from core.tasks.picture_review import status
+
+        from .picture_review import PENDING
+        names = self.model.library.records
+        count = sum(status(self.model, name, self.error_files) in PENDING for name in names)
+        self.nav["pending"].configure(text=f"待处理 {count}" if count else "待处理")
+        self.nav["all"].configure(text=f"全部素材 {len(names)}")
+        self.nav["translate"].state(["!disabled" if self.panel.project.readable and self.model.grouped else "disabled"])
+        self.nav["check"].state(["!disabled" if self.panel.project.readable else "disabled"])
 
     def drag_start(self, e):
         self.sheet.scan_mark(0, e.y_root)
@@ -761,6 +843,8 @@ class PictureTranslationDialog(tk.Toplevel):
         self.schedule_paint()
 
     def wheel(self, e):
+        if self.page != "translate":
+            return
         self.sheet.yview_scroll(
             (-1 if e.delta > 0 else 1) * max(1, abs(e.delta) // 120), "units"
         )
@@ -784,6 +868,8 @@ class PictureTranslationDialog(tk.Toplevel):
 
     def paint(self):
         self.paint_timer = None
+        if self.page != "translate":
+            return
         start, capacity = self.viewport()
         visible = self.names[start:start + capacity]
         visible_set = set(visible)
@@ -1000,11 +1086,8 @@ class PictureTranslationDialog(tk.Toplevel):
                     and not str(event.widget).startswith(str(row) + ".")):
                 row.close_layout()
 
-    def awaiting_confirmation(self, key):
-        return self.model.assets[key].get("cell_review") and key not in self.confirmations
-
     def has_edits(self):
-        return bool(self.confirmations or self.dirty_texts or self.dirty_widths or self.dirty_layout)
+        return bool(self.dirty_texts or self.dirty_widths or self.dirty_layout)
 
     def update_save(self):
         enabled = self.has_edits() or self.active in self.model.conflicts
@@ -1185,6 +1268,13 @@ class PictureTranslationDialog(tk.Toplevel):
                     self.focus_file = name
                     self.sheet.yview_moveto(self.names.index(name) / len(self.names))
                 self.status.configure(text="")
+                self.update_tabs()
+                if self.result:
+                    self.show("pending" if self.panel.project.readable and self.model.library.pending() else "all", name)
+                elif name in self.model.library.records and name in self.import_warnings:
+                    self.show("pending", name)
+                elif not self.model.grouped or not self.panel.project.readable:
+                    self.show("all", name)
             elif isinstance(self.job, list):
                 for name, version, issues in self.future.result():
                     if version != self.revision.get(name, 0) or not self.issues_first.get() or name not in self.visible_keys:
@@ -1198,7 +1288,7 @@ class PictureTranslationDialog(tk.Toplevel):
             else:
                 self.finish_preview(*self.job, self.future)
                 self.future = None
-        if self.model is not None:
+        if self.model is not None and self.page == "translate":
             self.schedule_previews()
         if self.list_dirty and self.search_timer is None and monotonic() >= self.reorder_after:
             # Text, preview and alignment controls belong to the same edit.
@@ -1310,13 +1400,12 @@ class PictureTranslationDialog(tk.Toplevel):
         edits = {key: self.texts[key] for key in sorted(self.dirty_texts)}
         if self.active in self.model.conflicts:
             edits[self.active] = self.texts[self.active]
-        if self.confirmations or edits or widths or self.dirty_layout:
+        if edits or widths or self.dirty_layout:
             try:
-                self.model.save(edits, widths, self.placements, confirmations=self.confirmations)
+                self.model.save(edits, widths, self.placements)
             except PREVIEW_ERRORS as exc:
                 self.status.configure(text=str(exc), foreground="#9c291c")
                 return False
-            self.confirmations.clear()
             self.dirty_texts.clear()
             self.dirty_widths.clear()
             self.dirty_layout.clear()
@@ -1328,6 +1417,8 @@ class PictureTranslationDialog(tk.Toplevel):
         return True
 
     def close(self):
+        if self.review and not self.review.leave():
+            return
         if self.model:
             for row in self.views.values():
                 row.edited()
@@ -1351,5 +1442,7 @@ class PictureTranslationDialog(tk.Toplevel):
             stop.set()
         self.renderers.shutdown(wait=False, cancel_futures=True)
         self.executor.shutdown(wait=False, cancel_futures=True)
+        if self.review:
+            self.review.stop()
         self.destroy()
         self.panel.refresh()

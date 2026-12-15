@@ -92,7 +92,7 @@ class PicturePreviewCache:
         return PicturePreviewCache.digest([list(texts.items()), fit, placements, _stamp(storage / "original" / name),
                                            (file_names or {}).get(name, name),
                                            _stamp(picture.graphic_path(game, (file_names or {}).get(name, name))),
-                                           _stamp(storage / "rendered.json")])
+                                           _stamp(storage / "rendered.json"), _stamp(storage / "decisions.json")])
 
     def signature(self, name, texts, fit, placements):
         return self.file_signature(self.game, self.storage, name, texts, fit, placements, self.file_names)

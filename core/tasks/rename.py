@@ -88,14 +88,15 @@ def _create_input_txt(lmt_path, source_encoding):
 
 # --- 主任务函数 ---
 def _picture_identities(game, storage, file_names):
+    from core.engines.picture.catalog import read_records
+    from core.engines.picture.layout import graphic_path
+
     originals = storage / "original"
     identities = {}
-    for backup in originals.rglob("*"):
-        if not backup.is_file():
-            continue
-        old = backup.relative_to(originals).as_posix()
-        name = file_names.get(old, old)
-        path = game / name if "/" in name else game / "Picture" / name
+    names = set(read_records(storage / "inventory.json"))
+    names.update(p.relative_to(originals).as_posix() for p in originals.rglob("*") if p.is_file())
+    for old in names:
+        path = graphic_path(game, file_names.get(old, old))
         if path.is_file():
             stat = path.stat()
             if stat.st_ino:

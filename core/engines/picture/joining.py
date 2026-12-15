@@ -9,9 +9,10 @@ from typing import NamedTuple
 
 import numpy as np
 
-from core.engines.rm_small_text import Hit, Shape, Variant, measured_cell
+from core.engines.rm_small_text import Hit, Shape, Variant, font_index, measured_cell
 
 BUTTON = re.compile(r"[\[［][^\[\]［］]+[\]］]")
+UNKNOWN = "\ufffd"  # Outside the source faces. A literal □ is a valid command symbol.
 
 
 class Letter(NamedTuple):
@@ -34,6 +35,7 @@ class Line(NamedTuple):
     letters: tuple[Letter, ...]
     column_end: int | None = None
     column_start: int = 0
+    strip: bool = False
 
     @property
     def box(self):
@@ -131,8 +133,161 @@ def spacer(x, width, face, size, char="　"):
     return Letter(Hit(x, x, Shape(size, b"", (space,), 0, False)), space)
 
 
+def _marked_kana(line, pixels):
+    """Read a detached voicing sign only at the upper right of its own kana."""
+    if line.top < 2 or line.box[3] > len(pixels) or any(c.dy for c in line.letters):
+        return line
+    signs = {((0, 0), (0, 2), (1, 1), (1, 3)): "\u3099", ((0, 1), (1, 0), (1, 2), (2, 1)): "\u309a"}
+    letters = []
+    band = pixels[line.top-2:line.top+line.size]
+    changed = False
+    for i, c in enumerate(line.letters):
+        letters.append(c._replace(dy=2))
+        if not ("ぁ" <= c.variant.char <= "ヺ") or not c.hit.shape.area:
+            continue
+        l, r = c.hit.left, c.hit.right
+        mask = c.hit.shape.mask().astype(bool)
+        ink = band[2:, l:r][mask]
+        if np.ptp(ink):
+            continue
+        end = min(r + 4, line.letters[i+1].hit.left if i+1 < len(line.letters) else band.shape[1])
+        extra = band[:3, l:end] == ink[0]
+        extra[2, :r-l] &= ~mask[0]
+        yy, xx = np.nonzero(extra)
+        if len(yy) != 4 or xx.min() < r - l - 1:
+            continue
+        mark = signs.get(tuple(zip(yy-yy.min(), xx-xx.min())))
+        if not mark:
+            continue
+        char = unicodedata.normalize("NFC", c.variant.char + mark)
+        if len(char) != 1:
+            continue
+        right = l + int(xx.max()) + 1
+        cell = np.zeros((line.size+2, right-l), bool)
+        cell[2:, :r-l] = mask
+        cell[yy, xx] = True
+        letters[-1] = _observed(l, cell, c.variant._replace(char=char))
+        changed = True
+    return line._replace(top=line.top-2, letters=tuple(letters)) if changed else line
+
+
+def _observed(x, mask, variant):
+    columns = (1 << np.arange(len(mask), dtype=np.uint16)) @ mask
+    shape = Shape(len(mask), columns.astype("<u2").tobytes(), (variant,), int(mask.sum()), False)
+    return Letter(Hit(x, x + mask.shape[1], shape), variant)
+
+
+def _tight_letters(line, pixels):
+    """Use the measured space between two letters of a single-colour face.
+
+    Neighbouring glyphs can share a column. Its pixels must be exactly
+    the union of both lost edges. A narrow mark cannot start a word.
+    """
+    if line.top < 0 or line.top + line.size > len(pixels) or len(line.letters) < 2:
+        return line
+    band = pixels[line.top:line.top+line.size]
+    letters = list(line.letters)
+    for i in range(len(letters)-2, -1, -1):
+        a = letters[i]
+        j = i + 1
+        if letters[j].variant.char == "　":
+            j += 1
+        if not a.hit.shape.area or j == len(letters):
+            continue
+        b = letters[j]
+        # A narrow Latin key can share a bitmap with a full-width Greek
+        # letter. Only prefer the half-cell reading when the next origin
+        # actually rules out a full advance.
+        if ("Α" <= a.variant.char <= "Я" and b.origin < a.end
+                and a.hit.right - a.hit.left <= line.size // 2 and b.hit.shape.anchor):
+            key = measured_cell(a.hit.shape.mask(), line.size // 2)
+            if key and key.isascii() and key.isupper():
+                letters[i] = a = a._replace(variant=a.variant._replace(char=key))
+        x, end = a.hit.right, b.hit.left
+        if not b.hit.shape.area or not 0 < end-x <= line.size + 2 or a.variant.face != b.variant.face:
+            continue
+        mark = band[:, x:end]
+        if not np.ptp(mark):
+            continue
+        pen = band[:, a.hit.left:x][a.hit.shape.mask() != 0]
+        if not len(pen) or np.ptp(pen) or not np.all(band[:, end:b.hit.right][b.hit.shape.mask() != 0] == pen[0]):
+            continue
+        mask = mark == pen[0]
+        if not mask.any():
+            continue
+        if end == x+1 and a.variant.missing_column > 0 > b.variant.missing_column:
+            union = a.variant.missing_column | -b.variant.missing_column
+            if int((1 << np.arange(line.size)) @ mask[:, 0]) == union:
+                letters[i] = _observed(a.hit.left, np.hstack((a.hit.shape.mask(), mask)), a.variant)
+            continue
+        if not a.hit.shape.anchor:
+            continue
+        left, right = np.flatnonzero(mask.any(0))[[0, -1]]
+        patch = mask[:, left:right+1]
+        if (b.variant.char.isdecimal() and patch.shape[1] <= line.size // 2
+                and patch.any(1).sum() >= line.size // 2
+                and (char := measured_cell(patch, line.size // 2))):
+            v = Variant(a.variant.face, char, 0, line.size // 2)
+        elif not b.hit.shape.anchor:
+            continue
+        elif patch.shape[1] < 3:
+            columns = (1 << np.arange(line.size, dtype=np.uint16)) @ patch
+            matches = [v for _, shape in font_index().full[line.size].iter(columns.tobytes().decode("utf-16-le"))
+                       if len(shape.columns) == columns.nbytes for v in shape.variants if v.char in "、。"]
+            if not matches:
+                continue
+            v = matches[0]._replace(bearing=0)
+        elif j > i+1 and (char := measured_cell(patch, line.size)):
+            v = Variant(a.variant.face, char, 0, line.size)
+        else:
+            continue
+        letters[i+1:j] = [_observed(x + int(left), patch, v)]
+    return line._replace(letters=tuple(letters))
+
+
+def unresolved(line, pixels):
+    """Mark one bounded but unread cell. A matching colour is not a reading."""
+    if line.top < 0 or line.box[3] > len(pixels) or any(c.dy for c in line.letters):
+        return line
+    band = pixels[line.top:line.top+line.size]
+    letters = list(line.letters)
+    for i, (a, b) in enumerate(pairwise(letters)):
+        if (a.end > b.origin and a.hit.shape.clipped and re.fullmatch("[ｦ-ﾝ]{2}", line.text[i:i+2])
+                and i and re.search("[ァ-ヺ]", line.text[:i])):
+            left, right = a.hit.left, b.hit.right
+            if a.hit.right <= b.hit.left and right-left <= line.size:
+                cell = np.zeros((line.size, right-left), bool)
+                for v in (a, b):
+                    cell[:, v.hit.left-left:v.hit.right-left] = v.hit.shape.mask()
+                letters[i:i+2] = [_observed(left, cell, Variant(a.variant.face, UNKNOWN, 0, right-left))]
+                return line._replace(letters=tuple(letters))
+        if not a.hit.shape.anchor or a.end < a.hit.right:
+            continue
+        stop = i + 2 if b.variant.char == "　" else i + 1
+        if stop >= len(letters):
+            continue
+        c = letters[stop]
+        end = c.origin
+        if c.variant.char.isdecimal() and line.size // 2 <= c.hit.left - a.end < line.size:
+            end = c.hit.left
+        elif not c.hit.shape.anchor or end-a.end not in (line.size // 2, line.size):
+            continue
+        if end > c.hit.left or c.variant.face != a.variant.face:
+            continue
+        width = end - a.end
+        pens = [band[:, v.hit.left:v.hit.right][v.hit.shape.mask() != 0] for v in (a, c)]
+        cell = band[:, a.end:end]
+        mark = np.isin(cell, np.intersect1d(*pens))
+        if mark.sum() >= 8 and mark.any(1).sum() >= 4 and mark.any(0).sum() >= 3:
+            letters[i+1:stop] = [_observed(a.end, mark, Variant(a.variant.face, UNKNOWN, 0, width))]
+            return line._replace(letters=tuple(letters))
+    return line
+
+
 def punctuation(line, pixels):
     """Read very small marks only in measured gaps of an established baseline."""
+    if line.size == 10:
+        return _marked_kana(_tight_letters(line, pixels), pixels)
     if line.size != 12 or line.top < 0 or line.top + line.size > len(pixels):
         return line
     band = pixels[line.top:line.top + line.size]
@@ -339,6 +494,8 @@ def _words(group):
     if not re.search("[ぁ-ゖ]", text) or re.search(r"[:：→←↑↓◆★※【】［］\[\]]", text):
         return group
     first = group[0]
+    # Sentence punctuation is not a column break inside one quotation.
+    enclosed = text[0] + text[-1] in ("「」", "『』") and not re.search("[「」『』]", text[1:-1])
     word = list(first.letters)
     for line in group[1:]:
         prev, nxt = word[-1], line.letters[0]
@@ -353,7 +510,7 @@ def _words(group):
                     x, gap = prev.end, first.size
                     break
         if (not first.size // 2 < gap <= first.size or prev.variant.face != nxt.variant.face
-                or prev.variant.char in "。！？」』"):
+                or (prev.variant.char in "。！？」』" and not enclosed)):
             return group
         # Parentheses enclosing one full cell may frame an inline sprite.
         # Neither a space nor a sprite supplies ink to the glyph matcher.
@@ -364,6 +521,45 @@ def _words(group):
         word.append(spacer(x, gap, prev.variant.face, first.size, "\ufffc" if sprite else "　"))
         word.extend(line.letters)
     return [first._replace(letters=tuple(word))]
+
+
+def _columns(groups, pixels):
+    """A neighbouring row of enumerated labels establishes independent column starts."""
+    starts = defaultdict(set)
+    for row in groups:
+        for line in row:
+            if re.match(r"[A-ZＡ-Ｚ0-9０-９][.．、)）]", line.text):
+                starts[line.size, line.text[1]].add((line.top, line.letters[0].origin))
+    for row in groups:
+        if len(row) == 2 and row[0].size == 10 and any(len(r.letters) == 1 for r in row):
+            a, b = row
+            prev, nxt = a.letters[-1], b.letters[0]
+            gap = nxt.origin - prev.end
+            if 0 < gap <= a.size and not a.column_end and not b.column_start:
+                space = spacer(prev.end, gap, prev.variant.face, a.size)
+                joined = _tight_letters(a._replace(letters=(*a.letters, space, *b.letters)), pixels)
+                if space not in joined.letters:
+                    yield joined
+                    continue
+        for line in _words(row):
+            if len(line.letters) < 4 or not (peers := starts.get((line.size, line.text[1]))):
+                yield line
+                continue
+            cuts = [0]
+            for match in re.finditer(r"[A-ZＡ-Ｚ0-9０-９][.．、)）]", line.text):
+                at = match.start()
+                if not at or match[0][-1] != line.text[1]:
+                    continue
+                x = line.letters[at].origin
+                if any(y != line.top and left == x and (y, line.letters[0].origin) in peers for y, left in peers):
+                    cuts.append(at)
+            if len(cuts) == 1:
+                yield line
+                continue
+            for start, stop in pairwise([*cuts, len(line.letters)]):
+                letters = line.letters[start:stop]
+                yield line._replace(letters=letters, column_start=letters[0].origin,
+                                    column_end=letters[-1].end if stop < len(line.letters) else line.column_end)
 
 
 def _slot(top, size, letters):
@@ -542,8 +738,79 @@ def lines(rows, pixels):
             yield line._replace(letters=line.letters[j:], column_start=max(line.column_start, edge))
             continue
         by_row[line.top, line.size].append(line)
-    for group in by_row.values():
-        yield from _words(group)
+    yield from _columns(by_row.values(), pixels)
+
+
+def _strip_cells(runs, width, height):
+    """Recover fixed slots witnessed by regularly repeated label openings.
+
+    A strip may have no frame metadata: the game scrolls it through a
+    viewport. Its bearings can cross a slot boundary, its ink cannot.
+    """
+    first = runs[0]
+    if height > 2 * first.size or width < 3 * height or any(
+            r.top != first.top or r.size != first.size or r.column_end for r in runs):
+        return
+    glyphs = sorted((c for line in runs for c in line.letters), key=lambda c: c.hit.left)
+    openings = Counter(c.variant.char for c in glyphs if unicodedata.category(c.variant.char) == "Ps")
+    if not openings:
+        return
+    marker, count = openings.most_common(1)[0]
+    if count < 3:
+        return
+    starts = [c.hit.left for c in glyphs if c.variant.char == marker]
+    step = starts[1] - starts[0]
+    if (step <= first.size * 2 or width % step or starts[0] % step >= first.size
+            or any(b - a != step for a, b in pairwise(starts))):
+        return
+    cells = defaultdict(list)
+    for c in glyphs:
+        slot = c.hit.left // step
+        if c.hit.right > (slot+1) * step:
+            return
+        part = cells[slot]
+        if part:
+            gap = c.origin - part[-1].end
+            if gap > first.size * 2:
+                return
+            if gap > first.size // 2:
+                part.append(spacer(part[-1].end, gap, c.variant.face, first.size))
+        part.append(c)
+    if len(cells) == len(starts):
+        return [Line(first.top, first.size, tuple(part), (i+1)*step, i*step, strip=True)
+                for i, part in cells.items()]
+
+
+def candidates(rows, pixels):
+    runs = list(lines(rows, pixels))
+    if runs:
+        runs = _strip_cells(runs, pixels.shape[1], len(pixels)) or runs
+    # A repeated, separately coloured sign marks a column for live values.
+    signs = Counter((r.size, r.letters[-1].origin, r.text[-1]) for r in runs
+                    if len(r.letters) > 1 and r.text[-1] in "+＋-－")
+    for line in runs:
+        line = punctuation(line, pixels)
+        last = line.letters[-1]
+        if (len(line.letters) > 1 and signs[line.size, last.origin, last.variant.char] >= 2 and line.top >= 0
+                and line.box[3] <= len(pixels) and not any(c.dy for c in line.letters)):
+            band = pixels[line.top:line.top + line.size]
+            prior = line.letters[-2].hit
+            body = band[:, prior.left:prior.right][prior.shape.mask() != 0]
+            sign = band[:, last.hit.left:last.hit.right][last.hit.shape.mask() != 0]
+            if body.size and sign.size and not np.isin(sign, body).any():
+                line = line._replace(letters=line.letters[:-1], column_end=last.origin)
+        if any(c.hit.shape.clipped and "ｦ" <= c.variant.char <= "ﾝ" for c in line.letters):
+            line = unresolved(line, pixels)
+        if (line.text.startswith(("「", "『")) and not line.text.endswith(("」", "』"))
+                and "　" in line.text and any(
+                    line.size <= other.top - line.top <= line.size * 2 and other.text.endswith(("」", "』"))
+                    for other in runs)):
+            at = line.text.index("　")
+            if at + 1 < len(line.letters):
+                yield line._replace(letters=line.letters[:at], column_end=line.letters[at].origin)
+                yield line._replace(letters=line.letters[at+1:], column_start=line.letters[at+1].origin)
+                continue
+        yield line
 
 
 def _stepped(ordered):

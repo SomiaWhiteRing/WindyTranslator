@@ -918,6 +918,10 @@ class RPGTranslatorApp:
                     # self.root.after(3000, lambda: self.update_status("就绪"))
                 elif msg_type == "picture_overflow":
                     self.log_message(f"跳过图片：{content[1]}", "warning")
+                elif msg_type == "picture_result":
+                    path, count, exported = content
+                    if path == self.get_game_path():
+                        self.main_window.picture_result(count, exported)
                 elif msg_type == "error":
                     self.log_message(content, "error")
                     # 可以在状态栏显示错误提示

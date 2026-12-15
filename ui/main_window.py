@@ -149,8 +149,11 @@ class MainWindow:
         status_label = ttk.Label(status_frame, textvariable=self.status_var, anchor=tk.W)
         # 让 status_label 水平填充
         status_label.grid(row=0, column=0, sticky="ew")
+        self.picture_link = ttk.Button(status_frame, command=self.progress_panel.open_picture_result)
+        self.picture_link.grid(row=0, column=1, padx=(8, 0))
+        self.picture_link.grid_remove()
         ttk.Button(status_frame, text="检查更新…", command=self.app.show_updates).grid(
-            row=0, column=1, padx=(8, 0))
+            row=0, column=2, padx=(8, 0))
 
         # --- 保存控件引用，方便启用/禁用 ---
         self.all_controls = [
@@ -184,6 +187,13 @@ class MainWindow:
         if not self.root.winfo_exists(): return
         self.status_var.set(message)
         self.root.update_idletasks()
+
+    def picture_result(self, count, exported):
+        if count:
+            self.picture_link.configure(text=f"全部素材 {count}" if exported else f"待处理图片 {count}")
+            self.picture_link.grid()
+        else:
+            self.picture_link.grid_remove()
 
     def get_status(self):
         """获取当前状态栏文本。"""
@@ -259,6 +269,7 @@ class MainWindow:
         self.output_mode_panel.set_enabled(enabled)
         self.pro_panel.apply_output_mode_state()
         self.progress_panel.enabled = enabled
+        self.picture_link.state(["!disabled" if enabled else "disabled"])
         if not enabled:
             self.progress_panel.generation += 1
             self.progress_panel.loading = None
@@ -292,6 +303,7 @@ class MainWindow:
              # self.root.after(50, lambda: self.switch_to_mode(mode))
 
     def _on_game_path_changed(self, *_args):
+        self.picture_link.grid_remove()
         self.app._picture_scan_open_path = None
         self._rtp_detection_pending = True
         self.progress_panel.generation += 1

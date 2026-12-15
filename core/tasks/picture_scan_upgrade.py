@@ -24,7 +24,7 @@ _PAGE = re.compile(r"^[-=]{3,}Page\s*(\d+)[-=]{3,}", re.IGNORECASE)
 
 def needs_scan(game, works_dir):
     game = Path(game)
-    if output_mode.picture_scan_completed(game, works_dir):
+    if output_mode.picture_scan_state(game, works_dir) != "legacy":
         return False
     work = output_mode.project_settings_path(game, works_dir).parent
     return (
@@ -134,7 +134,7 @@ def _insert_blocks(path, source, fresh_lines, fresh):
         path.write_bytes("".join(lines).encode(codec))
 
 
-def _extend_catalog(origin, overlay, existing, types):
+def _extend_catalog(origin, overlay, existing, types, *, affected_only=False):
     catalog = {} if existing is None else dict(existing)
     owners = {
         row["picture_id"]: [name, key]
@@ -144,12 +144,12 @@ def _extend_catalog(origin, overlay, existing, types):
     }
     scripts = {
         p.relative_to(root): p
-        for root in (origin, overlay)
+        for root in ((overlay,) if affected_only else (origin, overlay))
         for p in root.rglob("*.txt")
     }
     for relative in sorted(scripts, key=lambda path: (path.parts[:-1], path.name)):
         script = scripts[relative]
-        if existing is not None and b"#PictureText# " not in script.read_bytes():
+        if existing is not None and not affected_only and b"#PictureText# " not in script.read_bytes():
             continue
         name = str(relative)
         previous = catalog.get(name, {})
@@ -188,7 +188,8 @@ def _extend_catalog(origin, overlay, existing, types):
             catalog[name] = merged
     return catalog
 
-def _stage_picture_scripts(game, stage, package, origin, live, encoding, export_scope, map_references, installs):
+def _stage_picture_scripts(game, stage, package, origin, live, encoding, export_scope, map_references, installs,
+                           *, retired=None):
     fresh = package.parent
     selected_maps = None
     if map_references:
@@ -211,7 +212,7 @@ def _stage_picture_scripts(game, stage, package, origin, live, encoding, export_
         if (game / name).is_file():
             shutil.copyfile(game / name, stage / name)
     code, _, error = rpgrewriter.export_text_command(
-        str(stage / "RPG_RT.lmt"), encoding, export_scope
+        str(stage / "RPG_RT.lmt"), encoding, export_scope, picture_index=package / "blocks.json"
     )
     if code:
         raise RuntimeError(error or f"RPGRewriter 导出失败 ({code})")
@@ -220,6 +221,16 @@ def _stage_picture_scripts(game, stage, package, origin, live, encoding, export_
         overlay = stage / (target.name + ".merged")
         if target == live and not any(live.rglob("*.txt")):
             shutil.copytree(origin, overlay, ignore=picture_blocks.script_metadata_only)
+        if retired:
+            from core.tasks.picture_translation import _rewrite_picture_blocks
+
+            for name, identifiers in retired.items():
+                dest = overlay / name
+                raw = (dest if dest.is_file() else target / name).read_bytes()
+                codec = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8"
+                output = _rewrite_picture_blocks(raw.decode(codec), dict.fromkeys(identifiers))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(output.encode(codec))
         overlays.append(overlay)
     for candidate in package.rglob("*"):
         if not candidate.is_file() or candidate.suffix == ".txt":
@@ -316,6 +327,7 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue, 
             if not assisted:
                 rm_picture_text.prepare(
                     game, package, encoding, originals=scan_originals, extend=True, stop_event=stop,
+                    inventory_path=Path(json_temp) / "pictures.json",
                     file_names=file_names,
                     report_status=lambda text: message_queue.put(("status", text)),
                     on_issue=diagnostics.record, source_language=source_language,
@@ -324,6 +336,8 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue, 
         if stop is not None and stop.is_set():
             return False
         message_queue.put(("status", "正在更新工程…"))
+        installs.append((Path(json_temp) / "pictures.json", storage / "inventory.json",
+                         Path(json_temp) / "previous-inventory.json"))
         if (package / "layout.json").is_file():
             path = package / "layout.json"
             layout = json.loads(path.read_text(encoding="utf-8"))
