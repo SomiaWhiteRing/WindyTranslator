@@ -432,15 +432,19 @@ def field_lines(line, pixels):
             yield line._replace(letters=line.letters[stop:], column_start=right.origin)
             return
     cuts = [0]
+    slots = set()
     for j, (left, right) in enumerate(pairwise(line.letters), 1):
-        # Check the entire gap between measured cells. A separator
-        # can occupy that whole gap, leaving no paper in its middle.
+        # A framed cell establishes the division on either side. The
+        # gap can include padding as well as the vertical rule itself.
         if (left.end < right.origin and left.hit.shape.anchor and right.hit.shape.anchor
                 and left.variant.advance == right.variant.advance == line.size):
-            rail = band[:, left.end:right.origin]
-            if (rail.size and not np.ptp(rail) and not np.any(band[:, left.hit.left:left.end] == rail[0, 0])
-                    and not np.any(band[:, right.origin:right.hit.right] == rail[0, 0])):
-                cuts.append(j)
+            for cell in (left, right):
+                if (0 < cell.origin < cell.end < band.shape[1] and not np.ptp(band[:, [cell.origin-1, cell.end]])
+                        and not np.any(band[:, cell.origin:cell.end] == band[0, cell.end])):
+                    slots.update((j-1, j))
+                    cuts.append(j)
+                    break
+            if cuts[-1] == j:
                 continue
         if right.hit.left - left.hit.right < 4:
             continue
@@ -454,13 +458,9 @@ def field_lines(line, pixels):
     for start, end in pairwise(cuts):
         run = line._replace(letters=line.letters[start:end])
         if len(cuts) > 2:
-            if len(run.letters) == 1:
-                cell = run.letters[0]
-                if (cell.hit.shape.anchor and 0 < cell.origin < cell.end < band.shape[1]
-                        and not np.ptp(band[:, [cell.origin-1, cell.end]])
-                        and not np.any(band[:, cell.origin:cell.end] == band[0, cell.end])):
-                    yield _slot(line.top, line.size, run.letters)
-                    continue
+            if len(run.letters) == 1 and start in slots:
+                yield _slot(line.top, line.size, run.letters)
+                continue
             # A separately spaced value between two headings in a ruled panel.
             value = re.fullmatch(r"[A-Za-z0-9０-９]+([一-鿿])[A-Za-z0-9０-９]+", run.text)
             if value:

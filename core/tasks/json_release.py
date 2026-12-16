@@ -1,15 +1,14 @@
 import json
 import logging
-from pathlib import Path
-from collections import Counter
-from core.engines import picture_blocks
 import os
 import shutil
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
+from core.engines import picture_blocks
 from core.utils import file_system
-
 
 log = logging.getLogger(__name__)
 
@@ -348,7 +347,7 @@ def _apply_translations_to_file(file_path, translations_for_this_file):
             file_out.writelines(new_lines)
             file_out.flush()
             os.fsync(file_out.fileno())
-        os.replace(temporary_path, file_path)
+        _replace_script_path(temporary_path, file_path)
         return applied_count, skipped_count
     except Exception:
         if os.path.exists(temporary_path):
@@ -371,17 +370,17 @@ def _load_release_catalog(game_path, selected_json_path, message_queue):
             translation_json_text = f_json_in.read()
         all_translations_per_file = json.loads(translation_json_text)
     except json.JSONDecodeError as load_json_err:
-        log.exception(f"翻译 JSON 语法错误: {selected_json_path} - {load_json_err}")
+        log.exception("翻译 JSON 语法错误: %s", selected_json_path)
         message_queue.put((
             "error",
-            f"翻译 JSON 不是合法 JSON：{selected_json_path}\n"
-            f"第 {load_json_err.lineno} 行，第 {load_json_err.colno} 列：{load_json_err.msg}"
+            (f"翻译 JSON 不是合法 JSON：{selected_json_path}\n"
+             f"第 {load_json_err.lineno} 行，第 {load_json_err.colno} 列：{load_json_err.msg}")
         ))
         message_queue.put(("status", "释放 JSON 失败 (JSON语法错误)"))
         message_queue.put(("done", None))
         return None
     except Exception as load_json_err:
-        log.exception(f"加载翻译 JSON 文件失败: {selected_json_path} - {load_json_err}")
+        log.exception("加载翻译 JSON 文件失败: %s", selected_json_path)
         message_queue.put(("error", f"加载翻译 JSON 文件失败: {load_json_err}"))
         message_queue.put(("status", "释放 JSON 失败 (加载JSON出错)"))
         message_queue.put(("done", None))
@@ -513,6 +512,18 @@ def _release_files(string_scripts_path, backup_path, staging_scripts_path, all_t
     return processed_source_files_count, overall_applied_count, overall_skipped_count
 
 
+def _replace_script_path(source, destination):
+    """Windows can briefly refuse a script or directory move just after a write."""
+    for attempt in range(4):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) not in (5, 32) or attempt == 3:
+                raise
+            time.sleep(0.05 * 2**attempt)
+
+
 def run_release_json(game_path, works_dir, selected_json_path, message_queue):
     """
     将翻译后的、按文件组织的 JSON 文件内容写回到 StringScripts 目录。
@@ -531,7 +542,7 @@ def run_release_json(game_path, works_dir, selected_json_path, message_queue):
 
         if os.path.exists(previous_scripts_path):
             if not os.path.exists(string_scripts_path):
-                os.replace(previous_scripts_path, string_scripts_path)
+                _replace_script_path(previous_scripts_path, string_scripts_path)
             elif not file_system.safe_remove(previous_scripts_path):
                 raise OSError(f"无法清理上次发布的旧快照: {previous_scripts_path}")
 
@@ -585,13 +596,13 @@ def run_release_json(game_path, works_dir, selected_json_path, message_queue):
         )
         had_previous = os.path.exists(string_scripts_path)
         if had_previous:
-            os.replace(string_scripts_path, previous_scripts_path)
+            _replace_script_path(string_scripts_path, previous_scripts_path)
         try:
-            os.replace(staging_scripts_path, string_scripts_path)
+            _replace_script_path(staging_scripts_path, string_scripts_path)
             staging_scripts_path = None
         except Exception:
             if had_previous and os.path.exists(previous_scripts_path):
-                os.replace(previous_scripts_path, string_scripts_path)
+                _replace_script_path(previous_scripts_path, string_scripts_path)
             raise
         if os.path.exists(previous_scripts_path):
             try:
