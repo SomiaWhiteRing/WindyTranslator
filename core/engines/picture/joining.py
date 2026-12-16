@@ -418,6 +418,19 @@ def without_art(line, pixels):
 def field_lines(line, pixels):
     """Cut at visible panel rails, then isolate controls and inline values."""
     band = pixels[max(0, line.top):line.box[3]]
+    # On a single-line icon strip a bracket's blank bearing can extend
+    # into the preceding icon. Use the visible edge and keep its caption
+    # separate from a description across a clean half-cell gutter.
+    if (len(pixels) == line.size and line.text.startswith("【") and "】" in line.text[:-1]
+            and line.letters[0].origin < line.size <= line.box[0]
+            and np.unique(band[:, :line.size]).size > 3):
+        stop = line.text.index("】") + 1
+        left, right = line.letters[stop-1:stop+1]
+        gap = band[:, left.hit.right+1:right.hit.left]
+        if gap.shape[1] >= line.size // 2 and not np.ptp(gap, axis=1).any():
+            yield line._replace(letters=line.letters[:stop], column_start=line.box[0], column_end=left.hit.right+1)
+            yield line._replace(letters=line.letters[stop:], column_start=right.origin)
+            return
     cuts = [0]
     for j, (left, right) in enumerate(pairwise(line.letters), 1):
         # Check the entire gap between measured cells. A separator
@@ -441,9 +454,13 @@ def field_lines(line, pixels):
     for start, end in pairwise(cuts):
         run = line._replace(letters=line.letters[start:end])
         if len(cuts) > 2:
-            if len(run.letters) == 1 and run.letters[0].hit.shape.anchor:
-                yield _slot(line.top, line.size, run.letters)
-                continue
+            if len(run.letters) == 1:
+                cell = run.letters[0]
+                if (cell.hit.shape.anchor and 0 < cell.origin < cell.end < band.shape[1]
+                        and not np.ptp(band[:, [cell.origin-1, cell.end]])
+                        and not np.any(band[:, cell.origin:cell.end] == band[0, cell.end])):
+                    yield _slot(line.top, line.size, run.letters)
+                    continue
             # A separately spaced value between two headings in a ruled panel.
             value = re.fullmatch(r"[A-Za-z0-9０-９]+([一-鿿])[A-Za-z0-9０-９]+", run.text)
             if value:

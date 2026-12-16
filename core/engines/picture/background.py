@@ -454,6 +454,14 @@ def prove_background(pixels, box, ink, palette, *, outline=0, tables=()):
     for base, edge, shadow, protected, repeated in _backgrounds(pixels, box, ink, palette, outline):
         if base is None or np.any(tile[ink] == base[ink]):
             continue
+        # Two near-black palette entries can pass the paper tolerance.
+        # An exact cast covering every off-paper pixel is stronger evidence.
+        if not outline and not shadow.any() and np.ptp(base):
+            cast = _cast_shadow(ink)
+            paper = tile[~(ink | cast)]
+            if (cast.any() and paper.size and not np.ptp(paper) and not np.ptp(tile[cast])
+                    and tile[cast][0] != paper[0] and tile[cast][0] not in tile[ink]):
+                return Plate(np.full_like(tile, paper[0]), int(tile[cast][0]), cast, 0)
         shade = None
         if shadow.any():
             seen = shadow & (tile != base)

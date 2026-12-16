@@ -136,9 +136,11 @@ def _short_label(proof, rows, pixels):
     # A two-row column has no third baseline to prove the pitch. Require
     # a complete multi-letter partner and account for the entire image.
     pair = len(rows) == 2 and any(
-        len(other.letters) > 1 and other.size == line.size and box[0] == x
-        and line.size <= abs(box[1] - y) <= 2 * line.size and base.shade == plate.shade
-        and np.all(base.pixels == paper) for other, box, _, base in rows
+        other.size == line.size and base.shade == plate.shade and np.all(base.pixels == paper)
+        and ((len(other.letters) > 1 and box[0] == x and line.size <= abs(box[1] - y) <= 2 * line.size)
+             or (len(pixels) == line.size and len(other.letters) == 1 and box[0] != x
+                 and abs(x + box[2] - pixels.shape[1]) <= 1 and abs(box[0] - x) * 2 == pixels.shape[1]))
+        for other, box, _, base in rows
     )
     if (strip or pair) and np.count_nonzero(pixels != paper) == sum(
             mask.sum() + base.shadow.sum() for _, _, mask, base in rows):
@@ -234,10 +236,32 @@ def _empty_tail(proof, pixels):
     return tail.shape[1] == line.size and np.all(tail == plate.pixels[:, -1:])
 
 
+def _panel(proof, pixels, *, continuation=False):
+    """Measure the paper up to two uninterrupted panel edges, in source coordinates."""
+    _, (x, y, right, bottom), _, plate = proof
+    if plate.protected or np.ptp(plate.pixels, axis=1).any() or x == 0 or right == pixels.shape[1]:
+        return
+    band = pixels[y:bottom]
+    occupied = band != plate.pixels[:, :1]
+    left = np.flatnonzero(occupied[:, :x].any(0))
+    end = np.flatnonzero(occupied[:, right:].any(0))
+    if left.size and end.size:
+        a, b = int(left[-1]), right + int(end[0])
+        # A portrait beside the text can end halfway down the last line.
+        if occupied[:, b].all() and (continuation or occupied[:, a].all()):
+            return a + 1, b
+
+
 def _complete(proof, pixels):
     line, (x, _, right, bottom), _, _ = proof
     if line.strip or _balanced(line.text, quotes=True):
         return True
+    # A centred caption that fills its panel can literally contain an
+    # unmatched parenthesis. Never manufacture the missing character.
+    if _balanced(line.text + ")", quotes=True) and (panel := _panel(proof, pixels)):
+        left, end = panel
+        if end - right < line.size and abs(left + end - x - right) <= 2:
+            return True
     # A cropped right edge can omit the closing bracket of a note.
     # Keep the literal source only when the last cell itself is clipped.
     if (right == pixels.shape[1] and line.letters[-1].end > right
@@ -319,20 +343,27 @@ def _icon_edge(band, x, size, ink, right):
     shades = tile[cast & (tile != bg)]
     neighbour = band[:, x-size:x]
     if not shades.size:
-        # A menu cursor can share the pen with a shadowless label.
-        # Require an isolated, solid wedge in the gutter of a panel.
+        # A menu cursor or arrow can share the pen with its label.
+        # Verify its whole silhouette, including the shaft if present.
+        neighbour = band[:, max(0, x-size*3//2):x]
         rails = np.flatnonzero((np.ptp(neighbour, axis=0) == 0) & (neighbour[0] != bg))
-        if not rails.size:
-            return False
-        gutter = neighbour[:, rails[-1]+1:]
+        gutter = neighbour[:, rails[-1]+1:] if rails.size else neighbour
         mark = gutter != bg
         yy, xx = np.nonzero(mark)
         if not xx.size or xx.min() == 0 or xx.max()+1 == gutter.shape[1] or np.ptp(gutter[mark]):
             return False
         cursor = mark[yy.min():yy.max()+1, xx.min():xx.max()+1]
         h, w = cursor.shape
-        return (3 <= w <= size // 2 and h == 2*w - 1
-                and np.array_equal(cursor, np.abs(np.arange(h)[:, None] - h//2) + np.arange(w) < w))
+        head = h//2 + 1
+        if h % 2 == 0 or not 3 <= head <= w <= size:
+            return False
+        distance = np.abs(np.arange(h)[:, None] - h//2)
+        if not np.array_equal(cursor[:, -head:], distance + np.arange(head) < head):
+            return False
+        if w == head:
+            return bool(rails.size)
+        shaft = cursor[:, :-head]
+        return np.array_equal(shaft, np.broadcast_to(distance <= shaft[:, 0].sum()//2, shaft.shape))
     if np.ptp(shades):
         return False
     pen = tile[ink]
@@ -621,7 +652,10 @@ def _without_prefix(line, pixels):
         line = line._replace(letters=line.letters[1:])
     elif line.text.startswith(("・", "･")) and len(line.letters) > 1:
         mark, following = line.letters[:2]
-        if mark.origin + mark.variant.advance != following.origin:
+        # The same printed dot can have different bearings in the
+        # proportional and fixed faces. A bold pass adds one ink column.
+        if not any(mark.hit.left - v.bearing + v.advance + v.bold == following.origin
+                   for v in mark.hit.shape.variants if v.char in ("・", "･")) and mark.end != following.origin:
             protected = mark.hit.right
             line = line._replace(letters=line.letters[1:])
     return line, protected
@@ -939,6 +973,50 @@ def _prove_rows(lines, pixels, palette, tables, alpha, existing, sheet, pending)
     return proved
 
 
+def _panel_groups(proved, grouped, pixels):
+    """Recover unpunctuated blocks within one panel, never across columns or list markers."""
+    taken = {i for group in grouped.values() for i in group}
+    counts = Counter(box[1] for _, box, _, _ in proved)
+    columns = {}
+    for _, (x, y, _, bottom), _, _ in proved:
+        columns[x] = columns.get(x, (y,))[0], bottom
+    runs = []
+    previous = panel = None
+    for i, (line, (_, y, _, _), _, _) in enumerate(proved):
+        text = line.text
+        if (i in taken or counts[y] != 1 or line.column_end or line.column_start or len(text) < 3
+                or re.search(r"[:：=＝〔〕【】「」『』。！？・●◆★※→←↑↓]", text) or joining.UNKNOWN in text):
+            previous = None
+            continue
+        if previous is not None and y - previous == 16 and panel == _panel(proved[i], pixels, continuation=True):
+            runs[-1][1].append(i)
+        else:
+            panel = _panel(proved[i], pixels)
+            if panel:
+                runs.append((panel, [i]))
+        previous = y if panel else None
+
+    for (left, end), group in runs:
+        if len(group) < 2:
+            continue
+        boxes = [proved[i][1] for i in group]
+        starts = [box[0] for box in boxes]
+        if max(starts) - min(starts) > 2:
+            if len(group) == 2 and all(abs(x + r - pixels.shape[1]) <= 2 for x, _, r, _ in boxes):
+                yield group, "center"
+            continue
+        # A list can fill the same panel as prose. An isolated stretch
+        # inside a longer column is not a paragraph, nor are names with
+        # just a single linking kana on each row.
+        top, bottom = columns[starts[0]]
+        if bottom - top > end - left or max(r - x for x, _, r, _ in boxes) * 3 < 2 * (end - left):
+            continue
+        text = [proved[i][0].text for i in group]
+        if (all(len(s) >= 5 and re.search("[ぁ-ゖ]", s) for s in text)
+                and any(re.search("[ぁ-ゖ]{2}", s) for s in text)):
+            yield group, "left"
+
+
 def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sheet=False, pending=None, mode=None):
     """Group rows on the original frame before deciding which readings can be exported."""
     alpha = transparency_mask(transparency, mode)
@@ -961,6 +1039,11 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
     rows = [(box[0], box[1], line.text) for line, box, _, _ in proved]
     quoted = _quoted_parts(proved)
     groups = {} if existing else {g[0]: g for g in joining.paragraphs(rows)}
+    alignment = {}
+    if not existing and len(proved) > 1:
+        for group, align in _panel_groups(proved, groups, pixels):
+            groups[group[0]] = group
+            alignment[group[0]] = align
     regions = []
     used = set()
     for i, proof in enumerate(proved):
@@ -993,7 +1076,8 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
                 and _empty_tail(proved[end], pixels)
             )
             pitch = rows[group[1]][1] - rows[i][1]
-            block = complete and _region([proved[j] for j in group], pixels, palette, tables, pitch=pitch)
+            block = complete and _region([proved[j] for j in group], pixels, palette, tables,
+                                         align=alignment.get(i, "left"), pitch=pitch)
             if block:
                 regions.append(block)
                 used.update(group)
