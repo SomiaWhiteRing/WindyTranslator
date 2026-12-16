@@ -15,7 +15,7 @@ from core.engines.rm_picture_text import (
 from core.tasks.picture_review import status
 from core.tasks.picture_translation import PictureTranslations
 
-from .picture_review import PENDING, PictureBrowser, Review
+from .picture_review import LABEL, PENDING, PictureBrowser, Review
 
 
 class Proofreading(PictureBrowser):
@@ -95,7 +95,8 @@ class Proofreading(PictureBrowser):
         keys = self.data.grouped[name]
         if name in self.dialog.error_files:
             return "无法导入"
-        if any(self.needs_review(k) for k in keys):
+        if self.data.library.guard(name) == "partial" or self.data.unconfirmed.get(name) or any(
+                self.needs_review(k) for k in keys):
             return "待确认"
         if any(k in self.edits for k in keys) or name in self.widths or any(
                 self.placements.get(k) != self.data.placements.get(k) for k in keys):
@@ -132,9 +133,10 @@ class Proofreading(PictureBrowser):
                 continue
             if query and query not in name.casefold() and query not in self.data.file_names.get(name, "").casefold():
                 hit = next((k for k in keys if query in self.data.search_terms[k] or query in self.value(k).casefold()), None)
-                if hit is None:
+                if hit is not None:
+                    self.choices[name] = hit
+                elif not any(query in c["text"].casefold() for c in self.data.library.records[name].get("candidates", ())):
                     continue
-                self.choices[name] = hit
             candidates.append(name)
             label = self.file_label(name)
             if kind not in ("全部状态", label):
@@ -201,6 +203,7 @@ class Proofreading(PictureBrowser):
         self.table.yview_moveto(0)
         self.editor.grid()
         assets = self.data.assets
+        self.hints = self.review_fields()
         keys = sorted(self.data.grouped[self.name], key=lambda k: (assets[k]["y"], assets[k]["x"]))
         self.fields = {k: (self.bounds(k), assets[k]["text"]) for k in keys}
         for i, key in enumerate(keys):
@@ -411,6 +414,11 @@ class Proofreading(PictureBrowser):
             self.detail.configure(text=issues[0][2], foreground="#9c291c")
         elif self.name in self.dialog.error_files:
             self.detail.configure(text="其他区域无法导入", foreground="#9c291c")
+        elif self.hints:
+            state = status(self.data, self.name, self.dialog.error_files)
+            label = LABEL[state] if state in PENDING else LABEL["hint"]
+            self.detail.configure(text=f"{len(self.rows)} 项    {label} {len(self.hints)}", foreground="#9c491c",
+                                  cursor="hand2")
         else:
             region = self.data.assets[self.key]
             frame = f'帧 {region["frame"]}    ' if region.get("frame") else ""
@@ -422,6 +430,8 @@ class Proofreading(PictureBrowser):
         if keys:
             index = (keys.index(self.key) + 1) % len(keys) if self.key in keys else 0
             self.select(keys[index], focus=True)
+        elif self.key and self.hints:
+            self.dialog.show("all", self.name, next(iter(self.hints)))
 
     def bounds(self, key):
         r = self.data.assets[key]
@@ -445,6 +455,8 @@ class Proofreading(PictureBrowser):
             self.fields[key] = (self.bounds(key), self.data.assets[key]["text"])
         if self.hide.get():
             return
+        for box, _ in self.hints.values():
+            self.rect(box, outline="#d46100", width=2 if self.zoom > 1 else 1, dash=(4, 3))
         for key in (*[k for k in self.rows if k != self.key], self.key):
             active = key == self.key
             color = "#ff9818" if active else "#e53333" if key in self.problems else "#009b9e"
@@ -504,6 +516,11 @@ class Proofreading(PictureBrowser):
         if not press or max(abs(event.x-press[0]), abs(event.y-press[1])) > 3:
             return
         x, y = self.point(event)
+        if not self.hide.get():
+            for key, ((l, t, r, b), _) in self.hints.items():
+                if l <= x < r and t <= y < b:
+                    self.dialog.show("all", self.name, key)
+                    return
         for key in (self.key, *self.rows):
             l, t, r, b = self.fields[key][0]
             if l <= x < r and t <= y < b:

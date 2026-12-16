@@ -312,6 +312,15 @@ class PictureBrowser(ttk.Frame):
         self.canvas.create_rectangle(*(self.origin[i % 2]+v*self.zoom for i, v in enumerate(box)),
                                      tags="overlay", **options)
 
+    def review_fields(self):
+        record = self.edit.record if self.edit else self.data.library.records[self.name]
+        fields = {i: (hint["box"], hint["text"]) for i, hint in enumerate(record.get("candidates", ()))}
+        if not self.edit:
+            for key in self.data.unconfirmed.get(self.name, ()):
+                region = self.data.assets[key]
+                fields[key] = bounds(region), reading(region)
+        return fields
+
     def toggle_boxes(self):
         if self.hide.get():
             self.dialog.hidden_boxes.add(self.name)
@@ -540,11 +549,9 @@ class Review(PictureBrowser):
         self.items.delete(0, "end")
         data, name = self.data, self.name
         edit = self.edit
-        record = edit.record if edit else data.library.records[name]
-        entries = edit.entries if edit else {k: data.assets[k] for k in (
-            *data.grouped.get(name, ()), *data.unconfirmed.get(name, ()))}
+        entries = edit.entries if edit else {k: data.assets[k] for k in data.grouped.get(name, ())}
         fields = {k: (bounds(r), reading(r)) for k, r in entries.items()}
-        fields.update({i: (hint["box"], hint["text"]) for i, hint in enumerate(record.get("candidates", ()))})
+        fields.update(self.review_fields())
         self.fields = dict(sorted(fields.items(), key=lambda kv: (kv[1][0][1], kv[1][0][0])))
         for k, (box, value) in self.fields.items():
             pending = type(k) is int or data.assets.get(k, {}).get("cell_review")
@@ -694,16 +701,7 @@ class Review(PictureBrowser):
     def correct(self, after=None):
         key, = self.selected()
         value = self.entry.get("1.0", "end-1c")
-        box = self.fields[key][0]
-
-        def replace(edit):
-            target = key
-            if type(key) is int:
-                before = set(edit.entries)
-                edit.select(box)
-                target = next(k for k in edit.entries if k not in before)
-            edit.correct(target, value)
-        self.change(replace, after=after)
+        self.change(lambda edit: edit.correct(key, value), after=after)
 
     def split(self):
         keys = self.selected()
@@ -778,6 +776,9 @@ class Review(PictureBrowser):
             return PictureTranslations(project, data.encoding, data.language)
 
         def reload(model):
+            selected = self.selected()
+            if next_name == self.name and len(selected) == 1:
+                self.focus_key = selected[0]
             self.edit = None
             self.dialog.install(model)
             self.data = model

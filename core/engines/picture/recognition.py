@@ -3,7 +3,7 @@
 import re
 import unicodedata
 from collections import Counter
-from itertools import pairwise
+from itertools import groupby, pairwise
 from typing import NamedTuple
 
 import numpy as np
@@ -14,6 +14,7 @@ from core.utils.text_processing import has_japanese_letters
 from . import decoration, joining
 from .background import ExposedBand, Plate, prove_background, same_tone
 from .bitmap import (
+    COLOR,
     _cast_shadow,
     _indexed,
     _pack_mask,
@@ -131,8 +132,16 @@ def _short_label(proof, rows, pixels):
     if np.ptp(plate.pixels) or plate.shade is None:
         return False
     paper = plate.pixels[0, 0]
-    if (len(rows) == 1 and (len(pixels) <= 2 * line.size or plate.outline and len(pixels) <= 3 * line.size)
-            and np.count_nonzero(pixels != paper) == ink.sum() + plate.shadow.sum()):
+    strip = len(rows) == 1 and len(pixels) <= (3 if plate.outline else 2) * line.size
+    # A two-row column has no third baseline to prove the pitch. Require
+    # a complete multi-letter partner and account for the entire image.
+    pair = len(rows) == 2 and any(
+        len(other.letters) > 1 and other.size == line.size and box[0] == x
+        and line.size <= abs(box[1] - y) <= 2 * line.size and base.shade == plate.shade
+        and np.all(base.pixels == paper) for other, box, _, base in rows
+    )
+    if (strip or pair) and np.count_nonzero(pixels != paper) == sum(
+            mask.sum() + base.shadow.sum() for _, _, mask, base in rows):
         return True
     if len(line.letters) > 1:
         return _icon_edge(pixels[y:b], x, line.size, ink, r)
@@ -308,12 +317,27 @@ def _icon_edge(band, x, size, ink, right):
         return False
     bg = paper[0]
     shades = tile[cast & (tile != bg)]
-    if not shades.size or np.ptp(shades):
+    neighbour = band[:, x-size:x]
+    if not shades.size:
+        # A menu cursor can share the pen with a shadowless label.
+        # Require an isolated, solid wedge in the gutter of a panel.
+        rails = np.flatnonzero((np.ptp(neighbour, axis=0) == 0) & (neighbour[0] != bg))
+        if not rails.size:
+            return False
+        gutter = neighbour[:, rails[-1]+1:]
+        mark = gutter != bg
+        yy, xx = np.nonzero(mark)
+        if not xx.size or xx.min() == 0 or xx.max()+1 == gutter.shape[1] or np.ptp(gutter[mark]):
+            return False
+        cursor = mark[yy.min():yy.max()+1, xx.min():xx.max()+1]
+        h, w = cursor.shape
+        return (3 <= w <= size // 2 and h == 2*w - 1
+                and np.array_equal(cursor, np.abs(np.arange(h)[:, None] - h//2) + np.arange(w) < w))
+    if np.ptp(shades):
         return False
     pen = tile[ink]
     # A drawing may share highlights with the lettering. Its own colours
     # must reach the last occupied columns before the clean gutter.
-    neighbour = band[:, x-size:x]
     foreign = ~np.isin(neighbour, np.unique(tile))
     if (foreign[:, -size//4:].any() and np.unique(neighbour[foreign]).size > 2
             and not np.isin(neighbour[:, np.flatnonzero(foreign.any(0))[-1]+1:], pen).any()
@@ -504,8 +528,8 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
     }
     if pitch != 16:
         row["row_pitch"] = pitch
-    if len(parts) == 1 and size == 10 and (lift := max(c.dy for c in parts[0][0].letters)):
-        placement[1] += lift
+    if len(parts) == 1 and size == 10:
+        placement[1] += line.box[3] - line.top - size
     if len(parts) == 1 and parts[0][0].strip:
         row["slot_width"] = parts[0][0].column_end - x
     elif len(parts) == 1 and parts[0][0].column_end is not None:
@@ -885,25 +909,23 @@ def _quoted_parts(proved):
     return indexes
 
 
-def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sheet=False, pending=None, mode=None):
-    """Only this gate may turn candidate text into automatic fields."""
-    alpha = transparency_mask(transparency, mode)
+def _prove_rows(lines, pixels, palette, tables, alpha, existing, sheet, pending):
+    """Measure complete rows, including unread cells needed for paragraph boundaries."""
     occupied = [(r["x"], r["y"], r["x"] + r["width"], r["y"] + r["height"]) for r in existing]
-    lines = [line for line in lines if joining.UNKNOWN not in line.text]
-    if lines and not existing and not sheet:
-        regions = _block_fields(lines, pixels, palette, tables, alpha)
-        if regions is not None:
-            return regions
     proved = []
-    lines = [field for line in lines for field in joining.field_lines(line, pixels)]
     for line in lines:
         result = None
-        if len(lines) == 1 and not existing and not sheet:
+        if len(lines) == 1 and not existing and not sheet and joining.UNKNOWN not in line.text:
             result = _clipped_initial(line, pixels, alpha)
         if not result:
-            result = _prove_line(line, pixels, palette, occupied, alpha, pending, tables)
+            share = pending if joining.UNKNOWN not in line.text else None
+            result = _prove_line(line, pixels, palette, occupied, alpha, share, tables)
         if not result and (trimmed := joining.without_art(line, pixels)):
             result = _prove_line(trimmed, pixels, palette, occupied, alpha, tables=tables)
+        if not result and len(lines) > 1:
+            measured = joining.unresolved(line, pixels)
+            if measured is not line:
+                result = _prove_line(measured, pixels, palette, occupied, alpha, tables=tables)
         if result:
             occupied.append(result[1])
             proved.append(result)
@@ -914,10 +936,23 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
     elif len(proved) > 1 and not existing and not sheet:
         proved.extend(_grid_labels(proved, pixels, palette, alpha, occupied))
     proved.sort(key=lambda p: (p[1][1], p[1][0]))
+    return proved
+
+
+def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sheet=False, pending=None, mode=None):
+    """Group rows on the original frame before deciding which readings can be exported."""
+    alpha = transparency_mask(transparency, mode)
+    if lines and not existing and not sheet:
+        regions = _block_fields(lines, pixels, palette, tables, alpha)
+        if regions is not None:
+            return regions
+    lines = [field for line in lines for field in joining.field_lines(line, pixels)]
+    proved = _prove_rows(lines, pixels, palette, tables, alpha, existing, sheet, pending)
     vertical = {} if sheet or existing else _vertical_runs(proved, pixels)
     proved = [p for p in proved if p[1] in vertical or _short_label(p, proved, pixels)]
-    if (proved and (len(proved) < len(lines) or any(not _balanced(p[0].text) for p in proved))
-            and joining.interrupted(lines)):
+    if (proved and joining.interrupted(lines)
+            and (len(proved) < len(lines) or any(joining.UNKNOWN in p[0].text or not _balanced(p[0].text)
+                                                 for p in proved))):
         return []
     if not sheet and not existing and len(proved) == 1 and _balanced(proved[0][0].text, quotes=True):
         banner = _banner(proved[0], pixels, palette, tables)
@@ -969,15 +1004,35 @@ def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sh
     return regions
 
 
+def _uncovered(lines, regions):
+    """Keep unproved columns even when another field intersects the row."""
+    for line in lines:
+        x, y, right, _ = line.box
+        covered = [(r["x"], r["x"] + r["width"]) for r in regions
+                   if r["x"] < right and x < r["x"] + r["width"]
+                   and r["y"] <= y + line.size // 2 < r["y"] + r["height"]]
+        if not covered:
+            if _substantial(line):
+                yield line
+        elif not any(l <= x and right <= r for l, r in covered):
+            for visible, run in groupby(line.letters, lambda c, spans=covered: not any(
+                    l <= (c.hit.left + c.hit.right) // 2 < r for l, r in spans)):
+                if visible:
+                    part = tuple(run)
+                    if any(c.hit.shape.anchor for c in part):
+                        yield line._replace(letters=part)
+
+
 def _unread(lines, regions, scale, pixels):
     """Keep locations for review, never speculative text in the translation catalog."""
-    for line in lines:
+    for r in regions:
+        if joining.UNKNOWN in r["text"]:
+            x, y = r["x"], r["y"]
+            yield {"box": [v * scale for v in (x, y, x+r["width"], y+r["height"])],
+                   "text": COLOR.sub("", r["text"]), "size": r.get("font_size", 12),
+                   "scale": scale, "blocking": True, "reason": "reading"}
+    for line in _uncovered(lines, regions):
         x, y, right, bottom = line.box
-        if any(r["x"] < right and r["y"] <= y + line.size // 2 < r["y"] + r["height"]
-               and x < r["x"] + r["width"] for r in regions):
-            continue
-        if not _substantial(line):
-            continue
         line = joining.unresolved(line, pixels)
         anchors = sum(c.hit.shape.anchor for c in line.letters)
         item = {"box": [max(0, v * scale) for v in (x, y, right, bottom)], "text": line.text,
@@ -1041,5 +1096,6 @@ def recognize(image, tables, *, existing=(), sheet=False, pending=None, review=N
             and abs(h["box"][1] - r["y"] * scale) <= h["size"] * 2 * scale for h in missing)]
     if review is not None:
         review.extend(_unread(candidates, regions, scale, pixels))
+    regions = [r for r in regions if joining.UNKNOWN not in r["text"]]
     if regions:
         return image, scale, regions

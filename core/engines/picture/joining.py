@@ -4,7 +4,7 @@ import re
 import unicodedata
 from bisect import bisect_right
 from collections import Counter, defaultdict
-from itertools import pairwise
+from itertools import groupby, pairwise
 from typing import NamedTuple
 
 import numpy as np
@@ -12,6 +12,7 @@ import numpy as np
 from core.engines.rm_small_text import Hit, Shape, Variant, font_index, measured_cell
 
 BUTTON = re.compile(r"[\[［][^\[\]［］]+[\]］]")
+ENUMERATOR = re.compile(r"[A-ZＡ-Ｚ0-9０-９][.．、)）]")
 UNKNOWN = "\ufffd"  # Outside the source faces. A literal □ is a valid command symbol.
 
 
@@ -39,7 +40,7 @@ class Line(NamedTuple):
 
     @property
     def box(self):
-        bottom = self.top + self.size + max(c.dy for c in self.letters)
+        bottom = self.top + max(c.hit.shape.height + c.dy for c in self.letters)
         return self.letters[0].hit.left, self.top, self.letters[-1].hit.right, bottom
 
     @property
@@ -133,44 +134,6 @@ def spacer(x, width, face, size, char="　"):
     return Letter(Hit(x, x, Shape(size, b"", (space,), 0, False)), space)
 
 
-def _marked_kana(line, pixels):
-    """Read a detached voicing sign only at the upper right of its own kana."""
-    if line.top < 2 or line.box[3] > len(pixels) or any(c.dy for c in line.letters):
-        return line
-    signs = {((0, 0), (0, 2), (1, 1), (1, 3)): "\u3099", ((0, 1), (1, 0), (1, 2), (2, 1)): "\u309a"}
-    letters = []
-    band = pixels[line.top-2:line.top+line.size]
-    changed = False
-    for i, c in enumerate(line.letters):
-        letters.append(c._replace(dy=2))
-        if not ("ぁ" <= c.variant.char <= "ヺ") or not c.hit.shape.area:
-            continue
-        l, r = c.hit.left, c.hit.right
-        mask = c.hit.shape.mask().astype(bool)
-        ink = band[2:, l:r][mask]
-        if np.ptp(ink):
-            continue
-        end = min(r + 4, line.letters[i+1].hit.left if i+1 < len(line.letters) else band.shape[1])
-        extra = band[:3, l:end] == ink[0]
-        extra[2, :r-l] &= ~mask[0]
-        yy, xx = np.nonzero(extra)
-        if len(yy) != 4 or xx.min() < r - l - 1:
-            continue
-        mark = signs.get(tuple(zip(yy-yy.min(), xx-xx.min())))
-        if not mark:
-            continue
-        char = unicodedata.normalize("NFC", c.variant.char + mark)
-        if len(char) != 1:
-            continue
-        right = l + int(xx.max()) + 1
-        cell = np.zeros((line.size+2, right-l), bool)
-        cell[2:, :r-l] = mask
-        cell[yy, xx] = True
-        letters[-1] = _observed(l, cell, c.variant._replace(char=char))
-        changed = True
-    return line._replace(top=line.top-2, letters=tuple(letters)) if changed else line
-
-
 def _observed(x, mask, variant):
     columns = (1 << np.arange(len(mask), dtype=np.uint16)) @ mask
     shape = Shape(len(mask), columns.astype("<u2").tobytes(), (variant,), int(mask.sum()), False)
@@ -209,8 +172,9 @@ def _tight_letters(line, pixels):
         mark = band[:, x:end]
         if not np.ptp(mark):
             continue
-        pen = band[:, a.hit.left:x][a.hit.shape.mask() != 0]
-        if not len(pen) or np.ptp(pen) or not np.all(band[:, end:b.hit.right][b.hit.shape.mask() != 0] == pen[0]):
+        pen = band[:, a.hit.left:x][a.hit.shape.mask()[-line.size:] != 0]
+        other = band[:, end:b.hit.right][b.hit.shape.mask()[-line.size:] != 0]
+        if not len(pen) or np.ptp(pen) or not np.all(other == pen[0]):
             continue
         mask = mark == pen[0]
         if not mask.any():
@@ -247,10 +211,26 @@ def _tight_letters(line, pixels):
 
 def unresolved(line, pixels):
     """Mark one bounded but unread cell. A matching colour is not a reading."""
-    if line.top < 0 or line.box[3] > len(pixels) or any(c.dy for c in line.letters):
+    bottom = line.box[3]
+    if line.top < 0 or bottom > len(pixels):
         return line
-    band = pixels[line.top:line.top+line.size]
+    band = pixels[line.top:bottom]
     letters = list(line.letters)
+    if len(band) != line.size:
+        # In a raised line a partial body can match an unvoiced kana
+        # even though the upper margin contains the rest of the letter.
+        for i, (a, b) in enumerate(pairwise(letters)):
+            if not a.dy or a.variant.missing_column <= 0 or not b.hit.shape.anchor:
+                continue
+            left, right = a.hit.left, b.hit.left
+            tile = band[:, left:right]
+            if right-left > line.size + 2 or np.unique(tile).size != 2:
+                continue
+            pen = tile[a.dy:a.dy+line.size, :a.hit.right-left][a.hit.shape.mask() != 0]
+            if not np.ptp(pen) and np.any(tile[:a.dy] == pen[0]):
+                letters[i] = _observed(left, tile == pen[0], Variant(a.variant.face, UNKNOWN, 0, right-left))
+                return line._replace(letters=tuple(letters))
+        return line
     for i, (a, b) in enumerate(pairwise(letters)):
         if (a.end > b.origin and a.hit.shape.clipped and re.fullmatch("[ｦ-ﾝ]{2}", line.text[i:i+2])
                 and i and re.search("[ァ-ヺ]", line.text[:i])):
@@ -287,7 +267,12 @@ def unresolved(line, pixels):
 def punctuation(line, pixels):
     """Read very small marks only in measured gaps of an established baseline."""
     if line.size == 10:
-        return _marked_kana(_tight_letters(line, pixels), pixels)
+        line = _tight_letters(line, pixels)
+        lift = max(c.hit.shape.height for c in line.letters) - line.size
+        if lift:
+            letters = tuple(c._replace(dy=c.dy + lift + line.size - c.hit.shape.height) for c in line.letters)
+            return line._replace(top=line.top - lift, letters=letters)
+        return line
     if line.size != 12 or line.top < 0 or line.top + line.size > len(pixels):
         return line
     band = pixels[line.top:line.top + line.size]
@@ -433,20 +418,17 @@ def without_art(line, pixels):
 def field_lines(line, pixels):
     """Cut at visible panel rails, then isolate controls and inline values."""
     band = pixels[max(0, line.top):line.box[3]]
-    # A full-width value enclosed by rails separates single-cell headings
-    # even when the rule itself is only one pixel wide.
-    if (len(line.letters) >= 3 and all(c.hit.shape.anchor and c.variant.advance == line.size
-                                       for c in line.letters)
-            and all(b.origin > a.end for a, b in pairwise(line.letters))):
-        for c in line.letters[1:-1]:
-            rail = band[:, c.origin-1]
-            if (not np.ptp(rail) and np.array_equal(rail, band[:, c.end])
-                    and not np.any(band[:, c.origin:c.end] == rail[0])):
-                for label in line.letters:
-                    yield _slot(line.top, line.size, (label,))
-                return
     cuts = [0]
     for j, (left, right) in enumerate(pairwise(line.letters), 1):
+        # Check the entire gap between measured cells. A separator
+        # can occupy that whole gap, leaving no paper in its middle.
+        if (left.end < right.origin and left.hit.shape.anchor and right.hit.shape.anchor
+                and left.variant.advance == right.variant.advance == line.size):
+            rail = band[:, left.end:right.origin]
+            if (rail.size and not np.ptp(rail) and not np.any(band[:, left.hit.left:left.end] == rail[0, 0])
+                    and not np.any(band[:, right.origin:right.hit.right] == rail[0, 0])):
+                cuts.append(j)
+                continue
         if right.hit.left - left.hit.right < 4:
             continue
         gap = band[:, left.hit.right+1:right.hit.left-1]
@@ -459,6 +441,9 @@ def field_lines(line, pixels):
     for start, end in pairwise(cuts):
         run = line._replace(letters=line.letters[start:end])
         if len(cuts) > 2:
+            if len(run.letters) == 1 and run.letters[0].hit.shape.anchor:
+                yield _slot(line.top, line.size, run.letters)
+                continue
             # A separately spaced value between two headings in a ruled panel.
             value = re.fullmatch(r"[A-Za-z0-9０-９]+([一-鿿])[A-Za-z0-9０-９]+", run.text)
             if value:
@@ -470,7 +455,7 @@ def field_lines(line, pixels):
         yield from _controls(run)
 
 
-def _words(group):
+def _words(group, pixels):
     """Resolve a one-cell gap in running text. Leave columns and controls separate."""
     if len(group) < 2 or any(len(line.letters) < 2 or line.column_end or line.box[3] != line.top + line.size
                               for line in group):
@@ -481,7 +466,10 @@ def _words(group):
         first, second = group
         width = second.letters[0].origin - first.letters[-1].end
         x = first.letters[0].origin - width
-        if first.size < width <= first.size * 1.5 and x >= 0:
+        band = pixels[first.top:first.top+first.size]
+        if (first.size < width <= first.size * 1.5 and x >= 0 and len(band) == first.size
+                and all(np.ptp(band[:, start:start+width], axis=1).any()
+                        for start in (x, first.letters[-1].end))):
             face = first.letters[0].variant.face
             letters = (
                 spacer(x, width, face, first.size, "\ufffc"), *first.letters,
@@ -524,12 +512,13 @@ def _words(group):
 
 
 def _columns(groups, pixels):
-    """A neighbouring row of enumerated labels establishes independent column starts."""
+    """Compare label positions across rows before interpreting gaps as spaces."""
     starts = defaultdict(set)
     for row in groups:
         for line in row:
-            if re.match(r"[A-ZＡ-Ｚ0-9０-９][.．、)）]", line.text):
-                starts[line.size, line.text[1]].add((line.top, line.letters[0].origin))
+            if ENUMERATOR.match(line.text):
+                for match in ENUMERATOR.finditer(line.text):
+                    starts[line.size, match[0][1]].add((line.top, line.letters[match.start()].origin))
     for row in groups:
         if len(row) == 2 and row[0].size == 10 and any(len(r.letters) == 1 for r in row):
             a, b = row
@@ -541,23 +530,27 @@ def _columns(groups, pixels):
                 if space not in joined.letters:
                     yield joined
                     continue
-        for line in _words(row):
-            if len(line.letters) < 4 or not (peers := starts.get((line.size, line.text[1]))):
+        for line in _words(row, pixels):
+            label = ENUMERATOR.match(line.text)
+            if not label or len(line.letters) < 4 or not (peers := starts.get((line.size, label[0][1]))):
                 yield line
                 continue
             cuts = [0]
-            for match in re.finditer(r"[A-ZＡ-Ｚ0-9０-９][.．、)）]", line.text):
+            for match in ENUMERATOR.finditer(line.text):
                 at = match.start()
-                if not at or match[0][-1] != line.text[1]:
+                if not at or match[0][1] != line.text[1]:
                     continue
                 x = line.letters[at].origin
-                if any(y != line.top and left == x and (y, line.letters[0].origin) in peers for y, left in peers):
+                if any(y != line.top and abs(left - x) <= 2 and (y, line.letters[0].origin) in peers
+                       for y, left in peers):
                     cuts.append(at)
             if len(cuts) == 1:
                 yield line
                 continue
             for start, stop in pairwise([*cuts, len(line.letters)]):
                 letters = line.letters[start:stop]
+                if letters[-1].variant.char.isspace():
+                    letters = letters[:-1]
                 yield line._replace(letters=letters, column_start=letters[0].origin,
                                     column_end=letters[-1].end if stop < len(line.letters) else line.column_end)
 
@@ -925,23 +918,44 @@ def paragraphs(rows):
                 continue
         eligible = not shared and (text.startswith(("「", "『"))
                                    or not re.search(r"[:：→←↑↓◆★※【】［］\[\]]", text))
-        if group:
-            _, py, prev = rows[group[-1]]
-            if not (
-                eligible
-                and y - py == 16
-                and -1 <= x - rows[group[0]][0] <= 12
-                and not prev.endswith(("」", "』"))
-                and not text.startswith(("「", "『"))
-            ):
-                yield from _sentences(rows, group)
-                group = []
+        if group and (not eligible or y - rows[group[-1]][1] != 16
+                      or not -1 <= x - rows[group[0]][0] <= 12
+                      or re.fullmatch("[「『][^」』]*", text)):
+            yield from _sentences(rows, group)
+            group = []
         if eligible:
             group.append(i)
     yield from _sentences(rows, group)
 
 
 def _sentences(rows, group):
+    if len(group) < 2:
+        return
+    values = [rows[i][2] for i in group]
+    # An unread cell can hold back a wrapped sentence. It cannot
+    # establish a larger paragraph across complete sentences.
+    if any(UNKNOWN in s for s in values) and any(s.endswith(("。", "！", "？")) for s in values[:-1]):
+        for missing, span in groupby(group, lambda i: UNKNOWN in rows[i][2]):
+            if not missing:
+                yield from _sentences(rows, list(span))
+        return
+    # A quoted term may begin on the next line or end at the margin.
+    # A single sentence closure on the last aligned row joins those
+    # terms. Keep distinct speakers and lists independently editable.
+    if any(re.search("[「」『』]", s) for s in values):
+        if (len(group) > 1 and values[-1].endswith(("。", "！", "？"))
+                and all(abs(rows[i][0] - rows[group[0]][0]) <= 2 for i in group)
+                and all(len(s) >= 4 and not re.search(r"[。！？][」』]?$", s) for s in values[:-1])
+                and not any(s.startswith(("・", "･")) for s in values)):
+            yield group
+            return
+        start = 0
+        for end, (prev, text) in enumerate(pairwise(values), 1):
+            if prev.endswith(("」", "』")) or text.startswith(("「", "『")):
+                if _prose(rows, group[start:end]):
+                    yield group[start:end]
+                start = end
+        group = group[start:]
     if not _prose(rows, group):
         return
     # Keep wrapped sentences editable separately if both sides are

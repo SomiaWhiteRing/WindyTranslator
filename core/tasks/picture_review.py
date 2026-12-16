@@ -253,6 +253,14 @@ class SourceEdit:
         self.select(box, replace=keys, split=split)
 
     def correct(self, key, value):
+        if isinstance(key, int):
+            # Verify and correct a suggestion in one undoable edit. The
+            # intermediate unresolved spelling must never become an entry.
+            box = self.record["candidates"][key]["box"]
+            tables = scanner(self.data).tables
+            row, = selection.prove_selection(self.image, self.record, box, tables, protected=self.protected)
+            self._replace([], [selection.correct(row, value)], tables=tables)
+            return
         r = selection.correct(self.entries[key], value).copy()
         if r.pop("cell_review", False):
             r["cell_confirmed"] = True

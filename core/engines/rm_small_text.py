@@ -52,6 +52,7 @@ class FontIndex(NamedTuple):
     full: dict
     initials: dict
     runs: dict
+    digits: dict
 
 
 def _glyphs(wanted=None):
@@ -94,9 +95,9 @@ def _glyphs(wanted=None):
             yield face, char, cell
 
 
-def _narrow_masks(columns, height):
+def _narrow_masks(columns, height, *, half=False):
     """Contract repeated columns without altering any distinct stroke."""
-    if height == 8:
+    if height == 8 or half:
         runs = [(c, len(list(run))) for c, run in groupby(columns)]
         counts = (range(1, n + 1) if c else (n,) for c, n in runs)
         for widths in product(*counts):
@@ -142,6 +143,13 @@ def measured_cell(mask, advance):
                 return False
         return True
 
+    # Only a measured half-cell may use a condensed full-width digit.
+    # Keep these masks out of the unrestricted row search.
+    if advance == 6 and len(mask) == 12:
+        cols = (1 << np.arange(12, dtype=np.uint16)) @ mask
+        left, right = np.flatnonzero(cols)[[0, -1]]
+        if digit := font_index().digits.get(cols[left:right+1].astype("<u2").tobytes()):
+            return digit
     height, width, order, seen = _strokes(mask)
     for span in (width, width-1):
         candidates = font_index().runs.get((advance, height, span, order), ())
@@ -198,6 +206,27 @@ def _edge_shapes(variant, cell, columns, fallback, clipped, runs):
                 fallback[h, moved.tobytes()].append(variant)
 
 
+def _voiced_shapes(kana, fallback):
+    """Combine the 10 px body and its detached mark before matching fragments."""
+    signs = {"\u3099": (1, 2, 1, 2), "\u309a": (2, 5, 2)}
+    for char, cell in kana.items():
+        parts = unicodedata.normalize("NFD", char)
+        if len(parts) != 2 or parts[0] not in kana:
+            continue
+        # The native voiced form can make room for the accent by
+        # shortening a stroke. Keep that clearance in the body.
+        body = kana[parts[0]] & cell
+        left, right = map(int, np.flatnonzero(body.any(0))[[0, -1]])
+        columns = (1 << np.arange(2, 12, dtype=np.uint16)) @ body[:, left:right+1]
+        variant = Variant(1, char, left, 10)
+        mark = np.asarray(signs[parts[1]], "<u2")
+        for overlap in range(1, 4):
+            for dy in range(4):
+                data = np.pad(columns, (0, len(mark) - overlap))
+                data[-len(mark):] |= mark << dy
+                fallback[12, data.tobytes()].append(variant)
+
+
 def _font_shapes():
     """Always prefer natural glyphs over compressed or overprinted alternatives."""
     shapes = defaultdict(list)
@@ -205,6 +234,8 @@ def _font_shapes():
     clipped = defaultdict(list)
     initials = {}
     runs = defaultdict(set)
+    digits = defaultdict(set)
+    kana = {}
     fixed = {}
     level = {}
     for face, char, cell in _glyphs():
@@ -226,6 +257,12 @@ def _font_shapes():
         if variant not in options:
             options.append(variant)
         _edge_shapes(variant, cell, columns, fallback, clipped, runs)
+        if h == 10 and "ぁ" <= char <= "ヺ":
+            kana[char] = cell
+        if h == 12 and "０" <= char <= "９":
+            for mask in _narrow_masks(tuple(columns.tolist()), h, half=True):
+                if len(mask) <= h // 2:
+                    digits[np.asarray(mask, "<u2").tobytes()].add(unicodedata.normalize("NFKC", char))
         letter = has_japanese_letters(char) or "Ａ" <= char <= "Ｚ"
         if letter or char == "ー":
             for mask in _narrow_masks(tuple(columns.tolist()), h):
@@ -267,6 +304,7 @@ def _font_shapes():
         if char in "ーｰ一" and np.count_nonzero(columns != columns[-1]) == 1:
             level[h, np.full_like(columns, columns[-1]).tobytes()] = variant
 
+    _voiced_shapes(kana, fallback)
     for key, variants in fallback.items():
         if len({unicodedata.normalize("NFKC", v.char) for v in variants}) == 1:
             if key in shapes and variants[0].char == "×":
@@ -277,13 +315,14 @@ def _font_shapes():
         # An exact glyph (e.g. a minus sign) takes precedence over a levelled stroke.
         shapes.setdefault(key, [variant])
 
-    return shapes, initials, clipped, runs
+    digits = {key: next(iter(chars)) for key, chars in digits.items() if len(chars) == 1 and (12, key) not in shapes}
+    return shapes, initials, clipped, runs, digits
 
 
 @lru_cache(maxsize=1)
 def font_index():
     """Index the middle eight rows for discovery and full columns for verification."""
-    shapes, initials, clipped, runs = _font_shapes()
+    shapes, initials, clipped, runs, digits = _font_shapes()
     seeds = defaultdict(set)
     full = {}
     for (height, data), variants in shapes.items():
@@ -305,6 +344,8 @@ def font_index():
         if strong:
             shift = (height - 8) // 2
             seeds["".join(chr((ord(c) >> shift) & 255) for c in key)].add(height)
+            if height == 12 and variants[0].face == 1:
+                seeds["".join(chr((ord(c) >> 3) & 255) for c in key)].add(10)
         if height not in full:
             full[height] = Automaton()
         full[height].add_word(key, Shape(height, data, tuple(variants), area, strong))
@@ -322,7 +363,7 @@ def font_index():
         anchor.add_word(key, (len(key), tuple(sorted(heights))))
     for table in (anchor, *full.values()):
         table.make_automaton()
-    return FontIndex(anchor, full, initials, runs)
+    return FontIndex(anchor, full, initials, runs, digits)
 
 
 def _planes(pixels, palette):
@@ -418,6 +459,7 @@ def locate(pixels, palette):
     step = max(64, 512 * 1024 // width)
     for start in range(0, height, step):
         for mask in _planes(pixels[start : start + step + 12], palette):
+            raised = set()
             for y, size, columns in _baselines(mask, index.anchor):
                 if y >= step or (start and y < 0):
                     continue
@@ -429,7 +471,13 @@ def locate(pixels, palette):
                         (left and ord(columns[left - 1])) or (right < width and ord(columns[right]))
                     ):
                         continue
-                    hits.append(Hit(left, right, shape))
-                if any(h.shape.anchor for h in hits):
+                    hit = Hit(left, right, shape)
+                    if size == 12 and shape.variants[0].face == 1:
+                        # A raised kana still belongs to its 10 px baseline.
+                        raised.add((y + 2, 10))
+                        rows[start + y + 2, 10].add(hit)
+                    else:
+                        hits.append(hit)
+                if (y, size) in raised or any(h.shape.anchor for h in hits):
                     rows[start + y, size].update(hits)
     return rows
