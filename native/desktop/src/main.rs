@@ -527,10 +527,7 @@ impl Desktop {
                 w.set_ready(false);
             }
             "progress" => self.progress(&v),
-            "picture_result" => {
-                w.set_exported(yes(&v["exported"]));
-                w.set_pending(int(&v["count"]));
-            }
+            "picture_result" => w.set_pending(int(&v["count"])),
             "fault" => self.fault(text(&v["kind"])),
             "tools" => {
                 let first = self.tools.is_empty();

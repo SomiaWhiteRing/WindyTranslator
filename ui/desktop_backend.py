@@ -388,7 +388,7 @@ class DesktopBackend:
             self.root.after_idle(self.progress_panel.refresh)
 
     def picture_result(self, count, exported):
-        self.send("picture_result", count=count, exported=exported)
+        self.send("picture_result", count=count if not exported else 0)
 
     def refresh_game_context(self):
         path = self.app.get_game_path()

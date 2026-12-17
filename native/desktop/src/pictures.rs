@@ -70,7 +70,8 @@ impl Editor {
                 }
                 w.set_active(i);
                 w.set_align(row.align);
-                w.set_can_apply(row.apply);
+                w.set_banner(row.banner);
+                w.set_can_apply(false);
                 w.set_detail(row.detail);
                 let offset: i32 = w
                     .get_rows()
@@ -323,13 +324,11 @@ impl Editor {
                         invalid: yes(&r["invalid"]),
                         detail: string(&r["detail"]),
                         align: int(&r["align"]),
-                        apply: yes(&r["apply"]),
+                        banner: yes(&r["banner"]),
                     })
                     .collect();
                 w.set_filename(string(&v["filename"]));
                 w.set_rows(model(rows));
-                w.set_layout_open(false);
-                w.set_banner(yes(&v["banner"]));
                 w.set_fit(yes(&v["fit"]));
                 w.set_adjusting(false);
                 w.set_hidden(yes(&v["hidden"]));
@@ -365,6 +364,9 @@ impl Editor {
                 }
                 if let Some(detail) = v.get("detail") {
                     w.set_detail(string(detail));
+                }
+                if let Some(apply) = v.get("apply") {
+                    w.set_can_apply(yes(apply));
                 }
                 if let Some(align) = v.get("align") {
                     w.set_align(int(align));

@@ -154,7 +154,6 @@ export component Main inherits Window {
     in property <bool> can-submit;
     in property <bool> ready;
     in property <int> pending;
-    in property <bool> exported;
     in property <string> rtp;
     in property <string> shortcut;
     in property <bool> shortcut-ok;
@@ -387,7 +386,7 @@ export component Main inherits Window {
         console:=Console {x:7px;y:7px;width:parent.width - 14px;height:parent.height - 14px;content:root.log;}
     }
     Caption { x:17px; y:parent.height - 45px; height:33px; width:parent.width - (root.pending>0 ? 254px : 138px); text:root.status; }
-    if root.pending>0: Action {x:parent.width - 242px; y:parent.height - 45px; width:128px;height:33px;label:(root.exported ? "全部素材 " : "待处理图片 ")+root.pending;enabled:root.can-run && root.ready;clicked=>{root.act("results");}}
+    if root.pending>0: Action {x:parent.width - 242px; y:parent.height - 45px; width:128px;height:33px;label:"待处理图片"+root.pending;enabled:root.can-run && root.ready;clicked=>{root.act("results");}}
     Action { x:parent.width - 108px; y:parent.height - 45px; width:93px; height:33px; label:"检查更新…";enabled:root.can-run;clicked=>{root.act("update");} }
     if root.page==2 && (supplement.hovered || submit.hovered || open-photo.hovered): Rectangle {
         x:parent.width - 194px;y:root.bar-y + 26px;width:174px;height:26px;background:#ffffdf;border-width:1px;border-color:#999;
@@ -399,7 +398,7 @@ export component Main inherits Window {
 export struct SourceRow { label:string, chosen:bool, invalid:bool }
 export struct ReviewAction { id:string,label:string,enabled:bool }
 export struct FileRow { multi:bool, id:string, name:string, state:string, thumb:image, warning:bool }
-export struct Field { id:string, detail:string, align:int, apply:bool, original:string, value:string, lines:int, invalid:bool }
+export struct Field { id:string, detail:string, align:int, banner:bool, original:string, value:string, lines:int, invalid:bool }
 export struct Mark { selected:bool, kind:int, left:float, top:float, right:float, bottom:float, invalid:bool }
 export component Pictures inherits Window {
     in property <image> app-icon;
@@ -457,8 +456,6 @@ export component Pictures inherits Window {
     in property <bool> can-apply;
     in property <bool> complete;
     in property <bool> translatable;
-    in property <bool> unscanned;
-    in-out property <bool> layout-open;
     callback apply-frames();
     callback review(int);
     callback select-file(int);
@@ -488,7 +485,7 @@ export component Pictures inherits Window {
         root.zoom=max(1,floor(min((canvas.width - 20px)/max(1px,root.picture.width*1px),(canvas.height - 20px)/max(1px,root.picture.height*1px))));
         canvas.dx=0;canvas.dy=0;
     }
-    for title[i] in ["译文校对", root.pending>0 ? "待处理 "+root.pending : "待处理", "全部素材 "+root.all-count, "导入检查"]: Action {
+    for title[i] in ["译文校对", root.complete && root.pending>0 ? "待处理"+root.pending : "待处理", root.complete ? "全部图片"+root.all-count : "全部图片", "导入检查"]: Action {
         x:[6px,84px,167px,278px][i]; y:4px; height:27px; width:[74px,79px,107px,75px][i];
         flat:true; active:root.page==i; label:title;
         enabled:root.complete && (i!=3 || root.readable) && (i!=0 || root.translatable); clicked=>{ if i!=root.page {root.review(i);} }
@@ -506,8 +503,8 @@ export component Pictures inherits Window {
                 width:list.width; height:43px;
                 background:(root.current==i || row.multi) ? #4a6984 : white;
                 Image {source:row.thumb; x:18px; width:min(64px,row.thumb.width*1px);height:min(38px,row.thumb.height*1px); image-fit:contain; image-rendering:pixelated;}
-                Caption { x:18px + min(64px,row.thumb.width*1px); width:parent.width - self.x - 64px; text:row.name; color:(root.current==i || row.multi) ? white : row.warning ? #9c491c : black; }
-                Caption { x:parent.width - 62px; width:58px; horizontal-alignment:right; text:row.state;color:(root.current==i || row.multi) ? white : row.warning ? #9c491c : black; }
+                Caption { x:18px + min(64px,row.thumb.width*1px); width:max(0px,state-label.x - self.x - 2px); text:row.name; color:(root.current==i || row.multi) ? white : row.warning ? #9c491c : black; }
+                state-label:=Caption { x:parent.width - self.width - 4px; width:max(86px,self.preferred-width); horizontal-alignment:right; text:row.state;color:(root.current==i || row.multi) ? white : row.warning ? #9c491c : black; }
                 TouchArea {
                     property <bool> add;
                     pointer-event(e)=>{if e.kind==PointerEventKind.down {add=e.modifiers.control;}}
@@ -527,14 +524,14 @@ export component Pictures inherits Window {
         Scroll {x:parent.width - 15px; height:parent.height; step:43px; total:list.content-height;page:list.height;pos <=> list.content-y;}
     }
     if root.page==0: Option {x:10px; y:parent.height - 68px; width:145px; height:24px;label:"待修改条目置顶";chosen:root.pinned;clicked=>{root.pinned=!root.pinned;root.refresh();}}
-    Caption {x:7px; y:parent.height - 39px; height:33px; text:root.files.length + " 张图片";}
+    Caption {x:7px; y:parent.height - 39px; height:33px; text:root.files.length + "张图片";}
     Caption {x:151px; y:parent.height - 39px; height:33px; width:parent.width - 440px; text:!root.complete && root.notice=="" ? "读取图片文字…" : root.notice;}
     Action {x:parent.width - 268px; y:parent.height - 39px; width:93px; height:33px;visible:root.readable;label:"保存并下一张";enabled:root.complete && root.readable && root.current>=0 && root.current+1<root.files.length;clicked=>{root.save(true);}}
     Action {x:parent.width - 170px; y:parent.height - 39px; width:93px; height:33px;visible:root.readable;label:root.page==0 ? "保存" : "保存校正";enabled:root.dirty && root.complete && root.readable;clicked=>{root.save(false);}}
     Action {x:parent.width - 73px; y:parent.height - 39px; width:66px; height:33px;label:"关闭";clicked=>{root.dismiss();}}
     Caption {x:336px;y:37px;height:25px;width:parent.width - 346px;text:root.filename;}
-    for title[i] in ["原图","清底","译图","当前文件"]: Action {
-        x:[334px,378px,422px,466px][i];y:69px; height:25px;width:i==3 ? 70px : 44px;visible:i!=2 || root.readable;
+    for title[i] in ["原图","去字预览","翻译预览","游戏中的图片"]: Action {
+        x:[334px,366px,422px,478px][i];y:69px; height:25px;width:[32px,56px,56px,80px][i];visible:i!=2 || root.readable;
         label:title;flat:true;active:root.mode==i;clicked=>{root.mode=i;root.preview();}
     }
     Option { x:568px;y:69px;width:72px;height:25px;label:"隐藏框";chosen:root.hidden;clicked=>{root.hidden=!root.hidden;if root.hidden {root.adjusting=false;}root.hide-boxes();} }
@@ -599,18 +596,13 @@ export component Pictures inherits Window {
     Caption {x:336px;y:canvas.y+canvas.height + 3px;width:parent.width - 344px;height:22px;text:root.detail; }
     tool:=Rectangle {
         visible:root.page==0;
-        property <bool> expanded:root.layout-open && !root.banner;
-        x:334px;y:canvas.y+canvas.height + 28px; width:canvas.width; height:self.expanded ? 58px : 29px;
+        property <bool> narrow: self.width < (root.can-apply ? 892px : 705px) && !root.banner;
+        x:334px;y:canvas.y+canvas.height + 28px; width:canvas.width; height:self.narrow ? 54px : 29px;
         Caption {x:10px;y:0;height:29px;text:"原文";}
         Caption {x:parent.width*0.5 - 2px;y:0;height:29px;text:"译文";}
-        Action {x:parent.width - 84px;y:2px;width:84px;height:25px;label:"校正原文";enabled:root.complete && root.current>=0;clicked=>{root.review(2);}}
-        if root.banner:Option {x:parent.width - 189px;width:100px;height:27px;chosen:root.fit;label:"随文字变宽";clicked=>{root.fit-text();}}
-        if !root.banner:Action {
-            x:parent.width - 144px;y:2px;width:56px;height:25px;label:"排版";active:root.layout-open;enabled:root.current>=0;
-            clicked=>{root.layout-open=!root.layout-open;if !root.layout-open && root.adjusting {root.change-adjust();}}
-        }
-        if tool.expanded:Rectangle {
-            x:6px; y:28px; width:parent.width - 10px; height:29px;
+        if root.banner:Option {x:parent.width - 97px;width:97px;height:27px;chosen:root.fit;label:"随文字变宽";clicked=>{root.fit-text();}}
+        if !root.banner:Rectangle {
+            x:parent.width - (root.can-apply ? 404px : 310px); y:tool.narrow ? 25px : 0px; width:310px; height:29px;
             for title[i] in ["左对齐","居中","右对齐"]:Option {
                 x:[0px,57px,102px][i]; width:55px; height:29px; label:title;radio:true;chosen:root.align==i;clicked=>{root.alignment(i);}
             }
@@ -650,19 +642,19 @@ export component Pictures inherits Window {
     }
     if root.page>0: Rectangle {
         x:7px;y:parent.height - 68px;height:24px;width:318px;
-        Action {x:0;width:91px;label:"处理素材";visible:root.readable;clicked=>{menu.show();}}
+        Action {x:0;width:91px;label:"处理图片";visible:root.readable;clicked=>{menu.show();}}
         Action {x:228px;width:90px;label:"导出清单…";clicked=>{root.operation("report");}}
         menu:=PopupWindow {
             x:0; y:-155px; width:144px; height:154px;
             Frame {}
-            for title[i] in ["保留当前图片","非文字","转外部修图","撤销标记","未补译项使用原文","撤销校正"]:Action {
+            for title[i] in ["保留当前图片","非文字","标为手动修图","撤销标记","未译部分用原文","撤销校正"]:Action {
                 x:2px;y:2px + i*25px;height:25px;width:140px;label:title;flat:true;
                 clicked=>{root.operation(["keep","ignore","external","revert","use-source","reset"][i]);menu.close();}
             }
         }
     }
     if root.page>0 && root.page!=3 && root.readable: Action {
-        x:parent.width - 177px;y:66px;height:29px;width:86px;label:root.unscanned ? "建立识别记录" : "重扫对比";clicked=>{root.operation("rescan");}
+        x:parent.width - 177px;y:66px;height:29px;width:86px;label:"重新识别";clicked=>{root.operation("rescan");}
     }
     if root.page==3: Option {
         x:parent.width - 234px;y:66px;height:29px;width:137px;label:"模拟关闭图片导入"; chosen:root.restore;

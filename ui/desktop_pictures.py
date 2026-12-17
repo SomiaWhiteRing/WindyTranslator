@@ -12,7 +12,7 @@ from core.engines.picture.layout import default_placement, manual_placement_limi
 from core.tasks.picture_review import SourceEdit, source_bytes, status
 from core.tasks.picture_translation import PictureTranslations, preview_error
 from core.utils.message_widths import GlyphStream
-from ui.picture_review import PENDING
+from ui.picture_review import LABEL, PENDING, PictureBrowser
 from ui.desktop_review import ReviewSession
 
 CATEGORIES = ("", "dialogue", "banner", "complex")
@@ -27,6 +27,8 @@ def encode(image):
 
 
 class PictureController:
+    issue_text = PictureBrowser.issue_text
+
     def __init__(self, panel):
         self.panel = panel
         self.host = panel.host
@@ -278,6 +280,7 @@ class PictureController:
         if key not in self.ids:
             key = next((k for k in self.ids if k in self.problems), self.ids[0])
         self.key = self.choices[name] = key
+        self.frame_matches = self.matching_frames()
         self.rows()
         self.render(reset=True)
 
@@ -294,19 +297,18 @@ class PictureController:
 
     def detail(self, key):
         if key in self.problems:
-            return str(self.problems[key][0][-1])
+            return self.issue_text(str(self.problems[key][0][-1]))
         if self.name in self.errors:
             return "其他区域无法导入"
+        hints = self.data.library.records[self.name].get("candidates", ())
+        if hints:
+            state = status(self.data, self.name, self.errors)
+            label = LABEL[state] if state in PENDING else LABEL["hint"]
+            return f"{len(self.ids)}项，{label}{len(hints)}处"
         frame = self.data.assets[key].get("frame")
-        prefix = f"帧 {frame}    " if frame else ""
-        note = (
-            "拖动边框调整范围"
-            if self.adjusting
-            else "待确认"
-            if self.data.library.guard(self.name) == "partial"
-            else ""
-        )
-        return f"{prefix}{len(self.ids)} 项    {note}"
+        prefix = f"第{frame}帧，" if frame else ""
+        note = "，拖动边框调整范围" if self.adjusting else ""
+        return f"{prefix}{len(self.ids)}项{note}"
 
     def rows(self):
         cells = []
@@ -322,7 +324,7 @@ class PictureController:
                     lines=min(7, 1 + max(value.count("\n"), r["text"].count("\n"))),
                     invalid=k in self.problems,
                     detail=self.detail(k),
-                    apply=bool(r.get("frame")),
+                    banner=r["kind"] == "banner",
                 )
             )
         self.send(
@@ -332,7 +334,6 @@ class PictureController:
             rows=cells,
             active=self.ids.index(self.key),
             hidden=self.name in self.hidden,
-            banner=self.data.assets[self.key]["kind"] == "banner",
             fit=self.widths.get(self.name, self.data.fit[self.name]),
             dirty=self.dirty() or self.key in self.data.conflicts,
         )
@@ -366,6 +367,7 @@ class PictureController:
             reset=reset,
             boxes=[self.bounds(k) for k in self.ids],
             detail=self.detail(self.key),
+            apply=bool(self.frame_matches),
             notice=notice,
             fit=self.widths.get(self.name, self.data.fit[self.name]),
             align=ALIGNS.index(self.placement(self.key)["align"]),
@@ -442,7 +444,9 @@ class PictureController:
                     name=name,
                     png=png,
                     reset=reset,
-                    notice=str(issues[0][-1]) if issues and self.review.page != 3 else self.review.summary,
+                    notice=self.issue_text(str(issues[0][-1]))
+                    if issues and self.review.page != 3
+                    else self.review.summary,
                 )
                 return
             if mode == 2:
@@ -452,7 +456,7 @@ class PictureController:
 
         def failed(exc):
             if token == self.preview_id and not self.stop_event.is_set():
-                self.send("photo_info", name=name, notice=preview_error(exc))
+                self.send("photo_info", name=name, notice=self.issue_text(preview_error(exc)))
 
         if (
             not self.review.page
@@ -489,15 +493,14 @@ class PictureController:
         self.places[self.key] = {**setting, "bounds": bounds}
         self.changed()
 
-    def apply_frames(self):
-        key = self.key
-        r = self.data.assets[key]
+    def matching_frames(self):
+        r = self.data.assets[self.key]
         if not r.get("frame"):
-            return
+            return []
         cols, rows = r["grid"]
         width, height = self.data.library.records[self.name]["size"]
         fw, fh = width // cols // r["scale"], height // rows // r["scale"]
-        setting = self.placement(key)
+        matches = []
         for k in self.ids:
             other = self.data.assets[k]
             if (
@@ -511,10 +514,16 @@ class PictureController:
             if dx % fw or dy % fh:
                 continue
             if [v + (dx, dy)[i % 2] for i, v in enumerate(placement_limits(r))] == placement_limits(other):
-                self.places[k] = {
-                    **setting,
-                    "bounds": [v + (dx, dy)[i % 2] for i, v in enumerate(setting["bounds"])],
-                }
+                matches.append((k, dx, dy))
+        return matches
+
+    def apply_frames(self):
+        setting = self.placement(self.key)
+        for k, dx, dy in self.frame_matches:
+            self.places[k] = {
+                **setting,
+                "bounds": [v + (dx, dy)[i % 2] for i, v in enumerate(setting["bounds"])],
+            }
         self.changed()
 
     def save(self, advance=False, on_saved=None):
@@ -618,7 +627,8 @@ class PictureController:
             if msg["key"] in self.ids:
                 if msg["key"] != self.key:
                     self.adjusting = False
-                self.key = self.choices[self.name] = msg["key"]
+                    self.key = self.choices[self.name] = msg["key"]
+                    self.frame_matches = self.matching_frames()
                 self.info()
         elif action == "edit":
             k, value = msg["key"], msg["value"]
