@@ -373,6 +373,7 @@ impl Desktop {
             "busy" => ("另一实例正在处理此作品", "检查占用"),
             "transient" => ("连接失败或响应不完整", "稍后续跑"),
             "rate" => ("接口限流", "稍后续跑"),
+            "empty" => ("接口未返回有效译文", "检查并继续"),
             _ => ("接口调用失败", "检查并继续"),
         };
         self.win.set_fault(if kind.is_empty() {
@@ -386,6 +387,12 @@ impl Desktop {
 
     fn tool(&mut self, idx: usize, option: i32) {
         let Some(t) = self.tools.get_mut(idx) else {
+            self.win.set_tool_info(
+                "未发现可用工具。请将带 manifest.json 的工具目录放入 tools。".into(),
+            );
+            self.win.set_tool_options(model(vec![]));
+            self.win.set_tool_shortcut(false);
+            self.win.set_tool_can_run(false);
             return;
         };
         self.win.set_tool_index(idx as i32);
@@ -520,7 +527,10 @@ impl Desktop {
                 w.set_ready(false);
             }
             "progress" => self.progress(&v),
-            "picture_result" => w.set_pending(int(&v["count"])),
+            "picture_result" => {
+                w.set_exported(yes(&v["exported"]));
+                w.set_pending(int(&v["count"]));
+            }
             "fault" => self.fault(text(&v["kind"])),
             "tools" => {
                 let first = self.tools.is_empty();
@@ -565,7 +575,7 @@ impl Desktop {
                 w.set_fonts(model(
                     (0..4)
                         .map(|i| FontSlot {
-                            title: ["主字体", "二号字体", "三号字体", "四号字体"][i].into(),
+                            title: string(&v["slots"][i]),
                             original: string(&v["original"][i]),
                             family: string(&v["families"][i]),
                             coverage: string(&v["coverage"][i]),

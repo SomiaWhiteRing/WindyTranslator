@@ -1,6 +1,7 @@
 """Task settings and CSV persistence. Slint owns the dialogs and edits."""
 
 import csv
+import logging
 import os
 from pathlib import Path
 from tkinter import messagebox
@@ -9,6 +10,7 @@ from core.api_clients.model_catalog import fetch_openai_models
 from core.config import DEFAULT_TRANSLATE_CONFIG, DEFAULT_WORLD_DICT_CONFIG, TARGET_LANGUAGE_CODES
 from core.tasks.supplement import TYPES
 from core.utils import dictionary_manager as dictionaries
+from core.utils.text_processing import sanitize_filename
 from core.utils.output_mode import project_key, project_settings_path
 from ui.config_dialogs import _test_api_connection
 from ui.output_mode_panel import _legacy_mode_label
@@ -91,7 +93,7 @@ class Options:
         msg = self.ask(
             "list",
             "确认当前游戏的数据编码",
-            f"已有工程尚未记录此路径，请选择这份游戏当前的数据编码。\n{game_path}\n{reason}",
+            f"已有工程尚未记录此路径，请选择这份游戏当前的数据编码。\n{game_path}\n\n{reason}",
             labels(codes),
             confirm="使用此编码",
         )
@@ -159,8 +161,8 @@ class Options:
             return
         missing = panel.project.missing
         keys = [k for k in TYPES if k in missing]
-        checks = [[f"{TYPES[k]}（{sum(map(len, missing[k].values()))} 条）", False] for k in keys]
-        msg = self.ask("supplement", "补充提取", "未提取的文本类型", checks=checks)
+        checks = [[f"{TYPES[k]}（{sum(map(len, missing[k].values()))}）", False] for k in keys]
+        msg = self.ask("supplement", "补充提取", "未提取的文本类型", checks=checks, confirm="补充提取")
         if msg:
             picked = [k for k, on in zip(keys, msg["checks"]) if on]
             if picked:
@@ -203,12 +205,20 @@ class ApiSettings:
             "concurrency",
             "retry_failed_items_only",
         )
+        has_key = bool(settings.get("api_key", "").strip())
+        has_url = bool(settings.get("api_url", "").strip())
+        if world:
+            ready = has_key and (settings.get("provider") == "gemini" or has_url)
+            note = "配置已加载" if ready else "请输入必要信息并测试连接"
+        else:
+            note = "配置已加载，请测试连接" if has_key and has_url else "请输入 API URL 和 Key 并测试连接"
         # Keep the existing credential inside the backend unless explicitly revealed.
         self.host.send(
             "api",
             world=world,
             data={key: settings.get(key) for key in names},
-            has_key=bool(settings.get("api_key")),
+            has_key=has_key,
+            note=note,
             langs=LANGUAGES,
             targets=list(TARGET_LANGUAGE_CODES),
             prompts=[settings[k] for k in self.prompts],
@@ -250,20 +260,40 @@ class ApiSettings:
                 if generation != self.generation:
                     return
                 if action == "models":
-                    self.host.send("api_models", models=result, revision=msg["revision"])
+                    note = f"已获取 {len(result)} 个模型" if result else "接口未返回可用模型。"
+                    self.host.send("api_models", models=result, note=note, revision=msg["revision"])
                 else:
                     ok, note = result
                     if ok:
                         self.verified = signature
-                    self.host.send("api_test", ok=ok, note=str(note), revision=msg["revision"])
+                    self.host.send(
+                        "api_test", ok=ok, note="连接成功!" if ok else "连接失败", revision=msg["revision"]
+                    )
+                    if not ok:
+                        self.app.log_message(str(note).replace(key, "[REDACTED]"), "error")
 
             def failed(exc):
-                if generation == self.generation:
-                    self.host.send("api_test", ok=False, note=str(exc), revision=msg["revision"])
+                if generation != self.generation:
+                    return
+                note = str(exc).replace(key, "[REDACTED]") if key else str(exc)
+                if action == "models":
+                    if not isinstance(exc, (ConnectionError, ValueError, str)):
+                        note = "无法读取接口返回的模型列表。"
+                    self.host.send("api_models", models=[], note=note, revision=msg["revision"])
+                else:
+                    self.host.send("api_test", ok=False, note=note, revision=msg["revision"])
 
-            if not key or provider == "openai" and not url or action == "test" and not model:
-                failed("请输入 API 地址、密钥与模型名称")
-                return
+            if action == "models" and (not key or provider == "openai" and not url):
+                return failed("等待 API 地址和 Key")
+            if not self.world and (not key or not url):
+                return failed("请输入 API URL 和 API Key")
+            if not key:
+                name = "Google Gemini 原生" if provider == "gemini" else "OpenAI 兼容端点"
+                return failed(f"请输入 {name} Key")
+            if provider == "openai" and not url:
+                return failed("请输入 OpenAI 兼容 API 的基础地址")
+            if action == "test" and not model:
+                return failed("请选择或输入模型名称" if self.world else "请输入模型名称")
             if action == "models":
                 self.host.background(
                     lambda: fetch_openai_models(url, key) if provider == "openai" else GEMINI, done, failed
@@ -276,7 +306,7 @@ class ApiSettings:
                         key,
                         model,
                         self.app.error_reports,
-                        "字典连接测试" if self.world else "翻译连接测试",
+                        "世界观字典连接测试" if self.world else "翻译 API 连接测试",
                     ),
                     done,
                     failed,
@@ -284,23 +314,28 @@ class ApiSettings:
         elif action == "save" and signature == self.verified:
             new = dict(self.data, api_key=key, api_url=msg["url"].strip(), model=model)
             if self.world:
+                temp = msg["temp"].strip()
+                maximum = msg["tokens"].strip()
                 try:
-                    temp = msg["temp"].strip()
-                    maximum = msg["tokens"].strip()
-                    new.update(
-                        provider=provider,
-                        enable_base_dictionary=msg["base"],
-                        openai_temperature=float(temp) if temp else self.defaults["openai_temperature"],
-                        openai_max_tokens=int(maximum) if maximum else None,
-                    )
+                    temperature = float(temp) if temp else self.defaults["openai_temperature"]
                 except ValueError:
                     self.host.send(
-                        "api_test",
-                        ok=True,
-                        note="温度必须是数字，最大 tokens 必须是整数",
-                        revision=msg["revision"],
+                        "api_test", ok=True, note="OpenAI 温度必须是数字。", revision=msg["revision"]
                     )
                     return
+                try:
+                    tokens = int(maximum) if maximum else None
+                except ValueError:
+                    self.host.send(
+                        "api_test", ok=True, note="OpenAI 最大 tokens 必须是整数。", revision=msg["revision"]
+                    )
+                    return
+                new.update(
+                    provider=provider,
+                    enable_base_dictionary=msg["base"],
+                    openai_temperature=temperature,
+                    openai_max_tokens=tokens,
+                )
             else:
                 for name, low, high, fallback in (
                     ("batch_size", 1, 100, 10),
@@ -330,6 +365,9 @@ class ApiSettings:
             self.data.clear()
             self.data.update(new)
             if self.app.save_config():
+                logging.getLogger(__name__).info(
+                    "世界观字典配置已更新。" if self.world else "翻译配置已更新。"
+                )
                 self.dispatch({"action": "close"})
             else:
                 self.data.clear()
@@ -376,7 +414,12 @@ class Dictionary:
                     csv.writer(f, quoting=csv.QUOTE_ALL).writerow(headers)
             tables.append(rows)
         self.active = True
-        title = "基础字典编辑器" if self.base else "游戏字典编辑器 - " + self.paths[0].parent.name
+        title = (
+            "基础字典编辑器"
+            if self.base
+            else "游戏字典编辑器 - "
+            + (sanitize_filename(os.path.basename(self.app.get_game_path())) or "未命名游戏")
+        )
         self.host.send("dictionary", title=title, base=self.base, tables=tables, headers=self.headers)
 
     def dispatch(self, msg):
@@ -387,8 +430,11 @@ class Dictionary:
             self.active = False
             self.host.send("dictionary_close")
         elif action == "remove":
+            table = ("人物词典", "事物词典")[msg["page"]]
             if messagebox.askyesno(
-                "确认删除", f"确定要删除选中的 {msg['count']} 行吗？", parent=self.host.root
+                "确认删除",
+                f"确定要删除选中的 {msg['count']} 行吗？\n(在 '{table}' 表格中)",
+                parent=self.host.root,
             ):
                 self.host.send("dictionary_delete")
         elif action in ("save", "apply"):
@@ -399,8 +445,12 @@ class Dictionary:
                     writer.writerow(headers)
                     writer.writerows(table)
                 os.replace(tmp, path)
-            self.app.log_message("字典数据已手动保存。", "success")
+            if not self.base:
+                self.app.log_message("世界观字典已全部保存。", "success")
+            if action == "save":
+                self.app.log_message("字典数据已手动保存。", "success")
             if action == "apply" and not self.base:
+                self.app.log_message("应用基础字典前，当前字典已自动保存。", "normal")
                 self.app.start_task_for_editor_callback(
                     "apply_base_dictionary_manual", self.app.get_game_path(), self.host.host
                 )
@@ -409,6 +459,10 @@ class Dictionary:
         if self.active:
             self.load()
             if success:
-                messagebox.showinfo("操作完成", message, parent=self.host.root)
+                messagebox.showinfo("操作完成", f"应用基础字典已完成。\n{message}", parent=self.host.root)
             else:
-                messagebox.showerror("操作失败", message, parent=self.host.root)
+                messagebox.showerror(
+                    "操作失败",
+                    f"应用基础字典时发生错误。\n{message}\n请检查主窗口日志获取详细信息。",
+                    parent=self.host.root,
+                )

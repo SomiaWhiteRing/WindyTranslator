@@ -96,11 +96,12 @@ pub fn receive(w: &Pictures, v: &Value) {
                     files.set_row_data(i, row);
                 }
             }
-            w.set_notice(format!("已选{}张", names.len()).into());
+            w.set_notice(format!("已选 {} 张", names.len()).into());
         }
         "photo_review" => {
             w.set_active(-1);
             w.set_filename(string(&v["filename"]));
+            w.set_unscanned(yes(&v["unscanned"]));
             w.set_mode(int(&v["mode"]));
             w.set_sources(model(
                 array(&v["rows"])
@@ -118,6 +119,7 @@ pub fn receive(w: &Pictures, v: &Value) {
                     .map(|a| ReviewAction {
                         id: string(&a[0]),
                         label: string(&a[1]),
+                        enabled: yes(&a[2]),
                     })
                     .collect(),
             ));

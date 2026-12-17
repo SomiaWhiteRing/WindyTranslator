@@ -328,6 +328,7 @@ impl Editor {
                     .collect();
                 w.set_filename(string(&v["filename"]));
                 w.set_rows(model(rows));
+                w.set_layout_open(false);
                 w.set_banner(yes(&v["banner"]));
                 w.set_fit(yes(&v["fit"]));
                 w.set_adjusting(false);

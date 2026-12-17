@@ -298,7 +298,15 @@ class PictureController:
         if self.name in self.errors:
             return "其他区域无法导入"
         frame = self.data.assets[key].get("frame")
-        return (f"第{frame}帧，" if frame else "") + f"{len(self.ids)}项"
+        prefix = f"帧 {frame}    " if frame else ""
+        note = (
+            "拖动边框调整范围"
+            if self.adjusting
+            else "待确认"
+            if self.data.library.guard(self.name) == "partial"
+            else ""
+        )
+        return f"{prefix}{len(self.ids)} 项    {note}"
 
     def rows(self):
         cells = []
@@ -608,6 +616,8 @@ class PictureController:
             return
         elif action == "select":
             if msg["key"] in self.ids:
+                if msg["key"] != self.key:
+                    self.adjusting = False
                 self.key = self.choices[self.name] = msg["key"]
                 self.info()
         elif action == "edit":
@@ -632,6 +642,8 @@ class PictureController:
             if msg["value"]:
                 self.hidden.add(self.name)
                 self.adjusting = False
+                if not self.review.page:
+                    self.info()
             else:
                 self.hidden.discard(self.name)
         elif action == "drag":

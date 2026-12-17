@@ -249,7 +249,7 @@ class RPGTranslatorApp:
             dict(source_encoding=profile["source_encoding"],
                  export_scope=self.config.get("pro_mode_settings", {}).get("export_scope", {}),
                  source_language=self.config.get("translate_config", {}).get("source_language", "日语"),
-                 message_queue=self.message_queue), task_name="首次识别图片文字",
+                 message_queue=self.message_queue), task_name="旧工程图片文字补扫",
         )
         return True
 

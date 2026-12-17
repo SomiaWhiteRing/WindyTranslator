@@ -18,7 +18,7 @@ from core.utils.engine_detection import detect_game_engine
 from ui.main_window import MainWindow
 from ui.desktop_dialogs import Options, Dictionary, ApiSettings
 from ui.tools_panel import ToolsPanel
-from ui.wolf_font_panel import WolfFontPanel
+from ui.wolf_font_panel import SLOT_NAMES, WolfFontPanel
 from ui.desktop_progress import ProjectController
 
 log = logging.getLogger(__name__)
@@ -74,8 +74,10 @@ class ToolHost(ToolsPanel):
 
     def refresh_tools(self):
         self.tools, self.diagnostics = self.manager.discover()
-        for path, error in self.diagnostics:
-            self._write(f"{path.name}：{error}")
+        if self.diagnostics:
+            self._write(
+                "工具扫描诊断：" + "; ".join(f"{path.name}: {error}" for path, error in self.diagnostics)
+            )
         self.refresh_shortcut_state()
 
     def _update_start_button(self):
@@ -123,6 +125,7 @@ class FontHost(WolfFontPanel):
                         files.update(str(f["path"]) for f in candidate["files"])
             self.app.main_window.send(
                 "fonts",
+                slots=SLOT_NAMES,
                 paths=sorted(files),
                 choices=[list(box.cget("values")) for box in self.combos],
                 selected=[box.current() for box in self.combos],
@@ -146,7 +149,7 @@ class DesktopBackend:
     """
 
     def show_file_selection_dialog(self, title, prompt, file_list):
-        result = self.output_mode_panel.ask("list", title, prompt, file_list, selected=0)
+        result = self.output_mode_panel.ask("list", title, prompt, file_list, selected=0, confirm="选择")
         return file_list[result["index"]] if result else None
 
     apply_pending_rtp = MainWindow.apply_pending_rtp
@@ -385,7 +388,7 @@ class DesktopBackend:
             self.root.after_idle(self.progress_panel.refresh)
 
     def picture_result(self, count, exported):
-        self.send("picture_result", count=count if not exported else 0)
+        self.send("picture_result", count=count, exported=exported)
 
     def refresh_game_context(self):
         path = self.app.get_game_path()

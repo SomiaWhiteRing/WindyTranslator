@@ -18,6 +18,7 @@ component Action inherits Frame {
     in property <string> label;
     in property <bool> enabled: true;
     in property <bool> active;
+    out property <bool> hovered:touch.has-hover;
     in property <bool> flat;
     callback clicked();
     border-width: flat && !active && !touch.has-hover ? 0px : 1px;
@@ -153,6 +154,7 @@ export component Main inherits Window {
     in property <bool> can-submit;
     in property <bool> ready;
     in property <int> pending;
+    in property <bool> exported;
     in property <string> rtp;
     in property <string> shortcut;
     in property <bool> shortcut-ok;
@@ -160,7 +162,7 @@ export component Main inherits Window {
     in property <int> encoding;
     in-out property <int> page:0;
     in property <string> log;
-    in property <string> status;
+    in property <string> status:"就绪";
     in property <string> easy-message:"选择游戏目录后点击“开始翻译”";
     in property <float> percent;
     in property <int> selected;
@@ -173,9 +175,9 @@ export component Main inherits Window {
     in property <bool> config-allowed;
     in property <[string]> tools;
     in-out property <int> tool-index;
-    in property <string> tool-info;
+    in property <string> tool-info:"请选择工具。";
     in property <string> tool-log;
-    in property <string> tool-label;
+    in property <string> tool-label:"启动选项";
     in property <[string]> tool-options;
     in property <bool> tool-can-run;
     in property <bool> tool-shortcut;
@@ -222,12 +224,12 @@ export component Main inherits Window {
         x:10px;y:101px; width:parent.width - 20px;height:33px;
         Caption { x:7px; text:"输出方式"; }
         Caption { x:69px; text:root.format; }
-        Action { x:parent.width - 98px; width:93px; label:"更改...";enabled:root.can-run;clicked=>{root.act("output");}}
+        Action { x:parent.width - 98px; width:93px; label:"更改…";enabled:root.can-run;clicked=>{root.act("output");}}
     }
     if root.upgrade && root.format!="": Frame {
         x:10px;y:137px;width:parent.width - 20px;height:53px;
         Caption {x:7px;y:3px;height:20px;text:"新增 UTF-8 输出方式"; }
-        Caption {x:7px;y:25px;height:20px;text:"已保留您的作品设置。新作品默认使用 UTF-8，无需另行改名。"; }
+        Caption {x:7px;y:25px;height:20px;text:"已保留您的作品设置。新作品默认使用 UTF-8，可保留原文件名和更多符号。"; }
         Action { x:parent.width - 178px; width:84px;height:25px; label:"查看新模式…";clicked=>{root.act("output");} }
         Action { x:parent.width - 88px; width:80px;height:25px; label:"知道了";clicked=>{root.act("dismiss");} }
     }
@@ -278,12 +280,13 @@ export component Main inherits Window {
         if root.config-allowed: Action {x:parent.width - 176px; width:84px; label:"接口设置";enabled:root.can-run;clicked=>{root.act("configure_deepseek");}}
     }
     property <length> bar-y:root.top-edge + (root.fault!="" ? 65px : 35px);
-    if root.page==2: Rectangle {
+    Rectangle {
+        visible:root.page==2;
         x:18px; y:root.bar-y; width:parent.width - 36px; height:23px;
         Input { x:0; width:parent.width - 308px; height:23px; value <=> root.search; hint:"查找文件、地图名、原文或译文……"; edited(v)=>{root.filter(v);} }
-        Action { x:parent.width - 302px; width:93px; height:23px; label:"补充提取…"; enabled:root.can-run && root.missing; clicked=>{root.act("supplement");} }
-        Action { x:parent.width - 204px; width:93px; height:23px; label:"提交翻译"; enabled:root.can-run && root.can-submit && root.fault==""; clicked=>{root.act("submit");} }
-        Action { x:parent.width - 106px; width:93px; height:23px; label:"图片翻译"; enabled:root.ready && root.can-run; clicked=>{root.open-pictures();} }
+        supplement:=Action { x:parent.width - 302px; width:93px; height:23px; label:"补充提取…"; enabled:root.can-run && root.missing; clicked=>{root.act("supplement");} }
+        submit:=Action { x:parent.width - 204px; width:93px; height:23px; label:"提交翻译"; enabled:root.can-run && root.can-submit && root.fault==""; clicked=>{root.act("submit");} }
+        open-photo:=Action { x:parent.width - 106px; width:93px; height:23px; label:"图片翻译"; enabled:root.ready && root.can-run; clicked=>{root.open-pictures();} }
     }
     if root.page==2: Rectangle {
         x:18px; y:root.bar-y + 28px; width:parent.width - 36px; height:26px;
@@ -357,13 +360,17 @@ export component Main inherits Window {
         Input {x:58px;y:0;height:25px;width:parent.width - 181px;value <=> root.sample;edited(v)=>{root.change-sample();}}
         Caption {x:parent.width - 106px; y:0;height:25px; text:"字号";}
         Input {x:parent.width - 74px;y:0;height:25px;width:70px;value <=> root.sample-size;edited(v)=>{root.change-sample();}}
+        Caption {x:4px;y:28px;height:19px;text:"字体槽位";}
+        Caption {x:140px;y:28px;height:19px;text:"项目最初字体";}
+        Caption {x:parent.width/2 + 64px;y:28px;height:19px;text:"待应用字体";}
         for item[i] in root.fonts: Frame {
-            x:0;y:32px + i*60px;width:parent.width;height:58px;
-            Caption {x:6px;y:3px;height:22px;width:191px;text:item.title+"   "+item.original;}
-            Drop {x:4px;y:28px;width:190px;height:24px;options:item.options;pick:item.current;picked(j)=>{root.font-choice(i,j);}}
-            Caption {x:201px;y:1px;height:23px;width:parent.width - 208px;font-family:item.original;font-size:root.size*1px;text:item.original=="" || item.original=="未设置" ? "未设置" : root.sample;}
-            Caption {x:201px;y:25px;height:20px;width:parent.width - 208px;font-family:item.family;font-size:root.size*1px;text:item.family=="" || item.family=="未设置" ? "未设置" : root.sample;}
-            Caption {x:201px;y:43px;height:13px;width:parent.width - 208px;text:item.coverage; font-size:11px;}
+            x:0;y:49px + i*57px;width:parent.width;height:55px;
+            Caption {x:4px;y:2px;height:21px;width:132px;text:item.title;}
+            Caption {x:140px;y:2px;height:21px;width:parent.width/2 - 82px;text:item.original;}
+            Drop {x:parent.width/2 + 64px;y:2px;width:parent.width/2 - 70px;height:21px;options:item.options;pick:item.current;picked(j)=>{root.font-choice(i,j);}}
+            Caption {x:140px;y:23px;height:20px;width:parent.width/2 - 82px;font-family:item.original;font-size:root.size*1px;text:item.original=="" || item.original=="未设置" ? "未设置" : root.sample;}
+            Caption {x:parent.width/2 + 64px;y:23px;height:20px;width:parent.width/2 - 70px;font-family:item.family;font-size:root.size*1px;text:item.family=="" ? "未设置" : root.sample;}
+            Caption {x:140px;y:41px;height:13px;width:parent.width - 148px;text:item.coverage; font-size:11px;}
         }
         Caption {x:0;y:278px;height:31px;width:parent.width - 335px;text:root.font-state;}
         for title[i] in ["恢复项目最初字体","启动游戏","应用字体修订"]:Action{
@@ -380,13 +387,17 @@ export component Main inherits Window {
         console:=Console {x:7px;y:7px;width:parent.width - 14px;height:parent.height - 14px;content:root.log;}
     }
     Caption { x:17px; y:parent.height - 45px; height:33px; width:parent.width - (root.pending>0 ? 254px : 138px); text:root.status; }
-    if root.pending>0: Action {x:parent.width - 242px; y:parent.height - 45px; width:128px;height:33px;label:"待处理图片"+root.pending;enabled:root.can-run && root.ready;clicked=>{root.act("results");}}
-    Action { x:parent.width - 108px; y:parent.height - 45px; width:93px; height:33px; label:"检查更新...";enabled:root.can-run;clicked=>{root.act("update");} }
+    if root.pending>0: Action {x:parent.width - 242px; y:parent.height - 45px; width:128px;height:33px;label:(root.exported ? "全部素材 " : "待处理图片 ")+root.pending;enabled:root.can-run && root.ready;clicked=>{root.act("results");}}
+    Action { x:parent.width - 108px; y:parent.height - 45px; width:93px; height:33px; label:"检查更新…";enabled:root.can-run;clicked=>{root.act("update");} }
+    if root.page==2 && (supplement.hovered || submit.hovered || open-photo.hovered): Rectangle {
+        x:parent.width - 194px;y:root.bar-y + 26px;width:174px;height:26px;background:#ffffdf;border-width:1px;border-color:#999;
+        Caption {x:6px;text:supplement.hovered ? "补充未导出的文本" : submit.hovered ? "将选中的条目提交翻译" : "翻译由文本构成的图片";}
+    }
     if root.locked: TouchArea { clicked=>{root.act("focus");} }
 }
 
 export struct SourceRow { label:string, chosen:bool, invalid:bool }
-export struct ReviewAction { id:string,label:string }
+export struct ReviewAction { id:string,label:string,enabled:bool }
 export struct FileRow { multi:bool, id:string, name:string, state:string, thumb:image, warning:bool }
 export struct Field { id:string, detail:string, align:int, apply:bool, original:string, value:string, lines:int, invalid:bool }
 export struct Mark { selected:bool, kind:int, left:float, top:float, right:float, bottom:float, invalid:bool }
@@ -446,6 +457,8 @@ export component Pictures inherits Window {
     in property <bool> can-apply;
     in property <bool> complete;
     in property <bool> translatable;
+    in property <bool> unscanned;
+    in-out property <bool> layout-open;
     callback apply-frames();
     callback review(int);
     callback select-file(int);
@@ -475,7 +488,7 @@ export component Pictures inherits Window {
         root.zoom=max(1,floor(min((canvas.width - 20px)/max(1px,root.picture.width*1px),(canvas.height - 20px)/max(1px,root.picture.height*1px))));
         canvas.dx=0;canvas.dy=0;
     }
-    for title[i] in ["译文校对", "待处理"+root.pending, "全部图片"+root.all-count, "导入检查"]: Action {
+    for title[i] in ["译文校对", root.pending>0 ? "待处理 "+root.pending : "待处理", "全部素材 "+root.all-count, "导入检查"]: Action {
         x:[6px,84px,167px,278px][i]; y:4px; height:27px; width:[74px,79px,107px,75px][i];
         flat:true; active:root.page==i; label:title;
         enabled:root.complete && (i!=3 || root.readable) && (i!=0 || root.translatable); clicked=>{ if i!=root.page {root.review(i);} }
@@ -514,18 +527,18 @@ export component Pictures inherits Window {
         Scroll {x:parent.width - 15px; height:parent.height; step:43px; total:list.content-height;page:list.height;pos <=> list.content-y;}
     }
     if root.page==0: Option {x:10px; y:parent.height - 68px; width:145px; height:24px;label:"待修改条目置顶";chosen:root.pinned;clicked=>{root.pinned=!root.pinned;root.refresh();}}
-    Caption {x:7px; y:parent.height - 39px; height:33px; text:root.files.length + "张图片";}
-    Caption {x:151px; y:parent.height - 39px; height:33px; width:parent.width - 440px; text:root.notice;}
-    Action {x:parent.width - 268px; y:parent.height - 39px; width:93px; height:33px;label:"保存并下一张";enabled:root.complete && root.readable && root.current>=0 && root.current+1<root.files.length;clicked=>{root.save(true);}}
-    Action {x:parent.width - 170px; y:parent.height - 39px; width:93px; height:33px;label:root.page==0 ? "保存" : "保存校正";enabled:root.dirty && root.complete && root.readable;clicked=>{root.save(false);}}
+    Caption {x:7px; y:parent.height - 39px; height:33px; text:root.files.length + " 张图片";}
+    Caption {x:151px; y:parent.height - 39px; height:33px; width:parent.width - 440px; text:!root.complete && root.notice=="" ? "读取图片文字…" : root.notice;}
+    Action {x:parent.width - 268px; y:parent.height - 39px; width:93px; height:33px;visible:root.readable;label:"保存并下一张";enabled:root.complete && root.readable && root.current>=0 && root.current+1<root.files.length;clicked=>{root.save(true);}}
+    Action {x:parent.width - 170px; y:parent.height - 39px; width:93px; height:33px;visible:root.readable;label:root.page==0 ? "保存" : "保存校正";enabled:root.dirty && root.complete && root.readable;clicked=>{root.save(false);}}
     Action {x:parent.width - 73px; y:parent.height - 39px; width:66px; height:33px;label:"关闭";clicked=>{root.dismiss();}}
     Caption {x:336px;y:37px;height:25px;width:parent.width - 346px;text:root.filename;}
-    for title[i] in ["原图","去字预览","翻译预览","游戏中的图片"]: Action {
-        x:[334px,366px,422px,478px][i];y:69px; height:25px;width:[32px,56px,56px,80px][i];
+    for title[i] in ["原图","清底","译图","当前文件"]: Action {
+        x:[334px,378px,422px,466px][i];y:69px; height:25px;width:i==3 ? 70px : 44px;visible:i!=2 || root.readable;
         label:title;flat:true;active:root.mode==i;clicked=>{root.mode=i;root.preview();}
     }
     Option { x:568px;y:69px;width:72px;height:25px;label:"隐藏框";chosen:root.hidden;clicked=>{root.hidden=!root.hidden;if root.hidden {root.adjusting=false;}root.hide-boxes();} }
-    Action { x:parent.width - 86px;y:65px;width:79px;height:33px;label:round(root.zoom*100)+"%";clicked=>{root.reset-zoom();}}
+    Action { x:parent.width - 86px;y:65px;width:79px;height:33px;label:root.picture.width>0 ? round(root.zoom*100)+"%" : "适合窗口";clicked=>{root.reset-zoom();}}
     canvas:=Rectangle {
         x:334px;y:102px;width:parent.width - 341px;height:parent.height*0.6 - 103px;
         background:#e4e7eb;clip:true;
@@ -586,13 +599,18 @@ export component Pictures inherits Window {
     Caption {x:336px;y:canvas.y+canvas.height + 3px;width:parent.width - 344px;height:22px;text:root.detail; }
     tool:=Rectangle {
         visible:root.page==0;
-        property <bool> narrow: self.width < (root.can-apply ? 892px : 705px) && !root.banner;
-        x:334px;y:canvas.y+canvas.height + 28px; width:canvas.width; height:self.narrow ? 54px : 29px;
+        property <bool> expanded:root.layout-open && !root.banner;
+        x:334px;y:canvas.y+canvas.height + 28px; width:canvas.width; height:self.expanded ? 58px : 29px;
         Caption {x:10px;y:0;height:29px;text:"原文";}
         Caption {x:parent.width*0.5 - 2px;y:0;height:29px;text:"译文";}
-        if root.banner:Option {x:parent.width - 97px;width:97px;height:27px;chosen:root.fit;label:"随文字变宽";clicked=>{root.fit-text();}}
-        if !root.banner:Rectangle {
-            x:parent.width - (root.can-apply ? 404px : 310px); y:tool.narrow ? 25px : 0px; width:310px; height:29px;
+        Action {x:parent.width - 84px;y:2px;width:84px;height:25px;label:"校正原文";enabled:root.complete && root.current>=0;clicked=>{root.review(2);}}
+        if root.banner:Option {x:parent.width - 189px;width:100px;height:27px;chosen:root.fit;label:"随文字变宽";clicked=>{root.fit-text();}}
+        if !root.banner:Action {
+            x:parent.width - 144px;y:2px;width:56px;height:25px;label:"排版";active:root.layout-open;enabled:root.current>=0;
+            clicked=>{root.layout-open=!root.layout-open;if !root.layout-open && root.adjusting {root.change-adjust();}}
+        }
+        if tool.expanded:Rectangle {
+            x:6px; y:28px; width:parent.width - 10px; height:29px;
             for title[i] in ["左对齐","居中","右对齐"]:Option {
                 x:[0px,57px,102px][i]; width:55px; height:29px; label:title;radio:true;chosen:root.align==i;clicked=>{root.alignment(i);}
             }
@@ -630,21 +648,21 @@ export component Pictures inherits Window {
         }
         Scroll {x:parent.width - 14px; height:parent.height; step:35px; total:fields.content-height;page:fields.height;pos <=> fields.content-y;}
     }
-    if root.page>0 && root.readable: Rectangle {
+    if root.page>0: Rectangle {
         x:7px;y:parent.height - 68px;height:24px;width:318px;
-        Action {x:0;width:91px;label:"处理图片";clicked=>{menu.show();}}
+        Action {x:0;width:91px;label:"处理素材";visible:root.readable;clicked=>{menu.show();}}
         Action {x:228px;width:90px;label:"导出清单…";clicked=>{root.operation("report");}}
         menu:=PopupWindow {
             x:0; y:-155px; width:144px; height:154px;
             Frame {}
-            for title[i] in ["保留当前图片","非文字","标为手动修图","撤销标记","未译部分用原文","撤销校正"]:Action {
+            for title[i] in ["保留当前图片","非文字","转外部修图","撤销标记","未补译项使用原文","撤销校正"]:Action {
                 x:2px;y:2px + i*25px;height:25px;width:140px;label:title;flat:true;
                 clicked=>{root.operation(["keep","ignore","external","revert","use-source","reset"][i]);menu.close();}
             }
         }
     }
     if root.page>0 && root.page!=3 && root.readable: Action {
-        x:parent.width - 177px;y:66px;height:29px;width:86px;label:"重新识别";clicked=>{root.operation("rescan");}
+        x:parent.width - 177px;y:66px;height:29px;width:86px;label:root.unscanned ? "建立识别记录" : "重扫对比";clicked=>{root.operation("rescan");}
     }
     if root.page==3: Option {
         x:parent.width - 234px;y:66px;height:29px;width:137px;label:"模拟关闭图片导入"; chosen:root.restore;
@@ -679,7 +697,7 @@ export component Pictures inherits Window {
             }
         }
         HorizontalLayout {x:0;y:parent.height - 33px;height:31px;width:parent.width;spacing:4px;
-            for a in root.actions:Action {label:a.label; clicked=>{root.operation(a.id);} }
+            for a in root.actions:Action {label:a.label;enabled:a.enabled; clicked=>{root.operation(a.id);} }
         }
     }
     if root.saving: TouchArea {}
@@ -776,9 +794,19 @@ export component Options inherits Window {
     title:heading;
     background:#dcdad5;default-font-family:"Microsoft YaHei UI";default-font-size:12px;
     preferred-width:kind=="output" ? 610px : kind=="rtp" ? 300px : 460px;
-    preferred-height:kind=="list" ? 355px : kind=="output" ? 285px : kind=="export" ? 365px : 120px+checks.length*26px;
+    preferred-height:kind=="list" ? 355px : kind=="output" ? 285px : kind=="export" ? 438px : 120px+checks.length*26px;
     min-width:280px;min-height:190px;
     if root.kind!="output":Text { x:15px;y:12px;height:root.kind=="list" ? 72px : 23px;width:parent.width - 30px;text:root.prompt;color:black;wrap:word-wrap; }
+    export-content:=Rectangle {
+        visible:root.kind=="export";
+        x:16px;y:77px;height:125px;width:parent.width - 32px;
+        Caption {x:0;y:0;height:21px;text:"导出范围";}
+        Caption {x:6px;y:25px;height:21px;text:"游戏文本";}
+        Caption {x:6px;y:100px;height:21px;text:"工程文本";}
+        out property <bool> show-help:help.has-hover;
+        help:=TouchArea {x:62px;y:100px; width:20px;height:21px;}
+        Caption {x:62px;y:100px;width:20px;height:21px;text:"?";}
+    }
     if root.kind=="export": Drop {x:16px;y:39px;height:26px;width:parent.width - 32px;options:root.choices;pick <=> root.pick;}
     if root.kind=="list": Rectangle {x:14px;y:88px;width:parent.width - 28px;height:parent.height - 149px;background:white;
         ListView { for s[i] in root.choices:Rectangle{
@@ -799,9 +827,14 @@ export component Options inherits Window {
         if root.existing: Caption {x:0;y:187px;height:22px;text:"已经重写的文件名，以及旧版译文中已被替换的符号，不会自动恢复。";}
     }
     for c[i] in root.checks:Option{
-        x:16px;y:(root.kind=="output" ? 170px : root.kind=="export" ? 80px : 41px)+26px*i;
+        x:root.kind=="export" ? 32px : 16px;y:(root.kind=="output" ? 170px : root.kind=="export" ? (i<2 ? 124px : 148px) : 41px)+26px*i;
         height:24px;width:parent.width - 32px;label:c.label;chosen:c.checked;
         clicked=>{if root.kind!="export" || i>0 {root.toggle(i);}}
+    }
+    if root.kind=="export" && export-content.show-help: Rectangle {
+        x:80px;y:128px;width:min(335px,parent.width - 84px);height:51px;background:#ffffdf;border-width:1px;border-color:#999;
+        Text {x:6px;width:parent.width - 12px;vertical-alignment:center;color:black;wrap:word-wrap;
+            text:"此类别的文本正常情况下仅会在RPG Maker 编辑器中出现，\n以游玩为目的时通常无需翻译。";}
     }
     Action {x:parent.width - 226px; y:parent.height - 43px;height:32px;width:90px;label:"取消";clicked=>{root.answer(false);}}
     Action {x:parent.width - 127px;y:parent.height - 43px;height:32px;width:110px;label:root.confirm;
@@ -841,73 +874,93 @@ export component Api inherits Window {
     in-out property <string> note;
     in-out property <bool> verified;
     in-out property <bool> checking;
+    in-out property <string> model-status;
+    function credentials-edited() {
+        root.invalidate();
+        if !root.gemini {
+            root.model-status=(root.endpoint=="" || ((root.key-loaded || root.key-changed) && root.secret=="")) ? "等待 API 地址和 Key" : "等待获取模型列表...";
+        }
+    }
     in property <bool> blocked;
     callback command(string);
     function invalidate() {
-        root.revision+=1;root.verified=false;root.checking=false;root.note="连接配置已修改，请重新测试连接";
+        root.revision+=1;root.verified=false;root.checking=false;root.note=root.world ? "关键配置已修改，请重新测试连接" : "连接配置已修改，请重新测试连接";
     }
     background:#dcdad5;default-font-family:"Microsoft YaHei UI";default-font-size:12px;
     title:world ? gemini ? "世界观字典配置 (Gemini)" : "世界观字典配置 (OpenAI 兼容)" : "翻译JSON文件配置 (OpenAI兼容 API)";
-    preferred-width:world ? 820px : 780px;preferred-height:world ? 560px : 700px;min-width:690px;min-height:485px;
-    property <length> key-y:world ? 52px : 16px;
-    property <length> model-y:root.key-y+(gemini ? 36px : 72px);
-    property <length> prompt-y:root.model-y + (world ? gemini ? 46px : 82px : 122px);
+    preferred-width:world ? 820px : 780px;preferred-height:world ? 560px : 700px;min-width:690px;min-height:world ? 485px : 545px;
+    property <length> key-y:52px;
+    property <length> model-y:root.key-y+(world && !gemini ? 72px : 36px);
+    property <length> prompt-y:root.model-y + (world ? gemini ? 46px : 99px : 154px);
     if root.world:Rectangle {x:15px;y:14px;height:27px;width:parent.width - 30px;
-        Caption {x:0;text:"API 供应商";}
-        Drop {x:120px;width:240px;options:["Gemini","OpenAI 兼容"];pick:root.gemini ? 0 : 1;
-            picked(i)=>{root.gemini=i==0;root.invalidate();root.command("provider");}}
+        Caption {x:0;text:"模型供应商:";}
+        Drop {x:120px;width:240px;options:["Google Gemini 原生","OpenAI 兼容端点"];pick:root.gemini ? 0 : 1;
+            picked(i)=>{root.gemini=i==0;root.credentials-edited();root.note="供应商已切换，请重新测试连接";root.command("provider");}}
         Option {x:parent.width - 289px;width:143px;label:"启用基础字典";chosen:root.base;clicked=>{root.base=!root.base;}}
         Action {x:parent.width - 144px;width:142px;label:"编辑基础字典";clicked=>{root.command("base");}}
     }
-    Caption {x:15px;y:root.key-y;height:26px;text:root.gemini ? "Gemini API Key:" : "OpenAI API Key:";}
+    Caption {x:15px;y:root.key-y;height:26px;text:!root.world ? "API Key:" : root.gemini ? "Gemini API Key:" : "OpenAI API Key:";}
     Rectangle {x:135px;y:root.key-y;height:26px;width:parent.width - 227px;background:white;border-width:1px;border-color:#9e9a91;
         if !root.key-loaded && !root.key-changed:Caption { x:5px;text:"********"; }
         TextInput { x:5px; width:parent.width - 10px; height:24px;color:black;
             text <=> root.secret;input-type:root.reveal ? text : password;
-            edited=>{root.key-changed=true;root.invalidate();}
+            edited=>{root.key-changed=true;root.credentials-edited();}
             changed has-focus=>{if self.has-focus && !root.key-loaded && !root.key-changed {self.select-all();}}
         }
     }
     Option {x:parent.width - 80px;y:root.key-y;height:26px;width:64px;chosen:root.reveal;label:"显示";clicked=>{
         if !root.key-changed && !root.key-loaded {root.command("show");}else{root.reveal=!root.reveal;}
     }}
-    if !root.gemini:Rectangle {x:15px;y:root.key-y + 36px;height:26px;width:parent.width - 30px;
-        Caption {x:0;text:"API 基础地址:";}
-        Input {x:120px;width:parent.width - 120px;value <=> root.endpoint;edited(v)=>{root.invalidate();}}
+    if !root.gemini:Rectangle {x:15px;y:root.world ? root.key-y + 36px : 16px;height:26px;width:parent.width - 30px;
+        Caption {x:0;text:root.world ? "API 基础地址:" : "API URL:";}
+        Input {x:120px;width:parent.width - 120px;value <=> root.endpoint;edited(v)=>{root.credentials-edited();}}
     }
     Caption {x:15px;y:root.model-y;height:26px;text:"模型名称:";}
-    Drop {x:135px;y:root.model-y;height:26px;width:parent.width - 256px;options:root.models;
+    Drop {x:135px;y:root.model-y;height:26px;width:parent.width - (root.gemini ? 151px : 256px);options:root.models;
         picked(i)=>{root.model-name=root.models[i];root.invalidate();}}
-    Input {x:135px;y:root.model-y;height:26px;width:parent.width - 272px;value <=> root.model-name;edited(v)=>{root.invalidate();}}
-    Action {x:parent.width - 112px;y:root.model-y;height:26px;width:97px;label:"刷新模型";enabled:!root.checking;
+    Input {x:135px;y:root.model-y;height:26px;width:parent.width - (root.gemini ? 167px : 272px);value <=> root.model-name;edited(v)=>{root.invalidate();}}
+    if !root.gemini:Caption {x:135px;y:root.model-y + 27px;height:22px;width:parent.width - 151px;text:root.model-status;}
+    if !root.gemini:Action {x:parent.width - 112px;y:root.model-y;height:26px;width:97px;label:"刷新模型";enabled:!root.checking;
         clicked=>{root.command("models");}}
-    if root.world && !root.gemini: Rectangle {x:15px;y:root.model-y + 36px;height:26px;width:parent.width - 30px;
+    if root.world && !root.gemini: Rectangle {x:15px;y:root.model-y + 53px;height:26px;width:parent.width - 30px;
         Caption {x:0;text:"温度 (0-2):";} Input {x:120px;width:92px;value <=> root.temp;}
         Caption {x:240px;text:"最大 tokens:";} Input {x:339px;width:104px;value <=> root.tokens;}
         Caption {x:454px;text:"(留空使用服务端默认)";}
     }
-    if !root.world:Rectangle {x:15px;y:root.model-y + 36px;height:77px;width:parent.width - 30px;
-        Caption {x:0;y:0;height:26px;text:"批次大小:";} Input {x:120px;y:0;height:26px;width:80px; value <=> root.batch;}
-        Caption {x:240px;y:0;height:26px;text:"上下文行数:";} Input {x:335px;y:0;height:26px;width:79px; value <=> root.context;}
+    if !root.world:Rectangle {x:15px;y:root.model-y + 53px;height:77px;width:parent.width - 30px;
+        Caption {x:0;y:0;height:26px;text:"每批最多条数:";} Input {x:120px;y:0;height:26px;width:80px; value <=> root.batch;}
+        Caption {x:240px;y:0;height:26px;text:"上文行数:";} Input {x:335px;y:0;height:26px;width:79px; value <=> root.context;}
         Caption {x:455px;y:0;height:26px;text:"并发数:";} Input {x:530px;y:0;height:26px;width:76px;value <=> root.concurrency;}
         Caption {x:0;y:38px;height:26px;text:"源语言:";} Drop {x:120px;y:38px;height:26px;width:176px;options:root.langs;pick <=> root.source;}
         Caption {x:333px;y:38px;height:26px;text:"目标语言:";} Drop {x:420px;y:38px;height:26px;width:181px;options:root.targets;pick <=> root.target;}
     }
+    if !root.world:Caption {x:15px;y:root.prompt-y - 21px;height:19px;text:"提示词";}
     Rectangle {x:15px;y:root.prompt-y;width:parent.width - 30px;height:parent.height - self.y - 88px;
         Frame {y:27px;width:parent.width;height:parent.height - 27px;}
-        for label[i] in [root.world ? "人物提示词" : "核心翻译提示词",root.world ? "事物提示词" : "输入模板"]:Tab {
+        for label[i] in [root.world ? "人物提取 Prompt" : "核心翻译提示词",root.world ? "事物提取 Prompt" : "输入模板"]:Tab {
             x:i*136px;width:137px;label:label;chosen:root.current==i;clicked=>{root.current=i;}
         }
-        Action {x:parent.width - 99px;y:0;width:98px;height:25px;label:"恢复默认";clicked=>{
+        if !root.world:Action {x:parent.width - 152px;y:0;width:151px;height:25px;label:"恢复此页默认提示词";clicked=>{
             if root.current==0 {root.prompt-a=root.default-a;}else{root.prompt-b=root.default-b;}
         }}
-        if !root.world:Caption {x:7px;y:31px;height:25px;width:parent.width - 14px;
+        if !root.world:Text {x:7px;y:31px;height:39px;width:parent.width - 14px;wrap:word-wrap;color:black;
             text:root.current==0 ? "翻译原则、人物表达和输出要求均可编辑。请保留 JSON 输出和控制标记约定。" : "可用变量：{source_language}、{target_language}、{character_glossary_section}、{entity_glossary_section}、{context_section}、{batch_text}。";}
-        TextEdit {visible:root.current==0;x:6px;y:root.world ? 33px : 57px;width:parent.width - 12px;height:parent.height - self.y - 6px;text <=> root.prompt-a;wrap:word-wrap;}
-        TextEdit {visible:root.current==1;x:6px;y:root.world ? 33px : 57px;width:parent.width - 12px;height:parent.height - self.y - 6px;text <=> root.prompt-b;wrap:word-wrap;}
+        TextEdit {visible:root.current==0;x:6px;y:root.world ? 33px : 72px;width:parent.width - 12px;height:parent.height - self.y - 6px;text <=> root.prompt-a;wrap:word-wrap;}
+        TextEdit {visible:root.current==1;x:6px;y:root.world ? 33px : 72px;width:parent.width - 12px;height:parent.height - self.y - 6px;text <=> root.prompt-b;wrap:word-wrap;}
     }
     Caption {x:16px;y:parent.height - 85px;height:35px;width:parent.width - 32px;text:root.note;color:root.verified ? #166a35 : #624d42;}
-    if !root.world: Option {x:16px;y:parent.height - 46px;height:32px;width:236px;label:"仅重试失败项";chosen:root.retry;clicked=>{root.retry=!root.retry;}}
+    if !root.world: Option {x:16px;y:parent.height - 46px;height:32px;width:161px;label:"新版回退重试（实验性）";chosen:root.retry;clicked=>{root.retry=!root.retry;}}
+    if !root.world: Rectangle {
+        x:177px;y:parent.height - 46px;height:32px;width:22px;
+        Caption { text:"ⓘ"; }
+        help:=TouchArea {}
+        if help.has-hover:Rectangle {
+            x:-156px;y:-160px;width:436px;height:160px;background:#ffffdf;border-width:1px;border-color:#999;
+            Text { x:8px;width:parent.width - 16px;color:black;wrap:word-wrap;vertical-alignment:center;
+                text:"开启：每轮保存成功项，仅重试失败项，并附上具体错误和上次译文。\n关闭：批次全部通过后保存；校验失败时整批重试，仍失败则拆批。\n\n此开关只控制内容重试策略，不改变提示词配置。\n两种模式均支持已完成批次续跑、长文分段和接口兼容处理；\n达到预算、额度不足或持续失败时暂停并保留已保存进度。";
+            }
+        }
+    }
     Action {x:parent.width - 307px;y:parent.height - 46px;height:32px;width:101px;label:"测试连接";enabled:!root.checking;clicked=>{root.command("test");}}
     Action {x:parent.width - 198px;y:parent.height - 46px;height:32px;width:88px;label:"保存";enabled:root.verified && !root.checking;clicked=>{root.command("save");}}
     Action {x:parent.width - 103px;y:parent.height - 46px;height:32px;width:88px;label:"取消";clicked=>{root.command("close");}}
@@ -919,7 +972,7 @@ export component Dictionary inherits Window {
     in property <image> app-icon;
     icon:root.app-icon;
     in property <string> heading;
-    title:heading;
+    title:heading + (root.busy ? " - 正在应用基础字典..." : "");
     preferred-width:1100px;preferred-height:700px;min-width:810px;min-height:320px;
     default-font-family:"Microsoft YaHei UI";default-font-size:12px;background:#dcdad5;
     in property <bool> base;

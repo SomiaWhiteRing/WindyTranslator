@@ -89,7 +89,12 @@ fn api(v: &Value, link: &Link) -> Result<Api, slint::PlatformError> {
     w.set_prompt_b(string(&v["prompts"][1]));
     w.set_default_a(string(&v["defaults"][0]));
     w.set_default_b(string(&v["defaults"][1]));
-    w.set_note("请输入配置并测试连接".into());
+    w.set_note(string(&v["note"]));
+    w.set_model_status(if yes(&v["has_key"]) && !w.get_endpoint().is_empty() {
+        "等待获取模型列表...".into()
+    } else {
+        "等待 API 地址和 Key".into()
+    });
     let weak = w.as_weak();
     let l = link.clone();
     let remembered = std::cell::RefCell::new([SharedString::default(), SharedString::default()]);
@@ -123,10 +128,10 @@ fn api(v: &Value, link: &Link) -> Result<Api, slint::PlatformError> {
         if op == "test" {
             w.set_checking(true);
             w.set_verified(false);
-            w.set_note("正在测试连接…".into());
+            w.set_note("正在测试连接...".into());
         }
         if op == "models" {
-            w.set_note("正在刷新模型…".into());
+            w.set_model_status("正在获取模型列表...".into());
         }
         if op == "save" {
             data["base"] = w.get_base().into();
@@ -252,8 +257,7 @@ impl Table {
                 self.window.invoke_scroll_end();
             }
         } else {
-            let mut data =
-                json!({"op":"dict","action":op,"count":rows.iter().filter(|r|r.chosen).count()});
+            let mut data = json!({"op":"dict","action":op,"page":p,"count":rows.iter().filter(|r|r.chosen).count()});
             if matches!(op, "save" | "apply") {
                 let tables: Vec<Vec<Vec<String>>> = self
                     .pages
@@ -369,7 +373,7 @@ impl Dialogs {
                 if let Some(w) = &self.api {
                     if int(&v["revision"]) == w.get_revision() {
                         w.set_models(strings(&v["models"]));
-                        w.set_note("模型列表已刷新".into());
+                        w.set_model_status(string(&v["note"]));
                     }
                 }
             }
