@@ -10,25 +10,27 @@
    cd WindyTranslator
    ```
 
-2. 确保已安装Python 3.9或更高版本
+2. Windows x64 开发环境建议使用 Python 3.11、Rust 稳定工具链和 Visual Studio C++ 桌面开发工具。
 
 3. （可选）创建并激活虚拟环境：
    ```
-   python -m venv venv
-   venv\Scripts\activate  # Windows
-   source venv/bin/activate  # Linux/Mac
+   python -m venv venv_rpg
+   venv_rpg\Scripts\activate
    ```
 
 4. 安装依赖并运行程序
    ```
    python -m pip install -r requirements.txt
    python scripts/pack_rtp.py
+   python scripts/compile_desktop.py
    python main.py
    ```
 
    首次运行或更新 RTP 源文件后，先执行 `pack_rtp.py` 生成离线资源库。
 
-   从源码运行时，使用 Rust 稳定工具链和当前 Python 环境执行 `python scripts/compile_windy_core.py`，即可启用原生工程索引。Windows 需安装 Visual Studio 的 C++ 桌面开发工具。切换 Python 版本或修改 Rust 源码后重新编译。扩展不可用时自动回退到 Python，也可以在启动前设置环境变量 `WINDY_DISABLE_RUST=1` 进行对照。
+   默认入口是 Rust + Slint 主程序。编译后可以直接运行仓库根目录的 `WindyTranslator.exe`，也可以通过 `python main.py` 使用当前解释器作为任务后端。两种方式都支持 `--game "游戏目录"`。直接启动 EXE 时优先使用仓库中的 `venv_rpg`，也可通过 `--python` 指定解释器。
+
+   修改 Rust 或 Slint 源码、切换 Python 版本后，关闭程序并重新运行 `python scripts/compile_desktop.py`。Python 负责翻译、引擎和工程写回。可用 `python main.py --tk` 打开旧版窗口对照。`WINDY_DISABLE_RUST=1` 仅关闭索引扩展，界面仍由 Slint 绘制。详见[桌面程序结构](docs/native-desktop.md)。
 
    原生索引负责读取工程、统计翻译状态、搜索和索引图片引用。脚本及布局的完整记录按需交给编辑器，保存仍使用原有工程格式。图片翻译窗口在需要新字形时启动随附的 EasyRPG Kai，并在关闭窗口时结束字形进程。
 
@@ -145,19 +147,18 @@ GitHub 自动构建的完整 ZIP 含构建身份、发行文件清单和独立�
 
 ## 打包发布
 
-使用 PyInstaller 生成“分体式（onedir）”可执行文件（Windows 打包需在 Windows 上执行）。
+Windows 发行目录包含 Rust 主程序和 PyInstaller 生成的 Python 任务后端。
 
 1. 创建并激活虚拟环境（建议）
    ```
-   python -m venv venv
-   venv\Scripts\activate  # Windows
-   source venv/bin/activate  # Linux/Mac
+   python -m venv venv_rpg
+   venv_rpg\Scripts\activate
    ```
 
-2. 安装依赖并使用 Rust 稳定工具链编译当前 Python 对应的原生扩展
+2. 安装依赖，编译 Slint 主程序和当前解释器对应的 Rust 扩展
    ```
    pip install -r requirements.txt
-   python scripts/compile_windy_core.py
+   python scripts/compile_desktop.py
    ```
 
 3. 使用已维护好的 spec 构建（默认 onedir，GUI，无控制台）
@@ -175,7 +176,7 @@ GitHub 自动构建的完整 ZIP 含构建身份、发行文件清单和独立�
      ```
 
 5. 打包内容说明（由 spec 与打包步骤配置）
-   - 代码入口：`main.py`
+   - 主程序入口为 `native/desktop/src/main.rs`。`main.py` 对应的任务后端放在 `_internal/WindyBackend.exe`。
    - 资源与数据（运行库、`modules` 和 `assets` 位于 `_internal`；`tools` 与可执行文件同级）：
       - `modules/EasyRPG`, `modules/RPGRewriter`, `modules/UberWolf`, `modules/WOLF`, `modules/RTPCollection`, `modules/dict`
       - `tools`（翻译辅助工具目录）

@@ -282,6 +282,8 @@ class ToolManager:
                     raise ToolSpecError(f"未找到{argument.label or argument.name}: {value}")
         command = self.build_command(manifest, values, host_executable, option_id)
         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        if os.name == "nt" and manifest.runtime == "host_python" and getattr(sys, "frozen", False):
+            creationflags |= subprocess.CREATE_NO_WINDOW
         process = subprocess.Popen(
             command,
             cwd=str(manifest.working_directory),

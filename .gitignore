@@ -82,6 +82,9 @@ repomix-output.xml
 venv*
 dist*
 build*
+!/native/desktop/build.rs
+/native/desktop/target/
+/WindyTranslator.exe
 
 modules/WOLF/Extra
 modules/RTPCollection/rtp-content.zip

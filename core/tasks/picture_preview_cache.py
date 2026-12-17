@@ -44,7 +44,8 @@ class PicturePreviewCache:
                 if first is None:
                     self._read_index(db, sql, (self.environment,))
                 else:
-                    self._read_index(db, sql + " AND name=?", (self.environment, first))
+                    marks = ",".join("?" for _ in first)
+                    self._read_index(db, sql + f" AND name IN ({marks})", (self.environment, *first))
         except (OSError, sqlite3.Error, ValueError) as exc:
             self.disable(exc)
 
@@ -57,8 +58,9 @@ class PicturePreviewCache:
             return
         try:
             with closing(sqlite3.connect(self.path)) as db:
-                self._read_index(db, "SELECT name, signature, issues FROM entries WHERE environment=? AND name<>?",
-                                 (self.environment, first))
+                marks = ",".join("?" for _ in first)
+                sql = f"SELECT name, signature, issues FROM entries WHERE environment=? AND name NOT IN ({marks})"
+                self._read_index(db, sql, (self.environment, *first))
         except (sqlite3.Error, ValueError) as exc:
             self.disable(exc)
 

@@ -1,0 +1,26 @@
+[package]
+name = "windy-desktop"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+publish = false
+
+[[bin]]
+name = "WindyTranslator"
+path = "src/main.rs"
+
+[dependencies]
+slint = { version = "=1.18.1", default-features = false, features = ["std","compat-1-18","backend-winit","unstable-fontique-011","renderer-femtovg","renderer-software"] }
+serde_json = "1"
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png","ico"] }
+
+[build-dependencies]
+slint-build = "=1.18.1"
+
+[profile.dev]
+debug = 0
+[profile.release]
+strip = true
+opt-level = "s"
+codegen-units = 4

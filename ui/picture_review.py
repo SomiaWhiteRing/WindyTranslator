@@ -864,20 +864,7 @@ class Review(PictureBrowser):
         if not path:
             return
         data = self.data
-        values = data.live if self.page == "check" else data.values
-        rows = []
-        for name in self.visible:
-            record = data.library.records[name]
-            keys = data.grouped.get(name, ())
-            action, reason = self.plan.get(name, record.get("result", ("none", "")))
-            rows.append({"文件": data.file_names.get(name, name), "原路径": name, "状态": LABEL[self.states[name]],
-                         "动作": ACTIONS[action], "原因": LABEL.get(reason, reason),
-                         "原图": str(data.originals / name if (data.originals / name).exists() else
-                                   picture.graphic_path(data.game, data.file_names.get(name, name))),
-                         "待确认": record.get("candidates", []),
-                         "译项": [{"原文": reading(data.assets[k]), "译文": values.get(k, "") if values.get(k) != data.assets[k]["text"] else "",
-                                   "帧": data.assets[k].get("frame"), "位置": bounds(data.assets[k]),
-                                   "引用数": len(data.refs[k]), "问题": self.field_errors.get(k, "")} for k in keys]})
+        rows = picture_report(data,self.visible,self.states,self.plan,self.field_errors,self.page == "check")
         try:
             with open(path, "w", encoding="utf-8") as stream:
                 json.dump(rows, stream, ensure_ascii=False, indent=2)
@@ -893,3 +880,21 @@ class Review(PictureBrowser):
             self.edit = None
             self.populate()
         return True
+
+
+def picture_report(data, visible, states, plan, field_errors, check):
+    values = data.live if check else data.values
+    rows = []
+    for name in visible:
+        record = data.library.records[name]
+        keys = data.grouped.get(name, ())
+        action, reason = plan.get(name, record.get("result", ("none", "")))
+        rows.append({"文件": data.file_names.get(name, name), "原路径": name, "状态": LABEL[states[name]],
+                     "动作": ACTIONS[action], "原因": LABEL.get(reason, reason),
+                     "原图": str(data.originals / name if (data.originals / name).exists() else
+                               picture.graphic_path(data.game, data.file_names.get(name, name))),
+                     "待确认": record.get("candidates", []),
+                     "译项": [{"原文": reading(data.assets[k]), "译文": values.get(k, "") if values.get(k) != data.assets[k]["text"] else "",
+                               "帧": data.assets[k].get("frame"), "位置": bounds(data.assets[k]),
+                               "引用数": len(data.refs[k]), "问题": field_errors.get(k, "")} for k in keys]})
+    return rows

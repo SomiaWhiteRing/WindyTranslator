@@ -230,7 +230,8 @@ def prepare_update(install, info, build_id, download, progress, *, delta=None):
         helper = workspace / HELPER
         helper_name = HELPER_PATH if HELPER_PATH in old["files"] else HELPER
         shutil.copy2(contained(install, helper_name), helper)
-        task = {"schemaVersion": 1, "install": str(install), "parentPid": os.getpid(),
+        task = {"schemaVersion": 1, "install": str(install),
+                "parentPid": int(os.environ.get("WINDY_DESKTOP_PID", os.getpid())),
                 "oldManifestHash": old_manifest_hash, "newManifestHash": digest(staged / MANIFEST),
                 "buildId": info.artifact.build_id, "lockKey": installation_lock_key(install),
                 "state": "prepared"}
@@ -349,9 +350,11 @@ def acknowledge_startup(build_id):
     if value:
         workspace = Path(value)
         task, install = read_task(workspace)
-        if Path(sys.executable).resolve().parent != install or task["buildId"] != build_id:
+        from core.utils.file_system import get_executable_dir
+        if Path(get_executable_dir()).resolve() != install or task["buildId"] != build_id:
             raise InstallError("更新重启身份不匹配。")
-        write_json(workspace / "started.json", {"buildId": build_id, "pid": os.getpid()})
+        write_json(workspace / "started.json", {"buildId": build_id,
+                                               "pid": int(os.environ.get("WINDY_DESKTOP_PID", os.getpid()))})
 
 
 def pending_update(install):

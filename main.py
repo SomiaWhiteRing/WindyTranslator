@@ -77,6 +77,21 @@ if __name__ == "__main__":
     tool_exit_code = _run_tool_mode(sys.argv)
     if tool_exit_code is not None:
         sys.exit(tool_exit_code)
+    desktop_backend = "--desktop-backend" in sys.argv
+    if not desktop_backend and "--tk" not in sys.argv:
+        from pathlib import Path
+        import subprocess
+
+        binary = Path(get_executable_dir()) / "WindyTranslator.exe"
+        if not binary.is_file():
+            sys.exit("请先运行 python scripts/compile_desktop.py，或使用 python main.py --tk。")
+        args = [str(binary), *sys.argv[1:]]
+        if not getattr(sys, "frozen", False):
+            args.extend(["--python", sys.executable])
+        sys.exit(subprocess.call(args))
+    if desktop_backend:
+        from ui.desktop_backend import connect
+        channel = connect()
     installation_lock = None
     if getattr(sys, "frozen", False):
         try:
@@ -137,7 +152,12 @@ if __name__ == "__main__":
     # 实例化主应用程序
     # 将 root 传递给 App
     try:
-        app = RPGTranslatorApp(root)
+        if desktop_backend:
+            from ui.desktop_backend import DesktopBackend
+            app = RPGTranslatorApp(root, lambda *args: DesktopBackend(*args, channel))
+            app.main_window.start()
+        else:
+            app = RPGTranslatorApp(root)
     except Exception as e:
         logging.exception("初始化应用程序时发生致命错误。")
         # 尝试用 messagebox 显示错误，如果 Tkinter 还可用的话
@@ -150,7 +170,8 @@ if __name__ == "__main__":
     # 在显示主窗口前，让布局计算完成，避免“先小后大”
     try:
         root.update_idletasks()
-        root.deiconify()
+        if not desktop_backend:
+            root.deiconify()
     except Exception:
         pass
 

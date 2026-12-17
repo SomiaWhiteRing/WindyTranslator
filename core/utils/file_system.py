@@ -101,7 +101,11 @@ def get_executable_dir():
     """
     if getattr(sys, 'frozen', False):
         # 如果是 PyInstaller 打包后的程序
-        return os.path.dirname(sys.executable)
+        directory = os.path.dirname(sys.executable)
+        if (os.path.basename(sys.executable).lower() == "windybackend.exe"
+                and os.path.basename(directory) == "_internal"):
+            return os.path.dirname(directory)
+        return directory
     else:
         # 如果是直接运行的脚本
         return os.path.dirname(os.path.abspath(sys.argv[0]))

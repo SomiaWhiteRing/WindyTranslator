@@ -45,9 +45,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Build Rust project index
+      - name: Build native Slint application and Rust project index
         run: |
-          python scripts/compile_windy_core.py
+          python scripts/compile_desktop.py
           if ($LASTEXITCODE -ne 0) { throw "Rust build failed." }
           python -c "from core._windy_core import Catalog, Layout, Progress, script_blocks"
 
@@ -76,6 +76,9 @@ jobs:
           }
           if (-not (Test-Path "dist/$env:APP_NAME/_internal/core/_windy_core*.pyd")) {
             throw "Missing native project index."
+          }
+          if (-not (Test-Path "dist/$env:APP_NAME/_internal/WindyBackend.exe")) {
+            throw "Missing translation and engine backend."
           }
           if (-not (Test-Path "dist/$env:APP_NAME/_internal/build-info.json")) {
             throw "Expected build identity for website update checks."

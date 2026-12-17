@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import runpy
+import shutil
 
 repo_root = Path(SPECPATH)
 build_info = runpy.run_path(str(repo_root / 'scripts' / 'generate_build_info.py'))['write_build_info'](repo_root)
@@ -26,6 +27,7 @@ a = Analysis(
     datas=module_data + [
         ('assets/icon.ico', 'assets'),
         ('build/windy-core/windy-core-licenses.txt', 'licenses'),
+        ('build/windy-desktop/desktop-licenses.txt', 'licenses'),
         (str(build_info), '.')
     ],
     hiddenimports=[
@@ -74,12 +76,13 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='WindyTranslator',
+    name='WindyBackend',
+    contents_directory='.',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    console=False,
+    console=True,
     icon='assets/icon.ico',
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -96,3 +99,13 @@ coll = COLLECT(
     upx_exclude=[],
     name='WindyTranslator',
 )
+
+# Place the Python runtime and its task host together. Keep the updater's
+# existing manifest layout and WindyTranslator.exe as the only entry point.
+distribution = Path(coll.name)
+payload = list(distribution.iterdir())
+runtime = distribution / '_internal'
+runtime.mkdir()
+for item in payload:
+    item.rename(runtime / item.name)
+shutil.copyfile(repo_root / 'WindyTranslator.exe', distribution / 'WindyTranslator.exe')

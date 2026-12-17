@@ -1,0 +1,996 @@
+import { ListView, TextEdit } from "std-widgets.slint";
+
+component Caption inherits Text {
+    color: black;
+    font-size: 12px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+component Frame inherits Rectangle {
+    background: #dcdad5;
+    border-width: 1px;
+    border-color: #9e9a91;
+    border-radius: 2px;
+    Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 1px; background: #eeebe7; }
+    Rectangle { x: 1px; y: 1px; width: 1px; height: parent.height - 2px; background: #eeebe7; }
+}
+component Action inherits Frame {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> active;
+    in property <bool> flat;
+    callback clicked();
+    border-width: flat && !active && !touch.has-hover ? 0px : 1px;
+    background: touch.pressed ? #bab5ab : touch.has-hover && enabled ? #eeebe7 : #dcdad5;
+    if flat && !active && !touch.has-hover: Rectangle { background: #dcdad5; }
+    Caption { text: root.label; color: root.enabled ? black : #9e9a91; horizontal-alignment:center; }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+component Input inherits Rectangle {
+    in property <bool> enabled:true;
+    in-out property <string> value <=> field.text;
+    in property <string> hint;
+    callback edited(string);
+    callback accept();
+    background: white; border-color: field.has-focus ? #4a6984 : #9e9a91; border-width: 1px;
+    if root.value == "" && !field.has-focus: Caption { x: 3px; width: parent.width - 6px; text: root.hint; color:#808080; }
+    field := TextInput {
+        enabled:root.enabled;
+        x: 3px; width: parent.width - 6px; height: parent.height - 2px;
+        color: black; font-size: 12px;  vertical-alignment:center;
+        edited => { root.edited(self.text); }
+        accepted => { root.accept(); }
+    }
+}
+component Tick inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> unavailable;
+    width: 11px; height: 11px;
+    border-color: unavailable ? #ccc : #9e9a91; border-width: 1px;
+    background: unavailable ? #eee : white;
+    if root.checked: Caption { text: "×"; font-size:10px; horizontal-alignment:center; }
+}
+component Scroll inherits Rectangle {
+    in property <length> total;
+    in property <length> page;
+    in-out property <length> pos;
+    in property <length> step: 29px;
+    property <length> travel: self.height - 28px - thumb.height;
+    property <length> limit: max(0px,total - page);
+    width: 14px;
+    background: #bab5ab; border-color:#9e9a91; border-width:1px;
+    callback slide(length);
+    slide(v) => { pos = clamp(v,-limit,0px); }
+    Action { y:0; width:100%; height:14px; label:"▲"; clicked=>{root.slide(root.pos + root.step);} }
+    Action { y:parent.height - 14px; width:100%; height:14px; label:"▼"; clicked=>{root.slide(root.pos - root.step);} }
+    TouchArea { y:14px; height:parent.height - 28px; clicked=>{ root.slide(root.pos + (self.mouse-y < thumb.y - 14px ? root.page : -root.page)); } }
+    thumb := Frame {
+        height: max(16px, (root.height - 28px) * min(1,root.page/max(root.total,1px)));
+        y: 14px - root.travel * root.pos / max(root.limit,1px);
+        width: 100%;
+        Caption { text:"≡"; color:#9e9a91; horizontal-alignment: center; }
+        TouchArea {
+            property <length> offset;
+            pointer-event(e) => { if e.kind == PointerEventKind.down { offset=self.mouse-y; } }
+            moved => { if self.pressed { root.slide(root.pos - (self.mouse-y - offset) * root.limit/max(1px,root.travel)); } }
+        }
+    }
+}
+component Tab inherits Frame {
+    in property <string> label;
+    in property <bool> chosen;
+    callback clicked();
+    y: chosen ? 0px : 2px;
+    height: chosen ? 29px : 26px;
+    background: chosen ? #dcdad5 : #bab5ab;
+    Caption { text: root.label; horizontal-alignment:center; }
+    if root.chosen: Rectangle { x: 1px; y: parent.height - 3px; height: 3px; width:parent.width - 2px; background:#dcdad5; }
+    TouchArea { clicked=>{root.clicked();} }
+}
+
+component Console inherits Rectangle {
+    in property <string> content;
+    in-out property <length> content-y <=> box.content-y;
+    out property <length> content-height: lines.height;
+    background:white;
+    box:=Flickable {
+        x:0; width:parent.width - 15px; content-width:self.width; content-height:lines.height;
+        lines:=TextInput { x:3px;y:1px;width:box.width - 6px; height:max(box.height,self.preferred-height);
+            text:root.content; color:black; font-family:"NSimSun"; font-size:13px; wrap:word-wrap; read-only:true;single-line:false;}
+    }
+    Scroll {x:parent.width - 14px; height:parent.height;page:parent.height;total:lines.height; pos <=> box.content-y;}
+}
+
+component Drop inherits Frame {
+    in property <[string]> options;
+    in-out property <int> pick:0;
+    callback picked(int);
+    Caption { x:3px; width:parent.width - 20px; text:root.options[root.pick]; }
+    Action { x:parent.width - 15px; width:15px; label:"▼"; }
+    TouchArea { clicked=>{ pop.show(); } }
+    pop := PopupWindow {
+        y:root.height; width:root.width; height:min(300px,root.options.length*23px + 2px);
+        Rectangle { background:white; border-width:1px; border-color:#9e9a91; }
+        ListView { for op[i] in root.options: Rectangle {
+            x:1px; width:root.width - 2px; height:23px;
+            background:t.has-hover ? #4a6984 : white;
+            Caption { x:3px; text:op; color:t.has-hover ? white : black; }
+            t:=TouchArea { clicked=>{ root.pick=i;root.picked(i);pop.close(); } }
+        }}
+    }
+}
+component Option inherits Rectangle {
+    in property <string> label;
+    in property <bool> chosen;
+    in property <bool> radio;
+    callback clicked();
+    if !radio: Tick {x:0; checked:root.chosen;}
+    if radio: Rectangle {x:0; width:11px;height:11px; border-width:1px; border-radius:6px; border-color:#9e9a91; background:white;
+        if root.chosen: Rectangle {width:5px;height:5px;background:black;border-radius:3px;} }
+    Caption { x:15px;text:root.label; }
+    TouchArea { clicked=>{root.clicked();} }
+}
+export struct Group { file:string, title:string, status:string, numbers:string, ratio:float, checked:bool, done:bool, available:bool }
+export struct FontSlot { title:string, original:string, family:string, coverage:string, options:[string], current:int }
+export component Main inherits Window {
+    in property <image> app-icon;
+    icon:root.app-icon;
+    title:"WindyTranslator " + root.version;
+    preferred-width:638px; preferred-height:750px;
+    min-width:638px; min-height:650px;
+    background:#dcdad5; default-font-family:"Microsoft YaHei UI"; default-font-size:12px;
+    in property <string> version;
+    in-out property <string> path;
+    in property <string> format;
+    in property <bool> utf8;
+    in property <bool> upgrade;
+    in property <bool> connected;
+    in property <bool> busy;
+    in property <bool> locked;
+    in property <bool> has-progress;
+    in property <bool> wolf;
+    in property <bool> missing;
+    in property <bool> can-submit;
+    in property <bool> ready;
+    in property <int> pending;
+    in property <string> rtp;
+    in property <string> shortcut;
+    in property <bool> shortcut-ok;
+    in property <bool> auto-import;
+    in property <int> encoding;
+    in-out property <int> page:0;
+    in property <string> log;
+    in property <string> status;
+    in property <string> easy-message:"选择游戏目录后点击“开始翻译”";
+    in property <float> percent;
+    in property <int> selected;
+    in property <bool> marked;
+    in property <[Group]> groups;
+    in property <bool> notify;
+    in-out property <string> search;
+    in property <string> fault;
+    in property <string> recovery;
+    in property <bool> config-allowed;
+    in property <[string]> tools;
+    in-out property <int> tool-index;
+    in property <string> tool-info;
+    in property <string> tool-log;
+    in property <string> tool-label;
+    in property <[string]> tool-options;
+    in property <bool> tool-can-run;
+    in property <bool> tool-shortcut;
+    in property <bool> tool-registered;
+    in property <int> tool-option;
+    in property <[FontSlot]> fonts;
+    in-out property <string> sample;
+    in-out property <string> sample-size:"12";
+    in property <float> size:12;
+    in property <string> font-state;
+    in property <bool> apply-font;
+    callback font-choice(int,int);
+    callback change-sample();
+    callback tool-change(int,int);
+    callback act(string);
+    callback tab(int);
+    callback set-encoding(int);
+    callback path-edited(string);
+    callback filter(string);
+    callback mark(int);
+    callback open-pictures();
+    callback open-group(int);
+    callback click-row(int);
+    property <int> focus-row:0;
+    public function select-row(i:int) {
+        root.focus-row=clamp(i,0,max(0,root.groups.length - 1));
+        if root.focus-row*29px + table.content-y < 0px { table.content-y = -root.focus-row*29px; }
+        if (root.focus-row+1)*29px + table.content-y > table.height { table.content-y=table.height - (root.focus-row+1)*29px; }
+    }
+    public function reset-scroll() { root.focus-row=0;table.content-y = 0px; }
+    public function end-log() { console.content-y = min(0px, console.height - console.content-height); }
+    public function end-tools() { tools-console.content-y = min(0px, tools-console.height - tools-console.content-height); }
+    property <length> top-edge: root.format=="" ? 103px : root.upgrade ? 201px : 145px;
+    property <length> log-edge: root.top-edge + 375px;
+    property <bool> can-run: root.connected && !root.busy && !root.locked;
+    Caption { x:10px; y:14px; height:18px; text:"游戏路径"; }
+    Frame { x:10px; y:36px; width:parent.width - 20px; height:57px;
+        Input { x:7px; y:17px; width:parent.width - 122px; height:23px; value <=> root.path;
+            enabled:!root.busy && !root.locked;
+            edited(v)=>{root.path-edited(v);} accept=>{root.path-edited(root.path);} }
+        Action { x:parent.width - 105px; y:12px; width:93px; height:33px; label:"浏览...";enabled:root.can-run;clicked=>{root.act("browse");} }
+    }
+    if root.format!="": Rectangle {
+        x:10px;y:101px; width:parent.width - 20px;height:33px;
+        Caption { x:7px; text:"输出方式"; }
+        Caption { x:69px; text:root.format; }
+        Action { x:parent.width - 98px; width:93px; label:"更改...";enabled:root.can-run;clicked=>{root.act("output");}}
+    }
+    if root.upgrade && root.format!="": Frame {
+        x:10px;y:137px;width:parent.width - 20px;height:53px;
+        Caption {x:7px;y:3px;height:20px;text:"新增 UTF-8 输出方式"; }
+        Caption {x:7px;y:25px;height:20px;text:"已保留您的作品设置。新作品默认使用 UTF-8，无需另行改名。"; }
+        Action { x:parent.width - 178px; width:84px;height:25px; label:"查看新模式…";clicked=>{root.act("output");} }
+        Action { x:parent.width - 88px; width:80px;height:25px; label:"知道了";clicked=>{root.act("dismiss");} }
+    }
+    Frame { x:10px; y:root.top-edge + 27px; width:parent.width - 20px; height:336px; }
+    Rectangle { x:10px; y:root.top-edge; width:parent.width - 20px; height:29px;
+        for title[i] in ["轻松模式","专业模式","翻译进度","小工具","字体修订"]: Tab {
+            x:[0px,66px,132px,root.has-progress ? 198px : 132px, root.has-progress ? 251px : 185px][i];
+            width:i==3 ? 54px : 67px; visible:i==2 ? root.has-progress : i==4 ? root.wolf : true;
+            label:title; chosen:root.page==i;
+            clicked=>{root.page=i;root.tab(i);}
+        }
+    }
+    if root.page==0: Rectangle {
+        x:26px;y:root.top-edge + 66px; width:parent.width - 52px; height:250px;
+        for title[i] in ["字典API配置","翻译API配置","开始翻译","开始游戏"]: Action {
+            x:parent.width/2 - 282px + i*146px; y:0; height:33px;width:126px;
+            label:title; enabled:root.can-run;
+            clicked=>{root.act(["configure_gemini","configure_deepseek","easy_flow","start_game"][i]);}
+        }
+        Frame {x:9px;y:73px;width:parent.width - 18px; height:20px;
+            Rectangle {x:2px;y:2px;height:16px; width:(parent.width - 4px)*clamp(root.percent/100,0,1); background:#4a6984;}
+        }
+        Caption {x:8px;y:100px;width:parent.width - 16px;height:28px;text:root.easy-message;horizontal-alignment:center;}
+    }
+    if root.page==1: Rectangle {
+        x:17px; y:root.top-edge + 35px; height:320px; width:parent.width - 34px;
+        for title[i] in ["复制EasyRPG/RTP并转换编码","导出文本到 StringScripts",root.utf8 ? "" : "非ASCII文件名转Unicode","StringScripts 文本压缩为 JSON","Gemini API 从 JSON 生成字典","OpenAI兼容 API 翻译 JSON","翻译后 JSON 释放到 StringScripts","StringScripts 文本导入游戏"]: Rectangle {
+            x:0; y:8px + i * 39px; width:parent.width; height:33px;
+            Caption { x:8px; width:120px; text:["0. 初始化","1. 导出文本","2. 重写文件名","3. 制作JSON文件","4. 生成世界观字典","5. 翻译JSON文件","6. 释放JSON文件","7. 导入文本"][i]; }
+            Caption { x:133px; width:212px; text:title; }
+            if i==0: Action { x:parent.width - 248px; width:156px; label:root.rtp;enabled:root.can-run;clicked=>{root.act("select_rtp");} }
+            if i==1 || i==4 || i==5: Action { x:parent.width - 152px; width:58px; label:"配置";enabled:root.can-run;clicked=>{root.act(i==1 ? "export_settings" : i==4 ? "configure_gemini" : "configure_deepseek");} }
+            if i==4 || i==5: Action { x:parent.width - 248px; width:86px; label:i==4 ? "编辑字典" : root.shortcut;enabled:root.can-run && (i==4 || root.shortcut-ok); clicked=>{root.act(i==4 ? "edit_dictionary" : "shortcut");} }
+            if i==6: Option { x:parent.width - 196px; width:106px; height:29px; label:"释放后自动导入"; chosen:root.auto-import; clicked=>{if root.can-run {root.act("auto");}} }
+            if i==7 && !root.utf8: Rectangle {
+                x:parent.width - 270px; width:180px; height:24px;
+                Caption { x:0;text:"编码:"; }
+                Drop {x:32px; width:148px;pick:root.encoding; options:["日语 (Shift-JIS) - 932","中文简体 (GBK) - 936","中文繁体 (Big5) - 950","韩语 (EUC-KR) - 949","泰语 - 874","拉丁语系 (西欧) - 1252","东欧 - 1250","西里尔字母 - 1251"];picked(j)=>{root.set-encoding(j);} }
+            }
+            Action { x:parent.width - 84px; width:72px; label:i==2 && root.utf8 ? "无需执行" : "执行";enabled:root.can-run && !(i==2 && root.utf8);
+                clicked=>{root.act(["initialize","export","rename","create_json","generate_dictionary","translate","release_json","import"][i]);} }
+        }
+    }
+    if root.page==2 && root.fault!="": Rectangle {
+        x:18px;y:root.top-edge + 35px;height:26px;width:parent.width - 36px;
+        Caption {x:0;width:parent.width - 176px; text:root.fault;color:#9c291c;}
+        Action {x:parent.width - 86px; width:86px; label:root.recovery;enabled:root.can-run;clicked=>{root.act("resume");}}
+        if root.config-allowed: Action {x:parent.width - 176px; width:84px; label:"接口设置";enabled:root.can-run;clicked=>{root.act("configure_deepseek");}}
+    }
+    property <length> bar-y:root.top-edge + (root.fault!="" ? 65px : 35px);
+    if root.page==2: Rectangle {
+        x:18px; y:root.bar-y; width:parent.width - 36px; height:23px;
+        Input { x:0; width:parent.width - 308px; height:23px; value <=> root.search; hint:"查找文件、地图名、原文或译文……"; edited(v)=>{root.filter(v);} }
+        Action { x:parent.width - 302px; width:93px; height:23px; label:"补充提取…"; enabled:root.can-run && root.missing; clicked=>{root.act("supplement");} }
+        Action { x:parent.width - 204px; width:93px; height:23px; label:"提交翻译"; enabled:root.can-run && root.can-submit && root.fault==""; clicked=>{root.act("submit");} }
+        Action { x:parent.width - 106px; width:93px; height:23px; label:"图片翻译"; enabled:root.ready && root.can-run; clicked=>{root.open-pictures();} }
+    }
+    if root.page==2: Rectangle {
+        x:18px; y:root.bar-y + 28px; width:parent.width - 36px; height:26px;
+        Tick { x:8px; checked:root.marked; }
+        TouchArea { width:28px; clicked=>{root.mark(-1);} }
+        Caption { x:33px; text:"源文件"; }
+        Caption { x:parent.width * 0.306; text:"内容"; }
+        Caption { x:parent.width * 0.57; text:"状态"; }
+        Caption { x:parent.width * 0.705; text:"翻译进度（已完成 / 总数）"; }
+    }
+    area := Rectangle {
+        x:18px; y:root.bar-y + 54px; width:parent.width - 36px; height:root.top-edge + 330px - self.y;
+        visible:root.page==2; background:white; border-width:1px; border-color:#aaa;
+        keyboard := FocusScope {
+            key-pressed(e)=>{
+                if e.text==Key.UpArrow || e.text==Key.DownArrow { root.select-row(root.focus-row + (e.text==Key.UpArrow ? -1 : 1));return accept; }
+                if e.text==Key.Return {root.open-group(root.focus-row);return accept;}
+                if e.text==" " {root.mark(root.focus-row);return accept;}
+                return reject;
+            }
+        }
+        table := ListView {
+            x:1px; y:1px; width:parent.width - 16px; height:parent.height - 2px;
+            vertical-scrollbar-policy: always-off;
+            for item[i] in root.groups: Rectangle {
+                width:table.width; height:29px;
+                Rectangle { x:1px; y:0; height:28px; width:(parent.width - 1px)*item.ratio; background:item.checked ? #d5ebdb : #e2f1e5; }
+                Tick { x:7px; width:13px; height:13px; checked:item.checked; unavailable:item.done; }
+                Caption { x:32px; width:parent.width * 0.31 - 36px; text:item.file; }
+                Caption { x:parent.width * 0.31; width:26%; text:item.title; }
+                Caption { x:parent.width * 0.58; width:13%; text:item.status; }
+                Caption { x:parent.width * 0.72; width:28%; text:item.numbers; }
+                if i==root.focus-row && keyboard.has-focus:Rectangle {border-width:1px;border-color:#8baec5;}
+                TouchArea {clicked=>{ keyboard.focus();root.focus-row=i;
+                    if self.mouse-x < 25px { root.mark(i); } else {root.click-row(i);}
+                }}
+            }
+        }
+        Scroll { x:parent.width - 14px; height:parent.height; total:table.content-height; page:table.height; pos <=> table.content-y; }
+    }
+    if root.page==2: Caption { x:20px; y:root.top-edge + 334px; height:20px; text:"已选 " + root.selected + " 个文件"; }
+    if root.page==2: Caption { x:parent.width - 104px; y:root.top-edge + 334px; height:20px; text:"双击以手动编辑"; }
+    Rectangle {
+        visible:root.page==3;x:24px;y:root.top-edge + 40px;height:304px;width:parent.width - 48px;
+        Caption {x:0;y:0;height:27px;text:"工具列表";}
+        Action {x:62px;y:0;height:27px;width:92px;label:"这是什么？";clicked=>{root.act("tools_help");}}
+        Action {x:parent.width - 165px;y:0;height:27px;width:68px;label:"刷新";clicked=>{root.act("tools_refresh");}}
+        Action {x:parent.width - 93px;y:0;height:27px;width:93px;label:"打开目录";clicked=>{root.act("tools_folder");}}
+        Rectangle { x:0;y:36px;width:210px;height:268px;background:white;
+            ListView {for tool[i] in root.tools:Rectangle {
+                height:24px;background:i==root.tool-index ? #4a6984 : white;
+                Caption {x:4px;text:tool; width:parent.width - 6px;color:i==root.tool-index ? white:black;}
+                TouchArea {clicked=>{root.tool-change(i,-1);}}
+            }}
+        }
+        Rectangle {x:220px;y:36px;width:parent.width - 220px;height:268px;
+            Text { x:0;y:0;width:parent.width;height:100px;wrap:word-wrap;text:root.tool-info;overflow:elide;color:black; }
+            if root.tool-options.length>0: Rectangle {
+                x:0;y:100px;height:25px;width:parent.width;
+                Caption {x:0;width:110px;text:root.tool-label;}
+                Drop {x:112px;width:parent.width - 116px;options:root.tool-options;pick:root.tool-option;picked(i)=>{root.tool-change(root.tool-index,i);}}
+            }
+            tools-console:=Console {x:0;y:130px;width:parent.width;height:99px; content:root.tool-log;}
+            Action {x:0;y:237px;width:93px;height:30px;label:"启动工具";enabled:root.can-run && root.tool-can-run;clicked=>{root.act("run_tool");}}
+            if root.tool-shortcut:Option {x:107px;y:237px;height:30px;width:134px;radio:true;chosen:root.tool-registered;label:"设为快捷工具";clicked=>{root.act("set_tool");}}
+        }
+    }
+    if root.page==4: Rectangle {
+        x:20px;y:root.top-edge + 40px;height:312px;width:parent.width - 40px;
+        Caption {x:0;y:0;height:25px;text:"示例文本";}
+        Input {x:58px;y:0;height:25px;width:parent.width - 181px;value <=> root.sample;edited(v)=>{root.change-sample();}}
+        Caption {x:parent.width - 106px; y:0;height:25px; text:"字号";}
+        Input {x:parent.width - 74px;y:0;height:25px;width:70px;value <=> root.sample-size;edited(v)=>{root.change-sample();}}
+        for item[i] in root.fonts: Frame {
+            x:0;y:32px + i*60px;width:parent.width;height:58px;
+            Caption {x:6px;y:3px;height:22px;width:191px;text:item.title+"   "+item.original;}
+            Drop {x:4px;y:28px;width:190px;height:24px;options:item.options;pick:item.current;picked(j)=>{root.font-choice(i,j);}}
+            Caption {x:201px;y:1px;height:23px;width:parent.width - 208px;font-family:item.original;font-size:root.size*1px;text:item.original=="" || item.original=="未设置" ? "未设置" : root.sample;}
+            Caption {x:201px;y:25px;height:20px;width:parent.width - 208px;font-family:item.family;font-size:root.size*1px;text:item.family=="" || item.family=="未设置" ? "未设置" : root.sample;}
+            Caption {x:201px;y:43px;height:13px;width:parent.width - 208px;text:item.coverage; font-size:11px;}
+        }
+        Caption {x:0;y:278px;height:31px;width:parent.width - 335px;text:root.font-state;}
+        for title[i] in ["恢复项目最初字体","启动游戏","应用字体修订"]:Action{
+            x:parent.width - 330px + i*112px;y:278px;width:106px;height:31px;label:title;
+            enabled:root.can-run && root.fonts.length>0 && (i!=2 || root.apply-font);
+            clicked=>{root.act(["restore_font","start_game","apply_font"][i]);}
+        }
+    }
+    Caption { x:12px; y:root.log-edge; height:20px; text:"操作日志"; }
+    Tick { x:74px; y:root.log-edge + 4px; checked:root.notify; }
+    Caption { x:89px; y:root.log-edge; height:20px; text:"完成提醒"; }
+    TouchArea { x:72px; y:root.log-edge; width:70px; height:20px; clicked=>{if root.can-run {root.act("notify");}} }
+    Frame { x:10px; y:root.log-edge + 25px; width:parent.width - 20px; height:parent.height - root.log-edge - 82px;
+        console:=Console {x:7px;y:7px;width:parent.width - 14px;height:parent.height - 14px;content:root.log;}
+    }
+    Caption { x:17px; y:parent.height - 45px; height:33px; width:parent.width - (root.pending>0 ? 254px : 138px); text:root.status; }
+    if root.pending>0: Action {x:parent.width - 242px; y:parent.height - 45px; width:128px;height:33px;label:"待处理图片"+root.pending;enabled:root.can-run && root.ready;clicked=>{root.act("results");}}
+    Action { x:parent.width - 108px; y:parent.height - 45px; width:93px; height:33px; label:"检查更新...";enabled:root.can-run;clicked=>{root.act("update");} }
+    if root.locked: TouchArea { clicked=>{root.act("focus");} }
+}
+
+export struct SourceRow { label:string, chosen:bool, invalid:bool }
+export struct ReviewAction { id:string,label:string }
+export struct FileRow { multi:bool, id:string, name:string, state:string, thumb:image, warning:bool }
+export struct Field { id:string, detail:string, align:int, apply:bool, original:string, value:string, lines:int, invalid:bool }
+export struct Mark { selected:bool, kind:int, left:float, top:float, right:float, bottom:float, invalid:bool }
+export component Pictures inherits Window {
+    in property <image> app-icon;
+    icon:root.app-icon;
+    title:"图片翻译";
+    preferred-width:1140px; preferred-height:720px; min-width:820px; min-height:500px;
+    default-font-family:"Microsoft YaHei UI"; default-font-size:12px; background:#dcdad5;
+    in property <[FileRow]> files;
+    in property <[Field]> rows;
+    in property <[Mark]> boxes;
+    in property <image> picture;
+    in property <string> filename;
+    in property <string> detail;
+    in property <string> notice;
+    in property <int> all-count;
+    in property <int> pending;
+    in property <int> current;
+    in property <int> active;
+    in-out property <bool> dirty;
+    in property <bool> banner;
+    in property <bool> fit;
+    in property <int> align;
+    in-out property <int> page:0;
+    out property <length> list-height:list.height;
+    out property <length> scroll-pos:list.content-y;
+    in-out property <bool> pinned;
+    in-out property <bool> hidden;
+    in-out property <bool> adjusting;
+    callback start-drag(float,float) -> bool;
+    callback resize-box(float,float);
+    callback change-adjust();
+    callback hide-boxes();
+    in-out property <int> mode:2;
+    in-out property <float> zoom:1;
+    in-out property <string> query;
+    in-out property <int> category;
+    in-out property <int> state-index;
+    in property <bool> saving;
+    in property <bool> readable;
+    in property <bool> cancellable;
+    in property <[SourceRow]> sources;
+    in property <[ReviewAction]> actions;
+    in property <[string]> folders;
+    in property <[string]> categories;
+    in-out property <string> source-text;
+    in-out property <int> cursor;
+    in-out property <bool> restore;
+    in property <bool> source-enabled;
+    callback operation(string);
+    callback source-edited(string);
+    callback source-pick(int,bool);
+    callback source-box(float,float,float,float);
+    callback multi(int);
+
+    in property <bool> can-apply;
+    in property <bool> complete;
+    in property <bool> translatable;
+    callback apply-frames();
+    callback review(int);
+    callback select-file(int);
+    callback select-row(int);
+    callback edit(int,string);
+    callback refresh();
+    callback preview();
+    callback save(bool);
+    callback dismiss();
+    callback alignment(int);
+    callback fit-text();
+
+    init => { nav.focus(); }
+    public function go-to(idx:int) {
+        // The window has no viewport yet during the initial model assignment.
+        if idx==0 || list.height<=0px { list.content-y=0px; return; }
+        if idx*43px + list.content-y < 0px { list.content-y = -idx*43px; }
+        if (idx+1)*43px + list.content-y > list.height { list.content-y = list.height - (idx+1)*43px; }
+    }
+    public function top() { list.content-y=0px; }
+    public function field-top() { fields.content-y=0px; }
+    public function field-see(offset:int,line-height:int) {
+        if offset*1px + fields.content-y < 0px { fields.content-y = -offset*1px; }
+        if (offset+line-height)*1px + fields.content-y > fields.height { fields.content-y = fields.height - (offset+line-height)*1px; }
+    }
+    public function reset-zoom() {
+        root.zoom=max(1,floor(min((canvas.width - 20px)/max(1px,root.picture.width*1px),(canvas.height - 20px)/max(1px,root.picture.height*1px))));
+        canvas.dx=0;canvas.dy=0;
+    }
+    for title[i] in ["译文校对", "待处理"+root.pending, "全部图片"+root.all-count, "导入检查"]: Action {
+        x:[6px,84px,167px,278px][i]; y:4px; height:27px; width:[74px,79px,107px,75px][i];
+        flat:true; active:root.page==i; label:title;
+        enabled:root.complete && (i!=3 || root.readable) && (i!=0 || root.translatable); clicked=>{ if i!=root.page {root.review(i);} }
+    }
+    Input {x:7px; y:38px; width:319px; height:23px; hint:"搜索路径、原文或译文…"; value <=> root.query; edited(v)=>{root.refresh();} }
+    Drop {x:7px;y:66px;width:218px;height:23px;options:root.folders;pick <=> root.category;picked(i)=>{root.refresh();}}
+    Drop {x:229px;y:66px;width:97px;height:23px;options:root.categories;pick <=> root.state-index;picked(i)=>{root.refresh();}}
+    Rectangle {
+        x:7px; y:94px; width:319px; height:parent.height - 167px; background:white;
+        border-color:#9e9a91; border-width:1px;
+        list:=ListView {
+            x:2px; y:2px; width:parent.width - 18px; height:parent.height - 4px;
+            vertical-scrollbar-policy:always-off;
+            for row[i] in root.files: Rectangle {
+                width:list.width; height:43px;
+                background:(root.current==i || row.multi) ? #4a6984 : white;
+                Image {source:row.thumb; x:18px; width:min(64px,row.thumb.width*1px);height:min(38px,row.thumb.height*1px); image-fit:contain; image-rendering:pixelated;}
+                Caption { x:18px + min(64px,row.thumb.width*1px); width:parent.width - self.x - 64px; text:row.name; color:(root.current==i || row.multi) ? white : row.warning ? #9c491c : black; }
+                Caption { x:parent.width - 62px; width:58px; horizontal-alignment:right; text:row.state;color:(root.current==i || row.multi) ? white : row.warning ? #9c491c : black; }
+                TouchArea {
+                    property <bool> add;
+                    pointer-event(e)=>{if e.kind==PointerEventKind.down {add=e.modifiers.control;}}
+                    clicked=>{if root.page>0 && add {root.multi(i);} else {root.select-file(i);} nav.focus();}
+                }
+            }
+        }
+        nav := FocusScope {
+            key-pressed(e)=> {
+                if e.text==Key.DownArrow || e.text==Key.UpArrow || e.text==Key.Home || e.text==Key.End || e.text==Key.PageUp || e.text==Key.PageDown {
+                    root.select-file(clamp(e.text==Key.Home ? 0 : e.text==Key.End ? root.files.length - 1 : root.current + (e.text==Key.DownArrow ? 1 : e.text==Key.UpArrow ? -1 : e.text==Key.PageDown ? 10 : -10),0,root.files.length - 1));
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        Scroll {x:parent.width - 15px; height:parent.height; step:43px; total:list.content-height;page:list.height;pos <=> list.content-y;}
+    }
+    if root.page==0: Option {x:10px; y:parent.height - 68px; width:145px; height:24px;label:"待修改条目置顶";chosen:root.pinned;clicked=>{root.pinned=!root.pinned;root.refresh();}}
+    Caption {x:7px; y:parent.height - 39px; height:33px; text:root.files.length + "张图片";}
+    Caption {x:151px; y:parent.height - 39px; height:33px; width:parent.width - 440px; text:root.notice;}
+    Action {x:parent.width - 268px; y:parent.height - 39px; width:93px; height:33px;label:"保存并下一张";enabled:root.complete && root.readable && root.current>=0 && root.current+1<root.files.length;clicked=>{root.save(true);}}
+    Action {x:parent.width - 170px; y:parent.height - 39px; width:93px; height:33px;label:root.page==0 ? "保存" : "保存校正";enabled:root.dirty && root.complete && root.readable;clicked=>{root.save(false);}}
+    Action {x:parent.width - 73px; y:parent.height - 39px; width:66px; height:33px;label:"关闭";clicked=>{root.dismiss();}}
+    Caption {x:336px;y:37px;height:25px;width:parent.width - 346px;text:root.filename;}
+    for title[i] in ["原图","去字预览","翻译预览","游戏中的图片"]: Action {
+        x:[334px,366px,422px,478px][i];y:69px; height:25px;width:[32px,56px,56px,80px][i];
+        label:title;flat:true;active:root.mode==i;clicked=>{root.mode=i;root.preview();}
+    }
+    Option { x:568px;y:69px;width:72px;height:25px;label:"隐藏框";chosen:root.hidden;clicked=>{root.hidden=!root.hidden;if root.hidden {root.adjusting=false;}root.hide-boxes();} }
+    Action { x:parent.width - 86px;y:65px;width:79px;height:33px;label:round(root.zoom*100)+"%";clicked=>{root.reset-zoom();}}
+    canvas:=Rectangle {
+        x:334px;y:102px;width:parent.width - 341px;height:parent.height*0.6 - 103px;
+        background:#e4e7eb;clip:true;
+        property <length> dx;
+        property <length> dy;
+        picture:=Image {
+            source:root.picture;
+            x:floor((canvas.width - self.width)/2/1px)*1px + canvas.dx;
+            y:floor((canvas.height - self.height)/2/1px)*1px + canvas.dy;
+            width:root.picture.width*1px*root.zoom; height:root.picture.height*1px*root.zoom; image-rendering:pixelated;
+        }
+        if !root.hidden: Rectangle {
+            x:picture.x;y:picture.y;width:picture.width;height:picture.height;
+            for box[i] in root.boxes: Rectangle {
+                x:box.left*root.zoom*1px; y:box.top*root.zoom*1px;
+                width:max(1px,(box.right - box.left)*root.zoom*1px); height:max(1px,(box.bottom - box.top)*root.zoom*1px);
+                border-color:box.selected || i==root.active ? #ff9818 : box.kind==3 ? #8c3546 : box.kind==2 ? #1184eb : box.kind==1 ? #d46100 : box.invalid ? #e53333 : #009b9e;
+                background:box.kind==3 ? #b93a533d : transparent;
+                border-width:box.selected ? 2px : 1px;
+                if i==root.active && root.adjusting: Rectangle {
+                    for n in [0,1,2,3]: Rectangle {
+                        x:(n==0 || n==2 ? 0px : parent.width) - 3px;
+                        y:(n<2 ? 0px : parent.height) - 3px;
+                        width:6px;height:6px; border-width:1px;border-color:#ff9818;background:white;
+                    }
+                }
+            }
+        }
+        if mouse.pressed && root.page>0 && root.mode==0: Rectangle {
+            x:min(mouse.pressed-x,mouse.mouse-x);y:min(mouse.pressed-y,mouse.mouse-y);
+            width:abs(mouse.pressed-x - mouse.mouse-x);height:abs(mouse.pressed-y - mouse.mouse-y);
+            border-width:2px;border-color:#1184eb;
+        }
+        mouse:=TouchArea {
+            property <bool> resizing;
+            property <length> ox;
+            property <length> oy;
+            pointer-event(e)=>{ if e.kind==PointerEventKind.down {
+                ox=canvas.dx;oy=canvas.dy;
+                resizing=root.page==0 && root.adjusting && root.start-drag((self.mouse-x - picture.x)/1px/root.zoom,(self.mouse-y - picture.y)/1px/root.zoom);
+            } else if e.kind==PointerEventKind.up && root.page>0 && root.mode==0
+                       && abs(self.mouse-x - self.pressed-x)>=3px && abs(self.mouse-y - self.pressed-y)>=3px {
+                root.hidden=false;
+                root.source-box((min(self.mouse-x,self.pressed-x) - picture.x)/1px/root.zoom,
+                                (min(self.mouse-y,self.pressed-y) - picture.y)/1px/root.zoom,
+                                (max(self.mouse-x,self.pressed-x) - picture.x)/1px/root.zoom,
+                                (max(self.mouse-y,self.pressed-y) - picture.y)/1px/root.zoom);
+            } }
+            moved=>{if self.pressed && (root.page==0 || root.mode!=0) {
+                if resizing { root.resize-box((self.mouse-x - picture.x)/1px/root.zoom,(self.mouse-y - picture.y)/1px/root.zoom); }
+                else { canvas.dx=ox+self.mouse-x - self.pressed-x; canvas.dy=oy+self.mouse-y - self.pressed-y; }
+            }}
+            scroll-event(e)=>{root.zoom=clamp(root.zoom*(e.delta-y>0px ? 1.25 : 0.8),0.1,12);return accept;}
+            clicked=>{if !resizing && abs(self.mouse-x - self.pressed-x)<3px && abs(self.mouse-y - self.pressed-y)<3px {root.point((self.mouse-x - picture.x)/1px/root.zoom,(self.mouse-y - picture.y)/1px/root.zoom);}}
+        }
+    }
+    callback point(float,float);
+    Caption {x:336px;y:canvas.y+canvas.height + 3px;width:parent.width - 344px;height:22px;text:root.detail; }
+    tool:=Rectangle {
+        visible:root.page==0;
+        property <bool> narrow: self.width < (root.can-apply ? 892px : 705px) && !root.banner;
+        x:334px;y:canvas.y+canvas.height + 28px; width:canvas.width; height:self.narrow ? 54px : 29px;
+        Caption {x:10px;y:0;height:29px;text:"原文";}
+        Caption {x:parent.width*0.5 - 2px;y:0;height:29px;text:"译文";}
+        if root.banner:Option {x:parent.width - 97px;width:97px;height:27px;chosen:root.fit;label:"随文字变宽";clicked=>{root.fit-text();}}
+        if !root.banner:Rectangle {
+            x:parent.width - (root.can-apply ? 404px : 310px); y:tool.narrow ? 25px : 0px; width:310px; height:29px;
+            for title[i] in ["左对齐","居中","右对齐"]:Option {
+                x:[0px,57px,102px][i]; width:55px; height:29px; label:title;radio:true;chosen:root.align==i;clicked=>{root.alignment(i);}
+            }
+            Option {x:164px;width:72px;height:29px; label:"调整范围";chosen:root.adjusting; clicked=>{root.change-adjust();}}
+            if root.can-apply: Action {x:306px; width:93px;height:25px;label:"应用到同类帧"; clicked=>{root.apply-frames();}}
+            Action {x:237px;width:59px;height:25px;label:"恢复自动";clicked=>{root.alignment(-1);}}
+        }
+    }
+    Rectangle {
+        visible:root.page==0; x:334px; y:tool.y+tool.height; width:canvas.width;height:parent.height - self.y - 45px; background:#f1f3f5;
+        fields:=ListView {
+            x:0; y:0; width:parent.width - 14px; height:parent.height;
+            vertical-scrollbar-policy:always-off;
+            for row[i] in root.rows: Rectangle {
+                width:fields.width; height:14px+row.lines*15px;
+                background:i==root.active ? #fff0d6 : #f3f5f6;
+                border-color:i==root.active ? #db831b : #d5dcdf; border-width:1px;
+                Text { x:9px; y:6px; width:parent.width/2 - 16px; height:parent.height - 12px; text:row.original; color:black; font-family:"NSimSun"; font-size:12px;wrap:char-wrap; }
+                TouchArea { width:parent.width/2; x:0;clicked=>{root.select-row(i);} }
+                Rectangle { x:parent.width/2; width:parent.width/2; height:parent.height; border-width:1px;
+                    border-color:i==root.active ? #db831b : #d5dcdf;
+                    background:row.invalid ? #fff0ee : i==root.active ? #fffaf0 : white;
+                    TextInput {
+                        x:9px; y:6px;width:parent.width - 18px;height:parent.height - 12px;font-family:"NSimSun"; font-size:12px;
+                        color:black; single-line:false; wrap:char-wrap; text <=> row.value;
+                        changed has-focus=>{if self.has-focus {root.select-row(i);}}
+                        edited=>{root.mode=2;root.edit(i,self.text);}
+                        key-pressed(e)=>{
+                            if e.modifiers.control && (e.text==Key.Return || e.text=="s") {root.save(e.text==Key.Return);return accept;}
+                            return reject;
+                        }
+                    }
+                }
+            }
+        }
+        Scroll {x:parent.width - 14px; height:parent.height; step:35px; total:fields.content-height;page:fields.height;pos <=> fields.content-y;}
+    }
+    if root.page>0 && root.readable: Rectangle {
+        x:7px;y:parent.height - 68px;height:24px;width:318px;
+        Action {x:0;width:91px;label:"处理图片";clicked=>{menu.show();}}
+        Action {x:228px;width:90px;label:"导出清单…";clicked=>{root.operation("report");}}
+        menu:=PopupWindow {
+            x:0; y:-155px; width:144px; height:154px;
+            Frame {}
+            for title[i] in ["保留当前图片","非文字","标为手动修图","撤销标记","未译部分用原文","撤销校正"]:Action {
+                x:2px;y:2px + i*25px;height:25px;width:140px;label:title;flat:true;
+                clicked=>{root.operation(["keep","ignore","external","revert","use-source","reset"][i]);menu.close();}
+            }
+        }
+    }
+    if root.page>0 && root.page!=3 && root.readable: Action {
+        x:parent.width - 177px;y:66px;height:29px;width:86px;label:"重新识别";clicked=>{root.operation("rescan");}
+    }
+    if root.page==3: Option {
+        x:parent.width - 234px;y:66px;height:29px;width:137px;label:"模拟关闭图片导入"; chosen:root.restore;
+        clicked=>{root.restore=!root.restore;root.operation("restore");}
+    }
+    if root.page>0: Rectangle {
+        x:334px;y:canvas.y+canvas.height + 29px;width:canvas.width;height:parent.height - self.y - 48px;
+        Rectangle {x:0;y:0;width:parent.width/2 - 5px;height:parent.height - 38px;background:white;
+            ListView {
+                for item[i] in root.sources: Rectangle {
+                    height:23px;background:item.chosen ? #4a6984 : white;
+                    Caption { x:3px;width:parent.width - 6px;text:item.label;color:item.chosen ? white : item.invalid ? #9c291c : black; }
+                    TouchArea {
+                        property <bool> add;
+                        pointer-event(e)=>{ if e.kind==PointerEventKind.down {add=e.modifiers.control;} }
+                        clicked=>{root.source-pick(i,add);}
+                    }
+                }
+            }
+        }
+        Rectangle { x:parent.width/2 + 3px; y:0; width:parent.width/2 - 3px;height:parent.height - 38px;background:white;border-width:1px;border-color:#9e9a91;
+            Flickable {
+                x:5px;y:4px;width:parent.width - 10px;height:parent.height - 8px;
+                content-width:self.width;content-height:review-edit.height;
+                review-edit:=TextInput {
+                    x:0;y:0;width:parent.width;height:max(self.preferred-height,parent.height);
+                    color:black;single-line:false;wrap:char-wrap;read-only:!root.source-enabled;
+                    text <=> root.source-text;
+                    edited=>{root.dirty=true;root.source-edited(self.text);}
+                    cursor-position-changed(p)=>{root.cursor=self.cursor-position-byte-offset;}
+                }
+            }
+        }
+        HorizontalLayout {x:0;y:parent.height - 33px;height:31px;width:parent.width;spacing:4px;
+            for a in root.actions:Action {label:a.label; clicked=>{root.operation(a.id);} }
+        }
+    }
+    if root.saving: TouchArea {}
+    if root.cancellable: Action {x:parent.width - 85px;y:66px;width:76px;height:28px;label:"取消";clicked=>{root.operation("cancel");}}
+}
+
+export struct Entry {
+    id:int, title:string, original:string, value:string, status:string, reason:string, details:string,
+    issue:bool, dirty:bool, retry:bool, save:bool, done:bool, checked:bool, lines:int,
+}
+export component Pairs inherits Window {
+    in property <image> app-icon;
+    icon:root.app-icon;
+    in property <string> group;
+    title:root.group;
+    preferred-width:900px;preferred-height:530px;min-width:710px;min-height:310px;
+    background:#dcdad5;default-font-family:"Microsoft YaHei UI";default-font-size:12px;
+    in property <[Entry]> entries;
+    in property <bool> busy;
+    in property <bool> locked;
+    in property <int> marked;
+    in property <bool> all-marked;
+    in property <bool> batch;
+    in property <bool> retryable;
+    in property <string> error;
+    in-out property <string> query;
+    in-out property <bool> spaces;
+    in-out property <bool> only;
+    callback filter();
+    callback action(int,string);
+    callback edit(int,string);
+    public function reset-scroll(){sheet.content-y=0px;}
+    Input {x:6px;y:6px;width:parent.width - 285px;height:25px;hint:"查找原文、译文、文件或原因";value <=> root.query;edited(v)=>{root.filter();}}
+    Option {x:parent.width - 265px;y:6px;width:143px;height:25px;label:"只看未译或待修正";chosen:root.only;clicked=>{root.only=!root.only;root.filter();}}
+    Option {x:parent.width - 118px;y:6px;width:111px;height:25px;label:"显示原文空格";chosen:root.spaces;clicked=>{root.spaces=!root.spaces;root.filter();}}
+    Tick {x:11px;y:41px;checked:root.all-marked;unavailable:!root.batch;}
+    TouchArea {x:4px;y:35px;width:28px;height:24px;clicked=>{root.action(-1,"mark");}}
+    Caption {x:38px;y:35px;height:24px;text:"原文";}
+    Caption {x:parent.width*0.45;y:35px;height:24px;text:"译文";}
+    Rectangle {
+        x:0;y:60px;width:parent.width;height:parent.height - 60px - (root.batch || root.error!="" ? 42px : 0px);
+        background:white;
+        sheet:=ListView {
+            x:0;y:0;width:parent.width - 14px;height:parent.height;vertical-scrollbar-policy:always-off;
+            for entry in root.entries: Frame {
+                width:sheet.width;
+                height:93px + min(7,entry.lines)*20px + (entry.issue ? 31px : 0px) + (entry.details!="" ? 100px : 0px);
+                property <length> foot-y: 52px + min(7,entry.lines)*20px + (entry.issue ? 31px : 0px);
+                if entry.issue: Tick {x:11px;y:11px;checked:entry.checked;}
+                if entry.issue: TouchArea {x:4px;y:4px;width:27px;height:25px;clicked=>{root.action(entry.id,"mark");}}
+                Caption { x:32px;y:4px;height:22px;width:parent.width - 40px;text:entry.title; }
+                Rectangle {x:31px;y:29px;width:parent.width*0.45 - 36px;height:18px + min(7,entry.lines)*20px;background:white;
+                    TextEdit { width:100%;height:100%;text:entry.original;read-only:true;wrap:word-wrap; }
+                }
+                Rectangle {x:parent.width*0.45;y:29px;width:parent.width*0.55 - 7px;height:18px + min(7,entry.lines)*20px;background:white;
+                    TextEdit {width:100%;height:100%;text <=> entry.value; enabled:!root.locked && !root.busy;wrap:word-wrap;
+                        edited=>{root.edit(entry.id,self.text);}
+                        key-pressed(e)=>{if e.modifiers.control && e.text==Key.Return {root.action(entry.id,"save");return accept;}return reject;}
+                    }
+                }
+                if entry.issue: Caption {x:32px;y:parent.foot-y - 31px;height:28px;width:parent.width - 40px;text:entry.reason;color:#83502c;}
+                Caption {x:32px;y:parent.foot-y;width:parent.width - (entry.issue ? 510px : 218px);height:31px;text:entry.status;}
+                Action {x:parent.width - 73px;y:parent.foot-y;width:64px;height:31px;label:"保存";enabled:entry.save && !root.locked;clicked=>{root.action(entry.id,"save");}}
+                Action {x:parent.width - 167px;y:parent.foot-y;width:90px;height:31px;label:"撤销修改";enabled:entry.dirty && !root.locked;clicked=>{root.action(entry.id,"undo");}}
+                if entry.issue:Action {x:parent.width - 306px;y:parent.foot-y;width:134px;height:31px;label:"上下文和尝试记录";clicked=>{root.action(entry.id,"details");}}
+                if entry.issue:Action {x:parent.width - 387px;y:parent.foot-y;width:77px;height:31px;label:"保留原文";enabled:!root.locked;clicked=>{root.action(entry.id,"keep");}}
+                if entry.issue:Action {x:parent.width - 469px;y:parent.foot-y;width:78px;height:31px;label:"重试本条";enabled:entry.retry;clicked=>{root.action(entry.id,"retry");}}
+                if entry.details!="":TextEdit {x:31px;y:parent.foot-y + 37px;width:parent.width - 40px;height:94px;text:entry.details;read-only:true;wrap:word-wrap;}
+            }
+        }
+        Scroll {x:parent.width - 14px;height:parent.height;total:sheet.content-height;page:sheet.height;pos <=> sheet.content-y;step:72px;}
+    }
+    if root.batch || root.error!="": Caption {x:8px;y:parent.height - 38px;width:parent.width - 261px;height:32px;text:root.error!="" ? root.error : "已选 "+root.marked+" 条待修正译文";}
+    if root.batch:Action {x:parent.width - 225px;y:parent.height - 37px;width:122px;height:31px;label:"保留所选原文";enabled:root.marked>0 && !root.locked;clicked=>{root.action(-1,"keep");}}
+    if root.batch:Action {x:parent.width - 98px;y:parent.height - 37px;width:92px;height:31px;label:"重试所选";enabled:root.retryable;clicked=>{root.action(-1,"retry");}}
+    if root.busy: TouchArea {}
+}
+
+export struct Choice { label:string, checked:bool }
+export component Options inherits Window {
+    in property <image> app-icon;
+    icon:root.app-icon;
+    in property <string> heading;
+    in property <string> kind;
+    in property <string> prompt;
+    in property <string> confirm;
+    in property <[string]> choices;
+    in property <[Choice]> checks;
+    in-out property <int> pick;
+    in property <bool> existing;
+    in property <bool> valid;
+    callback toggle(int);
+    callback answer(bool);
+    title:heading;
+    background:#dcdad5;default-font-family:"Microsoft YaHei UI";default-font-size:12px;
+    preferred-width:kind=="output" ? 610px : kind=="rtp" ? 300px : 460px;
+    preferred-height:kind=="list" ? 355px : kind=="output" ? 285px : kind=="export" ? 365px : 120px+checks.length*26px;
+    min-width:280px;min-height:190px;
+    if root.kind!="output":Text { x:15px;y:12px;height:root.kind=="list" ? 72px : 23px;width:parent.width - 30px;text:root.prompt;color:black;wrap:word-wrap; }
+    if root.kind=="export": Drop {x:16px;y:39px;height:26px;width:parent.width - 32px;options:root.choices;pick <=> root.pick;}
+    if root.kind=="list": Rectangle {x:14px;y:88px;width:parent.width - 28px;height:parent.height - 149px;background:white;
+        ListView { for s[i] in root.choices:Rectangle{
+            height:25px;background:i==root.pick ? #4a6984 : white;
+            Caption {x:4px;width:parent.width - 8px;text:s;color:i==root.pick ? white:black;}
+            TouchArea{clicked=>{root.pick=i;}double-clicked=>{root.pick=i;root.answer(true);}}
+        }}
+    }
+    if root.kind=="output": Rectangle {
+        x:14px;y:18px;height:143px;width:parent.width - 28px;
+        for title[i] in root.choices: Frame {
+            x:i*parent.width/2; width:parent.width/2 - 5px;
+            Option { x:12px;y:8px;height:26px;width:parent.width - 24px;radio:true;label:title;chosen:root.pick==i;}
+            Text { x:12px;y:48px;height:90px;width:parent.width - 24px;wrap:word-wrap;color:black;
+                text:i==0 ? "仅支持 EasyRPG 或兼容 UTF-8 的专用 RPG_RT。\n\n保留原文件名和 ♪ 等符号。" : "支持原版 RPG_RT。\n\n文件名会按兼容规则转换。\n导入时会替换部分不支持的符号。"; }
+            TouchArea { clicked=>{root.pick=i;} }
+        }
+        if root.existing: Caption {x:0;y:187px;height:22px;text:"已经重写的文件名，以及旧版译文中已被替换的符号，不会自动恢复。";}
+    }
+    for c[i] in root.checks:Option{
+        x:16px;y:(root.kind=="output" ? 170px : root.kind=="export" ? 80px : 41px)+26px*i;
+        height:24px;width:parent.width - 32px;label:c.label;chosen:c.checked;
+        clicked=>{if root.kind!="export" || i>0 {root.toggle(i);}}
+    }
+    Action {x:parent.width - 226px; y:parent.height - 43px;height:32px;width:90px;label:"取消";clicked=>{root.answer(false);}}
+    Action {x:parent.width - 127px;y:parent.height - 43px;height:32px;width:110px;label:root.confirm;
+        enabled:root.kind=="list" ? root.pick>=0 : root.kind=="supplement" ? root.valid : true;
+        clicked=>{root.answer(true);}}
+}
+
+export component Api inherits Window {
+    in property <image> app-icon;
+    icon:root.app-icon;
+    in property <bool> world;
+    in-out property <bool> gemini;
+    in-out property <string> endpoint;
+    in-out property <string> secret;
+    in-out property <bool> key-changed;
+    in-out property <bool> key-loaded;
+    in-out property <bool> reveal;
+    in-out property <string> model-name;
+    in property <[string]> models;
+    in-out property <string> temp;
+    in-out property <string> tokens;
+    in-out property <string> batch;
+    in-out property <string> context;
+    in-out property <string> concurrency;
+    in property <[string]> langs;
+    in property <[string]> targets;
+    in-out property <int> source;
+    in-out property <int> target;
+    in-out property <bool> base;
+    in-out property <bool> retry;
+    in-out property <string> prompt-a;
+    in-out property <string> prompt-b;
+    in property <string> default-a;
+    in property <string> default-b;
+    in-out property <int> current;
+    in-out property <int> revision;
+    in-out property <string> note;
+    in-out property <bool> verified;
+    in-out property <bool> checking;
+    in property <bool> blocked;
+    callback command(string);
+    function invalidate() {
+        root.revision+=1;root.verified=false;root.checking=false;root.note="连接配置已修改，请重新测试连接";
+    }
+    background:#dcdad5;default-font-family:"Microsoft YaHei UI";default-font-size:12px;
+    title:world ? gemini ? "世界观字典配置 (Gemini)" : "世界观字典配置 (OpenAI 兼容)" : "翻译JSON文件配置 (OpenAI兼容 API)";
+    preferred-width:world ? 820px : 780px;preferred-height:world ? 560px : 700px;min-width:690px;min-height:485px;
+    property <length> key-y:world ? 52px : 16px;
+    property <length> model-y:root.key-y+(gemini ? 36px : 72px);
+    property <length> prompt-y:root.model-y + (world ? gemini ? 46px : 82px : 122px);
+    if root.world:Rectangle {x:15px;y:14px;height:27px;width:parent.width - 30px;
+        Caption {x:0;text:"API 供应商";}
+        Drop {x:120px;width:240px;options:["Gemini","OpenAI 兼容"];pick:root.gemini ? 0 : 1;
+            picked(i)=>{root.gemini=i==0;root.invalidate();root.command("provider");}}
+        Option {x:parent.width - 289px;width:143px;label:"启用基础字典";chosen:root.base;clicked=>{root.base=!root.base;}}
+        Action {x:parent.width - 144px;width:142px;label:"编辑基础字典";clicked=>{root.command("base");}}
+    }
+    Caption {x:15px;y:root.key-y;height:26px;text:root.gemini ? "Gemini API Key:" : "OpenAI API Key:";}
+    Rectangle {x:135px;y:root.key-y;height:26px;width:parent.width - 227px;background:white;border-width:1px;border-color:#9e9a91;
+        if !root.key-loaded && !root.key-changed:Caption { x:5px;text:"********"; }
+        TextInput { x:5px; width:parent.width - 10px; height:24px;color:black;
+            text <=> root.secret;input-type:root.reveal ? text : password;
+            edited=>{root.key-changed=true;root.invalidate();}
+            changed has-focus=>{if self.has-focus && !root.key-loaded && !root.key-changed {self.select-all();}}
+        }
+    }
+    Option {x:parent.width - 80px;y:root.key-y;height:26px;width:64px;chosen:root.reveal;label:"显示";clicked=>{
+        if !root.key-changed && !root.key-loaded {root.command("show");}else{root.reveal=!root.reveal;}
+    }}
+    if !root.gemini:Rectangle {x:15px;y:root.key-y + 36px;height:26px;width:parent.width - 30px;
+        Caption {x:0;text:"API 基础地址:";}
+        Input {x:120px;width:parent.width - 120px;value <=> root.endpoint;edited(v)=>{root.invalidate();}}
+    }
+    Caption {x:15px;y:root.model-y;height:26px;text:"模型名称:";}
+    Drop {x:135px;y:root.model-y;height:26px;width:parent.width - 256px;options:root.models;
+        picked(i)=>{root.model-name=root.models[i];root.invalidate();}}
+    Input {x:135px;y:root.model-y;height:26px;width:parent.width - 272px;value <=> root.model-name;edited(v)=>{root.invalidate();}}
+    Action {x:parent.width - 112px;y:root.model-y;height:26px;width:97px;label:"刷新模型";enabled:!root.checking;
+        clicked=>{root.command("models");}}
+    if root.world && !root.gemini: Rectangle {x:15px;y:root.model-y + 36px;height:26px;width:parent.width - 30px;
+        Caption {x:0;text:"温度 (0-2):";} Input {x:120px;width:92px;value <=> root.temp;}
+        Caption {x:240px;text:"最大 tokens:";} Input {x:339px;width:104px;value <=> root.tokens;}
+        Caption {x:454px;text:"(留空使用服务端默认)";}
+    }
+    if !root.world:Rectangle {x:15px;y:root.model-y + 36px;height:77px;width:parent.width - 30px;
+        Caption {x:0;y:0;height:26px;text:"批次大小:";} Input {x:120px;y:0;height:26px;width:80px; value <=> root.batch;}
+        Caption {x:240px;y:0;height:26px;text:"上下文行数:";} Input {x:335px;y:0;height:26px;width:79px; value <=> root.context;}
+        Caption {x:455px;y:0;height:26px;text:"并发数:";} Input {x:530px;y:0;height:26px;width:76px;value <=> root.concurrency;}
+        Caption {x:0;y:38px;height:26px;text:"源语言:";} Drop {x:120px;y:38px;height:26px;width:176px;options:root.langs;pick <=> root.source;}
+        Caption {x:333px;y:38px;height:26px;text:"目标语言:";} Drop {x:420px;y:38px;height:26px;width:181px;options:root.targets;pick <=> root.target;}
+    }
+    Rectangle {x:15px;y:root.prompt-y;width:parent.width - 30px;height:parent.height - self.y - 88px;
+        Frame {y:27px;width:parent.width;height:parent.height - 27px;}
+        for label[i] in [root.world ? "人物提示词" : "核心翻译提示词",root.world ? "事物提示词" : "输入模板"]:Tab {
+            x:i*136px;width:137px;label:label;chosen:root.current==i;clicked=>{root.current=i;}
+        }
+        Action {x:parent.width - 99px;y:0;width:98px;height:25px;label:"恢复默认";clicked=>{
+            if root.current==0 {root.prompt-a=root.default-a;}else{root.prompt-b=root.default-b;}
+        }}
+        if !root.world:Caption {x:7px;y:31px;height:25px;width:parent.width - 14px;
+            text:root.current==0 ? "翻译原则、人物表达和输出要求均可编辑。请保留 JSON 输出和控制标记约定。" : "可用变量：{source_language}、{target_language}、{character_glossary_section}、{entity_glossary_section}、{context_section}、{batch_text}。";}
+        TextEdit {visible:root.current==0;x:6px;y:root.world ? 33px : 57px;width:parent.width - 12px;height:parent.height - self.y - 6px;text <=> root.prompt-a;wrap:word-wrap;}
+        TextEdit {visible:root.current==1;x:6px;y:root.world ? 33px : 57px;width:parent.width - 12px;height:parent.height - self.y - 6px;text <=> root.prompt-b;wrap:word-wrap;}
+    }
+    Caption {x:16px;y:parent.height - 85px;height:35px;width:parent.width - 32px;text:root.note;color:root.verified ? #166a35 : #624d42;}
+    if !root.world: Option {x:16px;y:parent.height - 46px;height:32px;width:236px;label:"仅重试失败项";chosen:root.retry;clicked=>{root.retry=!root.retry;}}
+    Action {x:parent.width - 307px;y:parent.height - 46px;height:32px;width:101px;label:"测试连接";enabled:!root.checking;clicked=>{root.command("test");}}
+    Action {x:parent.width - 198px;y:parent.height - 46px;height:32px;width:88px;label:"保存";enabled:root.verified && !root.checking;clicked=>{root.command("save");}}
+    Action {x:parent.width - 103px;y:parent.height - 46px;height:32px;width:88px;label:"取消";clicked=>{root.command("close");}}
+    if root.blocked:TouchArea {}
+}
+
+export struct WordRow { cells:[string], chosen:bool }
+export component Dictionary inherits Window {
+    in property <image> app-icon;
+    icon:root.app-icon;
+    in property <string> heading;
+    title:heading;
+    preferred-width:1100px;preferred-height:700px;min-width:810px;min-height:320px;
+    default-font-family:"Microsoft YaHei UI";default-font-size:12px;background:#dcdad5;
+    in property <bool> base;
+    in property <bool> busy;
+    in property <bool> has-selection;
+    in-out property <int> page;
+    in property <[string]> columns;
+    in property <[WordRow]> words;
+    callback select(int,bool);
+    callback command(string);
+    callback switch-page(int);
+    public function scroll-end(){sheet.content-y=min(0px,sheet.height - sheet.content-height);}
+    public function top(){sheet.content-y=0px;}
+    for title[i] in ["人物词典","事物词典"]:Tab {x:5px+83px*i;y:5px;width:84px;label:title;chosen:i==root.page;clicked=>{root.switch-page(i);}}
+    Rectangle {x:7px;y:34px;height:28px;width:parent.width - 28px;
+        HorizontalLayout {for col in root.columns:Frame {horizontal-stretch:1;Caption {text:col;horizontal-alignment:center;}}}
+    }
+    Rectangle {x:7px;y:63px;width:parent.width - 14px;height:parent.height - 118px;background:white;
+        sheet:=ListView { x:0;width:parent.width - 14px;height:parent.height;vertical-scrollbar-policy:always-off;
+            for row[i] in root.words:Rectangle {
+                height:row.chosen ? 65px : 26px; width:sheet.width;
+                HorizontalLayout {
+                    for value[j] in row.cells:Rectangle {
+                        horizontal-stretch:1;border-width:1px;border-color:#ddd;background:row.chosen ? #dbe9f4:white;
+                        TextInput {x:4px;y:3px;width:parent.width - 8px;height:parent.height - 6px;color:black;
+                            text <=> value;enabled:!root.busy;single-line:j!=root.columns.length - 1;wrap:row.chosen ? word-wrap : no-wrap;
+                            changed has-focus=>{if self.has-focus && !row.chosen {root.select(i,false);}}
+                        }
+                        if j==0:TouchArea { x:0;width:10px;clicked=>{root.select(i,true);} }
+                    }
+                }
+            }
+        }
+        Scroll {x:parent.width - 14px;height:parent.height;total:sheet.content-height;page:sheet.height;pos <=> sheet.content-y;step:28px;}
+    }
+    Action { x:10px;y:parent.height - 44px;height:32px;width:96px;label:"添加行";clicked=>{root.command("add");}}
+    Action { x:112px;y:parent.height - 44px;height:32px;width:119px;label:"删除选中行";enabled:root.has-selection;clicked=>{root.command("remove");}}
+    if !root.base: Action { x:parent.width - 329px;y:parent.height - 44px;height:32px;width:119px;label:"应用基础字典";clicked=>{root.command("apply");}}
+    Action {x:parent.width - 202px;y:parent.height - 44px;height:32px;width:92px;label:"保存全部";clicked=>{root.command("save");}}
+    Action {x:parent.width - 102px;y:parent.height - 44px;height:32px;width:92px;label:"关闭";clicked=>{root.command("close");}}
+    if root.busy:TouchArea {}
+}
+
+export component Update inherits Window {
+    title:"检查更新";
+    in property <image> app-icon;
+    icon:root.app-icon;
+    preferred-width:520px;preferred-height:420px;min-width:460px;min-height:360px;
+    default-font-family:"Microsoft YaHei UI";default-font-size:12px;background:#dcdad5;
+    in property <string> status;
+    in property <string> version;
+    in property <string> notes;
+    in property <string> primary;
+    in property <string> later;
+    in property <float> percent;
+    in property <bool> busy;
+    in property <bool> updating;
+    in-out property <bool> automatic;
+    in-out property <bool> reporting;
+    callback command(string);
+    Text {x:20px;y:13px;width:parent.width - 40px;height:50px;vertical-alignment:center;
+        text:root.status;color:black;font-size:16px;font-weight:700;wrap:word-wrap;}
+    Caption {x:20px;y:62px;width:parent.width - 40px;height:22px;text:root.version;}
+    TextEdit {x:20px;y:92px;width:parent.width - 40px;height:parent.height - (root.updating ? 232px : 202px);text:root.notes;read-only:true;wrap:word-wrap;}
+    if root.updating:Frame {x:20px;y:parent.height - 127px;width:parent.width - 40px;height:18px;
+        Rectangle {x:2px;y:2px;height:14px;width:(parent.width - 4px)*clamp(root.percent/100,0,1);background:#4a6984;}
+    }
+    Option {x:20px;y:parent.height - 96px;width:159px;height:24px;label:"启动时自动检查更新";chosen:root.automatic;
+        clicked=>{if !root.updating {root.automatic=!root.automatic;root.command("preferences");}}}
+    Option {x:182px;y:parent.height - 96px;width:156px;height:24px;label:"上报错误日志";chosen:root.reporting;
+        clicked=>{if !root.updating {root.reporting=!root.reporting;root.command("preferences");}}}
+    Action {x:parent.width - 214px;y:parent.height - 52px;width:93px;height:32px;label:root.later;enabled:!root.updating;clicked=>{root.command("close");}}
+    Action {x:parent.width - 112px;y:parent.height - 52px;width:92px;height:32px;label:root.primary;enabled:!root.busy;clicked=>{root.command("primary");}}
+}

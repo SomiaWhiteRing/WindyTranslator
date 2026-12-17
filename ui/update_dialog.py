@@ -23,6 +23,8 @@ class UpdateController:
         self.check_on_startup = settings.get("check_on_startup", True) is not False if isinstance(settings, dict) else True
         self.report_error_logs = app.config["report_error_logs"]
         self.dialog = self.result = None
+        self.native_view = getattr(app.main_window, "render_update", None)
+        self.native_visible = False
         self.busy = ""
         self.status = "正在检查更新…"
         self.progress = 0
@@ -50,11 +52,14 @@ class UpdateController:
     def show(self, check=True):
         if self.closed:
             return
-        if self.dialog is None:
-            self.dialog = UpdateDialog(self)
-        self.dialog.deiconify()
-        self.dialog.lift()
-        self.dialog.render()
+        if self.native_view:
+            self.native_visible = True
+        else:
+            if self.dialog is None:
+                self.dialog = UpdateDialog(self)
+            self.dialog.deiconify()
+            self.dialog.lift()
+        self._render()
         if check and not self.busy:
             self.check()
 
@@ -109,8 +114,9 @@ class UpdateController:
             self._font_visible = panel._visible
             panel.set_visible(False)
             self.root.attributes("-disabled", True)
-            self.dialog.grab_set()
-            self.dialog.focus_set()
+            if self.dialog is not None:
+                self.dialog.grab_set()
+                self.dialog.focus_set()
         else:
             self.root.attributes("-disabled", False)
             if self.dialog is not None:
@@ -208,13 +214,18 @@ class UpdateController:
             self._render()
 
     def _render(self):
-        if self.dialog is not None:
+        if self.native_visible:
+            self.native_view(self)
+        elif self.dialog is not None:
             self.dialog.render()
 
     def close_dialog(self):
         if self.updating:
             return
         self._dismissed = True
+        if self.native_visible:
+            self.native_visible = False
+            self.native_view(None)
         if self.busy == "check":
             self.cancel.set()
         if self.dialog is not None:

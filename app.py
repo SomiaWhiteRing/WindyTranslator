@@ -100,7 +100,7 @@ class TaskMessageProxy:
 class RPGTranslatorApp:
     """主应用程序类，负责协调 UI 和核心逻辑。"""
 
-    def __init__(self, root):
+    def __init__(self, root, window_factory=None):
         """
         初始化应用程序。
 
@@ -164,7 +164,7 @@ class RPGTranslatorApp:
 
         # --- 初始化 UI ---
         # 将 self (App实例) 传递给 MainWindow，以便 UI 调用 App 的方法
-        self.main_window = main_window.MainWindow(self.root, self, self.config)
+        self.main_window = (window_factory or main_window.MainWindow)(self.root, self, self.config)
         self.update_controller = UpdateController(self)
 
         # 根据加载的配置设置初始模式和窗口大小
@@ -195,7 +195,7 @@ class RPGTranslatorApp:
                 if child is not update_dialog and open_windows(child):
                     return True
             return False
-        if open_windows(self.root):
+        if open_windows(self.root) or getattr(self.main_window, "editor_active", False):
             return "请先保存并关闭其他编辑窗口，再更新 WindyTranslator。"
         return ""
 
@@ -810,7 +810,7 @@ class RPGTranslatorApp:
         user32.GetWindowThreadProcessId.restype = wintypes.DWORD
         foreground_pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(foreground_window, ctypes.byref(foreground_pid))
-        if foreground_pid.value == os.getpid():
+        if foreground_pid.value in (os.getpid(), getattr(self.main_window, "desktop_pid", None)):
             return True
 
         try:

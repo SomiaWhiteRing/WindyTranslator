@@ -21,6 +21,12 @@ GPL-3.0许可证要求：
 
 **注意**: 本项目中仅包含EasyRPG Player的预编译二进制版本，作为独立组件与主程序一起分发。主程序与EasyRPG Player通过标准系统接口通信，不构成单一衍生作品。根据GPL-3.0许可证的聚合条款，项目主体代码可以使用不同的许可证（MIT）。
 
+## Rust 桌面界面
+
+[Made with Slint](https://slint.dev/)
+
+桌面主程序使用 Slint、image、Serde JSON 等依赖。版本由 `native/desktop/Cargo.lock` 固定。编译脚本汇总依赖声明、包内许可证或项目链接，发行目录中的文件为 `_internal/licenses/desktop-licenses.txt`。
+
 ## Rust 工程索引
 
 PyO3、Serde、Rayon、IndexMap、caseless 等依赖的版本记录在 `native/windy_core/Cargo.lock`。构建时从对应的 Rust 包收集许可证文本，随发行程序提供在 `_internal/licenses/windy-core-licenses.txt`。

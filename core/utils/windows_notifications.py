@@ -161,7 +161,8 @@ def _get_shortcut_path():
 
 def _get_target_path_and_arguments():
     if getattr(sys, "frozen", False):
-        return sys.executable, ""
+        from core.utils.file_system import get_executable_dir
+        return os.path.join(get_executable_dir(), "WindyTranslator.exe"), ""
 
     script_path = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
     if not script_path:

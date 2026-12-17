@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import copy
 from functools import cached_property
+from itertools import islice
 from pathlib import Path
 from subprocess import SubprocessError
 
@@ -49,7 +50,7 @@ def _picture_blocks(lines):
 
 
 class PictureTranslations:
-    def __init__(self, project, encoding, language, *, only=None, initial=None):
+    def __init__(self, project, encoding, language, *, only=None, initial=None, initial_count=1):
         self.project = project
         self.game = Path(project.game)
         self.scripts = self.game / "StringScripts"
@@ -100,10 +101,12 @@ class PictureTranslations:
             if name not in groups:
                 name = next((n for n, keys in groups.items() if subtype not in picture_blocks.PICTURE_TYPES
                              or self.headers[keys[0]]["picture_type"] == subtype), None)
-            if name is not None:
+            if name is not None and len(groups) > initial_count:
                 self.remaining = groups, refs, results
-                groups = {name: groups[name]}
-        first = next(iter(groups)) if self.remaining else None
+                # Keep the focused item first until the full list is available.
+                following = (n for n in groups if n != name)
+                groups = {name: groups[name], **{n: groups[n] for n in islice(following, initial_count - 1)}}
+        first = tuple(groups) if self.remaining else None
         self.cache = PicturePreviewCache(self.output.parent, self.game, self.folder, self.storage,
                                          self.encoding, language, file_names=self.file_names, first=first)
         self.glyphs, self.missing, self.glyph_lock = self.session.glyphs(self.cache.environment)
@@ -118,7 +121,7 @@ class PictureTranslations:
     def load_remaining(self):
         # The worker owns its dictionaries. Tk keeps the first editor and its drafts.
         groups, refs, results = self.remaining
-        self.cache.load_remaining(next(iter(self.grouped)))
+        self.cache.load_remaining(tuple(self.grouped))
         other = copy(self)
         other.remaining = None
         other._load({n: keys for n, keys in groups.items() if n not in self.grouped}, refs, results)
