@@ -25,9 +25,11 @@ a = Analysis(
     binaries=[],
     datas=module_data + [
         ('assets/icon.ico', 'assets'),
+        ('build/windy-core/windy-core-licenses.txt', 'licenses'),
         (str(build_info), '.')
     ],
     hiddenimports=[
+        'core._windy_core',
         'difflib',  # Imported by the external proofreading tool.
         'google.genai',
         'google.genai.types',

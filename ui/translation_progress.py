@@ -1,11 +1,14 @@
+from functools import lru_cache
 import queue
 import threading
 import tkinter as tk
 from collections import defaultdict
 from tkinter import ttk
 
+from .virtual_list import FrameUpdate, viewport
 from core.tasks.supplement import TYPES
 from core.tasks.translation_progress import ProgressProject
+from core.tasks.picture_session import PictureSession
 
 
 def search_box(parent, hint, changed):
@@ -57,10 +60,10 @@ class TranslationProgress(ttk.Frame):
         self.enabled = True
         self.project = self.editor = None
         self.picture_focus = None
-        self.picture_warnings = (None, {})
         self.picture_editor = None
         self.picture_requested = False
         self.path = ""
+        self.session = PictureSession()
         self.generation = 0
         self.loading = None
         self.selected, self.drafts = set(), {}
@@ -104,8 +107,13 @@ class TranslationProgress(ttk.Frame):
         self.table.grid(row=2, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(self, command=self.table.yview)
         scroll.grid(row=2, column=1, sticky="ns")
-        self.table.configure(yscrollcommand=lambda a, b: (scroll.set(a, b), self.draw()))
-        self.table.bind("<Configure>", lambda _: self.draw())
+        self.drawn = {}
+        self.clip = lru_cache(maxsize=4096)(self.clip_text)
+        self.redraw = FrameUpdate(self.table, self.draw)
+        self.redraw.connect(scroll)
+        self.table.bind("<FocusIn>", self.redraw.request)
+        self.table.bind("<FocusOut>", self.redraw.request)
+        self.table.bind("<<ThemeChanged>>", self.invalidate_font)
         self.table.bind("<MouseWheel>", lambda e: self.table.yview_scroll(-int(e.delta / 120), "units"))
         self.table.bind("<Button-1>", self.click)
         self.table.bind("<Double-Button-1>", self.double_click)
@@ -131,6 +139,7 @@ class TranslationProgress(ttk.Frame):
         generation = self.generation
         if path != self.path:
             self.path = path
+            self.session = PictureSession()
             self.last_request = None
             self.show_fault(path, "")
             self.selected.clear()
@@ -141,20 +150,29 @@ class TranslationProgress(ttk.Frame):
             return
         self.loading = request
         loaded = queue.SimpleQueue()
+        session = self.session
         language = self.app.config.get("translate_config", {}).get("source_language", "日语")
 
         def worker():
             try:
                 encoding = None if files_only else self.app.get_output_profile(path)["source_encoding"]
-                loaded.put(ProgressProject(path, self.app.works_dir, encoding, files_only=files_only, source_language=language))
+                project = ProgressProject(path, self.app.works_dir, encoding, files_only=files_only,
+                                          source_language=language, picture_session=session)
             except Exception as error:
                 loaded.put(error)
+                return
+            loaded.put(project)
+            if files_only and project.has_pictures:
+                # Import while the native index is loading, before the first click.
+                from importlib import import_module
+
+                import_module(".picture_translation", __package__)
 
         def ready():
             if generation != self.generation or self.app.get_game_path() != path:
                 return
             if loaded.empty():
-                self.after(80, ready)
+                self.after(20, ready)
                 return
             self.loading = None
             result = loaded.get()
@@ -182,26 +200,47 @@ class TranslationProgress(ttk.Frame):
                 self.editor.refresh()
 
         threading.Thread(target=worker, daemon=True).start()
-        self.after(30, ready)
+        self.after(10, ready)
 
     def recount(self):
         self.stats, self.index, self.pairs = {}, {}, {}
+        self.pending_import = set()
         p = self.project
-        for name, pairs in (p.groups.items() if p else ()):
+        if p and p.progress:
+            self.pairs = p.groups
+            for name, done, issues, total, available, pending in p.progress.summary(set(self.drafts)):
+                self.stats[name] = done, issues, total, available
+                if pending:
+                    self.pending_import.add(name)
+        elif p:
+            self._count_python(p)
+        self.selected.intersection_update(k for k, (d, _, n, _) in self.stats.items() if d < n)
+        self.filter()
+
+    def _count_python(self, p):
+        for name, pairs in p.groups.items():
             if not pairs:
                 continue
             self.pairs[name] = pairs
             states = [p.state(pair) for pair in pairs]
+            if "pending" in states and "new" not in states:
+                self.pending_import.add(name)
             self.stats[name] = (states.count("done"), states.count("issue"), len(pairs),
                                 any(state == "new" and p.owner(pair) not in self.drafts for state, pair in zip(states, pairs)))
-            self.index[name] = "\n".join([name, p.labels[name], *(f"{f}\n{p.original((f,k))}\n{p.translation((f,k))}"
-                                         for f, k in pairs)]).casefold()
-        self.selected.intersection_update(k for k, (d, _, n, _) in self.stats.items() if d < n)
-        self.filter()
 
     def filter(self):
         query = self.query.get().strip().casefold()
-        self.visible = sorted(k for k in self.stats if query in self.index[k])
+        p = self.project
+        if not query:
+            self.visible = sorted(self.stats)
+        elif p and p.progress:
+            self.visible = sorted(p.progress.search(query))
+        else:
+            for name, pairs in self.pairs.items():
+                if name not in self.index:
+                    self.index[name] = "\n".join([name, p.labels[name], *(
+                        f"{f}\n{p.original((f,k))}\n{p.translation((f,k))}" for f, k in pairs)]).casefold()
+            self.visible = sorted(k for k in self.stats if query in self.index[k])
         self.focus_index = min(self.focus_index, max(0, len(self.visible) - 1))
         self.table.configure(scrollregion=(0, 0, 0, len(self.visible) * self.row_height))
         self.controls()
@@ -222,38 +261,83 @@ class TranslationProgress(ttk.Frame):
         self.recover.state(["!disabled" if self.enabled else "disabled"])
         self.draw()
 
+    def invalidate_font(self, event):
+        self.clip.cache_clear()
+        for i, (_, items) in self.drawn.items():
+            self.drawn[i] = None, items
+        self.redraw.request()
+
+    def clip_text(self, font, value, width):
+        def fits(text):
+            return self.tk.call("font", "measure", font, text) <= width
+
+        if fits(value):
+            return value
+        if not fits("…"):
+            return ""
+        lo, hi = 0, len(value)
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if fits(value[:mid] + "…"):
+                lo = mid
+            else:
+                hi = mid
+        return value[:lo] + "…"
+
     def draw(self):
         c = self.table
-        c.delete("row")
         h, w = self.row_height, c.winfo_width()
-        start = max(0, int(c.canvasy(0) // h))
-        for i in range(start, min(len(self.visible), start + c.winfo_height() // h + 2)):
+        top, bottom = viewport(c)
+        indices = range(int(top // h), min(len(self.visible), int(bottom // h) + 1))
+        spare = []
+        for i in list(self.drawn):
+            if i not in indices:
+                spare.append(self.drawn.pop(i)[1])
+        font = str(self.tk.call("ttk::style", "lookup", "TLabel", "-font") or "TkDefaultFont")
+        focused = c.focus_get() == c
+        for i in indices:
             name = self.visible[i]
             done, issues, total, _ = self.stats[name]
-            y, mid = i * h + 1, (i + .5) * h
             checked = name in self.selected
-            c.create_rectangle(1, y, w, y+h-1, fill="#eff5fc" if checked else "white", outline="", tags="row")
-            if done:
-                c.create_rectangle(1, y, w*done/total, y+h-1, fill="#d5ebdb" if checked else "#e2f1e5",
-                                   outline="", tags="row")
-            if checked or (i == self.focus_index and c.focus_get() == c):
-                c.create_rectangle(1, y, w-1, y+h-1, outline="#8baec5", tags="row")
-            c.create_rectangle(7, mid-6, 19, mid+6, fill="#eee" if done == total else "white",
-                               outline="#ccc" if done == total else "#777", tags="row")
-            if checked:
-                points = (9, mid, 17, mid) if done else (9, mid, 12, mid+3, 18, mid-4)
-                c.create_line(*points, width=2, fill="#365a77", tags="row")
-            status = "需修正" if issues else "已完成" if done == total else "待翻译"
+            border = checked or (i == self.focus_index and focused)
+            status = ("需修正" if issues else "已完成" if done == total else
+                      "待导入" if name in self.pending_import else "待翻译")
+            label = self.project.labels[name]
+            signature = (w, font, name, label, done, total, checked, border, status)
+            previous, items = self.drawn.get(i, (None, None))
+            if previous == signature:
+                continue
+            if items is None:
+                if spare:
+                    items = spare.pop()
+                else:
+                    items = [c.create_rectangle(0, 0, 0, 0, outline="") for _ in range(4)]
+                    items.append(c.create_line(0, 0, 0, 0, width=2, fill="#365a77"))
+                    items.extend(c.create_text(0, 0, anchor="w") for _ in range(4))
+            self.drawn[i] = signature, items
+            bg, bar, outline, check, mark, *texts = items
+            y, mid = i * h + 1, (i + .5) * h
+            c.coords(bg, 1, y, w, y+h-1)
+            c.itemconfigure(bg, fill="#eff5fc" if checked else "white")
+            c.coords(bar, 1, y, w*done/total, y+h-1)
+            c.itemconfigure(bar, fill=("#d5ebdb" if checked else "#e2f1e5") if done else "")
+            c.coords(outline, 1, y, w-1, y+h-1)
+            c.itemconfigure(outline, outline="#8baec5" if border else "")
+            c.coords(check, 7, mid-6, 19, mid+6)
+            c.itemconfigure(check, fill="#eee" if done == total else "white",
+                            outline="#ccc" if done == total else "#777")
+            points = (9, mid, 17, mid) if done else (9, mid, 12, mid+3, 18, mid-4)
+            c.coords(mark, *points)
+            c.itemconfigure(mark, state="normal" if checked else "hidden")
             percent = 100 if done == total else min(99, round(100*done/total))
-            for x, end, value in [(32,.31*w,name),(.31*w,.58*w,self.project.labels[name]),
-                                  (.58*w,.72*w,status),(.72*w,w,f"{done} / {total}   {percent}%")]:
-                # Clip long filenames and map labels before the next column.
-                font = self.tk.call("ttk::style", "lookup", "TLabel", "-font") or "TkDefaultFont"
-                if self.tk.call("font", "measure", font, value) > end-x-4:
-                    while value and self.tk.call("font", "measure", font, value+"…") > end-x-4:
-                        value = value[:-1]
-                    value += "…"
-                c.create_text(x, mid, text=value, anchor="w", font=font, tags="row")
+            columns = [(32, .31*w, name), (.31*w, .58*w, label), (.58*w, .72*w, status),
+                       (.72*w, w, f"{done} / {total}   {percent}%")]
+            for item, (x, end, value) in zip(texts, columns):
+                c.coords(item, x, mid)
+                c.itemconfigure(item, text=self.clip(font, value, int(end-x-4)), font=font)
+        for items in spare:
+            for item in items:
+                c.delete(item)
 
     def toggle(self, index):
         if self.enabled and 0 <= index < len(self.visible):
@@ -310,10 +394,8 @@ class TranslationProgress(ttk.Frame):
         from core.config import target_language_code
         from .picture_translation import PictureTranslationDialog
         focus = self.picture_focus[1] if self.picture_focus and self.picture_focus[0] == self.path else None
-        path, warnings = self.picture_warnings
         self.picture_editor = PictureTranslationDialog(self, self.app.get_output_profile(self.path)["target_encoding"],
-            target_language_code(self.app.config.get("translate_config", {})), focus,
-            import_warnings=warnings if path == self.path else None, result=result)
+            target_language_code(self.app.config.get("translate_config", {})), focus, result=result)
         self.picture_focus = None
 
     def open_file(self, index):
@@ -325,14 +407,19 @@ class TranslationProgress(ttk.Frame):
             self.editor = TranslationPairs(self, self.visible[index])
 
     def submit_files(self):
-        pairs = (p for k in self.visible if k in self.selected for p in self.pairs[k]
-                 if self.project.state(p) == "new" and self.project.owner(p) not in self.drafts)
-        self.translate(pairs)
+        names = [k for k in self.visible if k in self.selected]
+        if self.project.progress:
+            pairs = (p for p in self.project.progress.new_pairs(names) if p not in self.drafts)
+            self.translate(pairs, owners=True)
+        else:
+            pairs = (p for k in names for p in self.pairs[k]
+                     if self.project.state(p) == "new" and self.project.owner(p) not in self.drafts)
+            self.translate(pairs)
 
-    def translate(self, pairs, retry=False):
+    def translate(self, pairs, retry=False, *, owners=False):
         selected = defaultdict(set)
         for pair in pairs:
-            name, key = self.project.owner(pair)
+            name, key = pair if owners else self.project.owner(pair)
             selected[name].add(key)
         if selected and self.enabled and not self.fault and self.path == self.app.get_game_path():
             self.last_request = (selected, retry)

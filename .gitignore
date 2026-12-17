@@ -5,6 +5,8 @@ __pycache__/
 
 # C extensions
 *.so
+/core/_windy_core*.pyd
+/native/windy_core/target/
 
 # Distribution / packaging
 .Python

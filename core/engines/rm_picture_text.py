@@ -16,19 +16,19 @@ from threading import Lock, local
 from time import monotonic
 
 import numpy as np
-from PIL import UnidentifiedImageError
+from PIL import Image, UnidentifiedImageError
 
 from core.engines import picture_scan_native as native_scan
 from core.engines import rm_small_text
-from core.engines.picture import decoration
-from core.engines.picture.catalog import Library, field_identity, identity, read_records
+from core.engines.picture import decoration, selection
+from core.engines.picture.catalog import BLOCK_REASONS, Library, field_identity, identity, read_records
 from core.engines.picture.bitmap import (
     COLOR, FORMATS, GRAPHIC_FOLDERS, _free_threaded, _styled_lines, load_image, system_tables,
 )
 from core.engines.picture.layout import (
     _infer_center_layouts,
     _single_picture_type,
-    _strip_header,
+    image_size,
     _validate_resource_name,
     _verify_file_spaces,
     _verify_text_spaces,
@@ -42,7 +42,6 @@ from core.engines.picture.layout import (
     load_layout,
     load_placements,
     manual_placement_limits,
-    picture_pixel_origin,
     picture_type_index,
     placement_limits,
 )
@@ -63,11 +62,11 @@ from core.utils.text_processing import is_japanese_source
 
 __all__ = (
     "COLOR", "FORMATS", "GRAPHIC_FOLDERS", "PictureFrameIndexError", "PictureLayoutError",
-    "PictureWidthError", "TranslationBounds", "check_picture_base", "checked_placement",
+    "PictureWidthError", "TranslationBounds", "check_picture_base", "checked_placement", "draw_file",
     "classify_picture_types", "classify_pictures", "default_placement",
     "get_modules_path", "glyph_key", "graphic_files", "graphic_path", "is_fitted_strip",
     "load_image", "load_layout", "load_picture_filenames", "load_placements", "load_rendered_pictures",
-    "manual_placement_limits", "native_scan", "picture_fingerprint", "picture_pixel_origin",
+    "manual_placement_limits", "native_scan", "picture_fingerprint",
     "picture_storage", "picture_type_index", "placement_limits", "prepare", "query_picture_glyphs",
     "recognize", "render_asset", "render_characters", "stage_pictures", "_styled_lines", "system_tables",
 )
@@ -262,8 +261,6 @@ def _picture_script_blocks(entries):
     """Emit confirmed text in physical reading order, keeping frame keys separate."""
     by_frame = defaultdict(list)
     for key, r in sorted(entries.items(), key=lambda pair: (pair[1]["y"], pair[1]["x"])):
-        if r.get("cell_review"):
-            continue
         suffix = ""
         if r.get("frame"):
             cols, rows = r["grid"]
@@ -275,7 +272,7 @@ def _picture_script_blocks(entries):
 class _ProjectScan:
     """One export's evidence, persistent region IDs and per-file measurements."""
 
-    def __init__(self, game, folder, encoding, originals, extend, file_names, source_language,
+    def __init__(self, game, folder, encoding, originals, file_names, source_language,
                  stop_event, report_status, on_issue, *, preview=False):
         self.game, self.folder, self.originals = game, folder, originals
         self.preview = preview
@@ -286,21 +283,11 @@ class _ProjectScan:
         self.japanese_source = is_japanese_source(source_language)
         if self.report_status is not None:
             self.report_status("正在查找待扫描的图片…")
-        self.layout = {"assets": {}, "atlases": []}
         self.inventory = {}
         self.measured = {}
-        self.blocks = {}
-        if extend and (self.folder / "layout.json").is_file():
-            self.layout = json.loads((self.folder / "layout.json").read_text(encoding="utf-8"))
-            self.blocks = json.loads((self.folder / "blocks.json").read_text(encoding="utf-8"))
-        self.known = defaultdict(dict)
-        for key, region in self.layout["assets"].items():
-            region.pop("center_layout", None)  # Re-evaluate peer evidence after an additive scan.
-            self.known[region["file"]][key] = region
         self.assets = {}
         self.previous = self.game / "StringScripts_Origin" / "PictureText"
         # Recompute full exports from the original, reusing IDs for unchanged fields.
-        # Only additive scans keep previous regions in self.known.
         self.prior_ids = defaultdict(dict)
         previous_layout = self.previous / "layout.json"
         if not previous_layout.is_file():
@@ -308,14 +295,15 @@ class _ProjectScan:
             previous_layout = self.previous / "layout.json"
         self.old_assets = {}
         self.old_atlases = []
-        if not extend and previous_layout.is_file():
+        if previous_layout.is_file() and originals.is_dir():
             previous = json.loads(previous_layout.read_text(encoding="utf-8"))
             self.old_assets = previous["assets"]
             self.old_atlases = previous["atlases"]
             for key, r in self.old_assets.items():
                 self.prior_ids[r["file"]][field_identity(r)] = key
-        if not preview and any(not (self.originals / name).is_file() for name in (*self.known, *self.prior_ids)):
-            raise FileNotFoundError("Works 中缺少已扫描图片的原图备份，不能用当前图片替代。")
+        # IDs can come from another Works. Never adopt our own translated images as originals.
+        if not preview and any(not (originals / name).is_file() for name in load_rendered_pictures(originals.parent)):
+            raise FileNotFoundError("这份工程写入过翻译后的图片，但找不到原图备份。")
         # EasyRPG resolves extensionless names in BMP, PNG, XYZ order.
         self.stable_names = {current: old for old, current in self.file_names.items()}
         self.files = {self.stable_names.get(name, name): path for name, path in graphic_files(self.game)}
@@ -388,7 +376,7 @@ class _ProjectScan:
             if self.completed == self.total or now - self.last_update >= 0.5:
                 self.last_update = now
                 percent = (self.completed * 1000 // self.total) / 10
-                self.report_status(f"正在扫描图片：{self.completed:,} / {self.total:,}（{percent:.1f}%）")
+                self.report_status(f"正在扫描图片：{self.completed:,}/{self.total:,}（{percent:.1f}%）")
 
     def report_scan(self, jobs):
         for job in jobs:
@@ -401,7 +389,7 @@ class _ProjectScan:
             # All results have been consumed, but the last future callback may still be pending.
             if self.completed < self.total:
                 self.completed = self.total
-                self.report_status(f"正在扫描图片：{self.total:,} / {self.total:,}（100.0%）")
+                self.report_status(f"正在扫描图片：{self.total:,}/{self.total:,}（100.0%）")
             self.report_status("正在复核图片版面…")
 
     @cached_property
@@ -460,7 +448,6 @@ class _ProjectScan:
     def record_regions(self, filename, data, regions, scale):
         ident = resource_id(filename)
         saved = self.originals / filename
-        entries = self.known[filename].copy()
         if not self.preview and not saved.is_file():
             saved.parent.mkdir(exist_ok=True, parents=True)
             temporary = saved.with_name(saved.name + ".windy-copy")
@@ -475,18 +462,16 @@ class _ProjectScan:
             region.update(file=filename, scale=scale)
             key = self.prior_ids[filename].get(field_identity(region))
             if key is None:
-                while f"{ident}_{index}" in entries or f"{ident}_{index}" in reserved:
+                while f"{ident}_{index}" in self.assets or f"{ident}_{index}" in reserved:
                     index += 1
                 key = f"{ident}_{index}"
-            self.assets[key] = entries[key] = region
+            self.assets[key] = region
 
     def scan(self):
         if self.report_status is not None:
-            self.report_status(f"正在扫描图片：0 / {self.total:,}（0.0%）")
+            self.report_status(f"正在扫描图片：0/{self.total:,}（0.0%）")
             self.last_update = monotonic()
         with ExitStack() as workers:
-            # Text-only releases have no old image regions to merge. Use the full
-            # parallel first-scan path even when adding images to their old scripts.
             count = min(12, max(1, os.cpu_count() or 1), max(1, self.total // 48)) if self.threaded else _picture_scan_processes(self.total)
             main = getattr(sys.modules.get("__main__"), "__file__", None)
             spawnable = getattr(sys, "frozen", False) or (main and Path(main).is_file())
@@ -556,16 +541,10 @@ class _ProjectScan:
                 return []
             x = (frame - 1) % cols * fw
             y = (frame - 1) // cols * fh
-            prior = [
-                dict(r, x=r["x"] - x, y=r["y"] - y)
-                for r in self.known[filename].values()
-                if x <= r["x"] < x + fw and y <= r["y"] < y + fh
-            ]
             review = []
             result = recognize(
                 image.crop((x, y, x + fw, y + fh)),
                 self.tables,
-                existing=prior,
                 sheet=True,
                 review=review,
             )
@@ -578,7 +557,7 @@ class _ProjectScan:
                     reg["x"] += x
                     reg["y"] += y
                     reg.update(frame=frame, grid=[cols, rows], kind="fixed")
-                    for box in (reg.get("limits"), reg.get("placement", {}).get("bounds")):
+                    for box in (reg["limits"], reg["placement"]["bounds"]):
                         if box:
                             box[:] = [box[0] + x, box[1] + y, box[2] + x, box[3] + y]
                     regions.append(reg)
@@ -590,7 +569,7 @@ class _ProjectScan:
         if len(grids) > 1 or any(c < 0 or r < 0 for c, r in grids):
             info["issue"] = "invalid-grid"
             if self.on_issue is not None:
-                if not self.known.get(filename) and all(c >= 0 and r >= 0 for c,r in grids):
+                if all(c >= 0 and r >= 0 for c,r in grids):
                     try:
                         probe = load_image((saved if saved.is_file() else path).read_bytes())
                     except (UnidentifiedImageError, OSError, zlib.error):
@@ -646,8 +625,7 @@ class _ProjectScan:
             return
         info["source"] = digest
         info["size"] = size
-        if (not (cols or rows) and not self.known.get(filename)
-                and 128 <= size[1] <= 1024 and size[1] % 16 == 0):
+        if (not (cols or rows) and 128 <= size[1] <= 1024 and size[1] % 16 == 0):
             banks = self.vertical_picture_banks
             bank = banks.get(actual.casefold())
             if bank is None and self.preferred[stem.casefold()] == path:
@@ -659,11 +637,10 @@ class _ProjectScan:
                 if image is None:
                     image = load_image(data)
                 uses = {(cols,rows,0)}
-        prior = self.known.get(filename, {})
         if cols and rows:
             regions = self.read_frames(filename, image, cols, rows, uses)
         else:
-            if (self.japanese_source and not prior and max(size) <= 16
+            if (self.japanese_source and max(size) <= 16
                     and filename in self.runtime_character_candidates and filename in self.runtime_character_images):
                 info["issue"] = "runtime"
                 return
@@ -672,34 +649,25 @@ class _ProjectScan:
             if review:
                 info["candidates"] = review
             if isinstance(result, PendingField):
-                if not prior:
-                    self.pending[result.band.key].append((filename, data, result))
+                self.pending[result.band.key].append((filename, data, result))
                 return
             if not result:
-                if (self.japanese_source and max(size) <= 13 and not prior
+                if (self.japanese_source and max(size) <= 13
                         and len(review) == 1 and len(review[0]["text"]) == 1):
                     info["issue"] = "single-cell"
                 return
             scale, regions = result
-            if prior:
-                regions = [r for r in regions if not any(
-                    old["scale"] != scale or (
-                        old["x"] < r["x"] + r["width"] and r["x"] < old["x"] + old["width"]
-                        and old["y"] < r["y"] + r["height"] and r["y"] < old["y"] + old["height"]
-                    ) for old in prior.values()
-                )]
         if not regions:
             return
-        if self.japanese_source and not (prior or cols or rows) and scale == 1 and len(regions) == 1:
+        if self.japanese_source and not (cols or rows) and scale == 1 and len(regions) == 1:
             if image is None:
                 image = load_image(data)
             if self.is_program_cell(path, stem.casefold(), image, regions[0]):
                 info["issue"] = "runtime"
                 return
         self.record_regions(filename, data, regions, scale)
-        # Reuse the raster while we have it. Additive scans and edits need
-        # measurements after merging with their older siblings instead.
-        if not prior and filename not in self.decisions and not self.preview:
+        # Reuse the raster unless manual edits may change the layout.
+        if filename not in self.decisions and not self.preview:
             if image is None:
                 image = load_image(data)
             _verify_file_spaces(regions, lambda: image)
@@ -707,7 +675,7 @@ class _ProjectScan:
                                        if len(regions) == 1 and not cols else "complex")
 
     def filter_cells(self, filename, entries):
-        if not self.japanese_source or self.known.get(filename) or sum(len(r["advances"]) for r in entries.values()) < 48:
+        if not self.japanese_source or sum(len(r["advances"]) for r in entries.values()) < 48:
             return
         if not self.runtime_character_images:
             return
@@ -730,7 +698,7 @@ class _ProjectScan:
         # Keep confirmed grouping on the exact original and frame assignment only.
         selected = {name: decision for name, decision in self.decisions.items()
                     if decision.get("edited") and (info := self.inventory.get(name))
-                    and not (info.get("issue") or self.known.get(name)) and identity(info) == decision["base"]}
+                    and not info.get("issue") and identity(info) == decision["base"]}
         if not selected:
             return
         self.assets = {key: r for key, r in self.assets.items() if r["file"] not in selected}
@@ -754,6 +722,7 @@ class _ProjectScan:
         self.apply_decisions()
         if not self.assets:
             return
+        blocks = {}
         final = defaultdict(dict)
         for key, region in self.assets.items():
             final[region["file"]][key] = region
@@ -762,34 +731,32 @@ class _ProjectScan:
                 self.filter_cells(filename, added)
             if not added:
                 continue
-            entries = self.known[filename] | added if self.known[filename] else added
             path = self.files[filename]
             actual = self.file_names.get(filename, filename)
             stem = actual[:-len(path.suffix)]
-            parts_by_frame = _picture_script_blocks(entries)
+            parts_by_frame = _picture_script_blocks(added)
             for suffix, parts in parts_by_frame.items():
-                self.blocks[actual + suffix] = "\n".join(parts)
+                blocks[actual + suffix] = "\n".join(parts)
                 if self.preferred[stem.casefold()] == path:
-                    self.blocks[stem + suffix] = self.blocks[actual + suffix]
+                    blocks[stem + suffix] = blocks[actual + suffix]
         classify_pictures(self.assets, self.originals)
         # Only store atlases actually selected by recognized pictures.
         used = sorted({v["atlas"] for v in self.assets.values() if v["atlas"] is not None})
+        atlases = []
         indices = {}
         for index in used:
             encoded = self.tables[index].tobytes().hex()
-            if encoded not in self.layout["atlases"]:
-                self.layout["atlases"].append(encoded)
-            indices[index] = self.layout["atlases"].index(encoded)
+            if encoded not in atlases:
+                atlases.append(encoded)
+            indices[index] = atlases.index(encoded)
         for region in self.assets.values():
             if region["atlas"] is not None:
                 region["atlas"] = indices[region["atlas"]]
-        self.layout["assets"].update(self.assets)
-        self.layout["picture_types"] = classify_picture_types(
-            self.layout["assets"], self.originals, self.measured
-        )
+        types = classify_picture_types(self.assets, self.originals, self.measured)
+        layout = {"assets": self.assets, "atlases": atlases, "picture_types": types}
         self.folder.mkdir(parents=True, exist_ok=True)
-        _verify_text_spaces(self.layout["assets"], self.originals, self.measured)
-        _infer_center_layouts(self.layout["assets"], self.originals)
+        _verify_text_spaces(self.assets, self.originals, self.measured)
+        _infer_center_layouts(self.assets)
         if self.old_assets:
             saved = {}
             sizes = {}
@@ -799,7 +766,7 @@ class _ProjectScan:
                 before, after = self.old_assets[key], self.assets[key]
                 filename = after["file"]
                 if filename not in sizes:
-                    sizes[filename] = _strip_header(self.originals / filename)[0]
+                    sizes[filename] = image_size(self.originals / filename)
                 size = sizes[filename]
                 l, t, r, b = manual_placement_limits(after, size)
                 ol, ot, orr, ob = setting["bounds"]
@@ -816,19 +783,19 @@ class _ProjectScan:
             if saved:
                 (self.folder / "placements.json").write_text(json.dumps(saved), encoding="utf-8")
         (self.folder / "layout.json").write_text(
-            json.dumps(self.layout, ensure_ascii=False), encoding="utf-8"
+            json.dumps(layout, ensure_ascii=False), encoding="utf-8"
         )
         (self.folder / "blocks.json").write_text(
-            json.dumps(self.blocks, ensure_ascii=False), encoding="utf-8"
+            json.dumps(blocks, ensure_ascii=False), encoding="utf-8"
         )
 
 
 def prepare(
-    game, folder, encoding="932", *, originals, extend=False, stop_event=None,
+    game, folder, encoding="932", *, originals, stop_event=None,
     inventory_scripts=None, report_status=None, on_issue=None, file_names=None, source_language="日语",
     map_references=None, inventory_path=None,
 ):
-    scan = _ProjectScan(game, folder, encoding, originals, extend, file_names, source_language,
+    scan = _ProjectScan(game, folder, encoding, originals, file_names, source_language,
                         stop_event, report_status, on_issue)
     if scan.files:
         scan.load_references(inventory_scripts, map_references)
@@ -877,28 +844,36 @@ def load_picture_filenames(storage):
 def check_picture_base(game, filename, original, rendered, file_names=None):
     current = graphic_path(game, (file_names or {}).get(filename, filename)).read_bytes()
     if current != original and rendered.get(filename) != picture_fingerprint(current):
-        raise ValueError(f"{filename}：图片与 Works 原图或最近一次导入不一致")
+        raise ValueError(f"{filename}：图片与Works原图或最近一次导入不一致")
     return current
 
 
-def _draw_file(data, regions, atlases, glyphs, fit, placements, protected):
-    for region, text in regions:
-        missing = render_characters([(region, text)]) - glyphs.keys()
-        if missing:
-            absent = "".join(sorted({key[-1] for key in missing}))
-            raise PictureLayoutError(region, 1, 0, f"目标字体缺少字符：{absent}", reason="missing-glyph",
-                                     geometry={"missing_count": len(absent)})
-    pixels = render_asset(data, regions, atlases, glyphs, fit_width=fit, placements=placements)
-    if protected:
-        check_protected(load_image(data), load_image(pixels), protected, regions[0][0])
-    return pixels
-
-
-def check_protected(original, result, boxes, region):
-    for box in boxes:
-        if original.size != result.size or (original.crop(box).convert("RGBA").tobytes()
-                                           != result.crop(box).convert("RGBA").tobytes()):
-            raise PictureLayoutError(region, 1, 0, "排版触及保护区")
+def draw_file(data, regions, atlases, glyphs, fit, placements, protected):
+    """Retry from the untouched image without each failed field, never from a clipped preview."""
+    errors = []
+    boxes = list(protected)
+    as_image = isinstance(data, Image.Image)
+    while regions:
+        try:
+            pixels = render_asset(data, regions, atlases, glyphs, fit_width=fit, placements=placements,
+                                  _as_image=as_image)
+        except PictureLayoutError as error:
+            failed = next(r for r, _ in regions if r["picture_id"] == error.picture_id)
+            errors.append(error)
+            boxes.append(selection.bounds(failed))
+            regions = [(r, value) for r, value in regions if r is not failed]
+            if not any(value != r["text"] for r, value in regions):
+                return None, errors
+            continue
+        if boxes:
+            original = data if as_image else load_image(data)
+            result = pixels if as_image else load_image(pixels)
+            for box in boxes:
+                if (original.size != result.size or
+                        original.crop(box).convert("RGBA").tobytes() != result.crop(box).convert("RGBA").tobytes()):
+                    errors.append(PictureLayoutError(regions[0][0], 1, 0, "排版触及保护区"))
+                    return None, errors
+        return pixels, errors
 
 
 def stage_pictures(
@@ -944,8 +919,7 @@ def stage_pictures(
         grouped[filename] = []
     if not strict:
         for key in assets.keys() - translations.keys():
-            if not assets[key].get("cell_review"):
-                outcomes[assets[key]["file"]] = ("skip", "missing-reference")
+            outcomes[assets[key]["file"]] = ("skip", "missing-reference")
     chars = set()
     for name, rows in grouped.items():
         translated = {r["picture_id"] for r, value in rows if value.strip() and r["text"] != value}
@@ -959,11 +933,13 @@ def stage_pictures(
                 outcomes[name] = ("skip", str(exc))
     glyphs = query_picture_glyphs(target_encoding, chars, scripts.parent, font_language=font_language) if chars else {}
     outputs = []
+    failures = {}
     for filename, regions in grouped.items():
         if stop is not None and stop.is_set():
             return []
         if filename in outcomes:
             continue
+        errors = []
         changed = any(r["text"] != text for r, text in regions)
         if not changed and filename not in rendered:
             outcomes[filename] = ("none", "")
@@ -987,28 +963,46 @@ def stage_pictures(
             fit = filename in fitted and regions[0][0].get("kind") == "banner"
             protected = library.decisions.get(filename, {}).get("protected", ())
             try:
-                pixels = _draw_file(data, regions, atlases, glyphs, fit, placements, protected)
-            except PictureLayoutError as error:
-                if on_issue is not None:
-                    on_issue(filename, error.reason, **error.geometry)
-                if on_overflow is None and stage is not None:
-                    raise
-                if on_overflow is not None:
-                    on_overflow(error)
-                outcomes[filename] = ("skip", str(error))
-                continue
+                pixels, errors = draw_file(data, regions, atlases, glyphs, fit, placements, protected)
             except ValueError as exc:
                 if strict:
                     raise
                 outcomes[filename] = ("skip", str(exc))
                 continue
+            for error in errors:
+                failures[error.picture_id] = [error.line, error.column, str(error)]
+                if on_issue is not None:
+                    on_issue(filename, error.reason, **error.geometry)
+                if on_overflow is not None:
+                    on_overflow(error)
+                elif strict and stage is not None:
+                    raise error
+            if pixels is None:
+                outcomes[filename] = ("skip", str(errors[0]))
+                continue
             changed = pixels != data
             data = pixels
         op = "write" if changed else "restore"
-        outcomes[filename] = (op if current != data else "none", "")
+        outcomes[filename] = ("mixed", str(errors[0])) if errors else (op if current != data else "none", "")
         if stage is not None:
             destination = graphic_path(stage, (file_names or {}).get(filename, filename))
             destination.parent.mkdir(exist_ok=True, parents=True)
             destination.write_bytes(data)
         outputs.append((filename, changed))
+    if stage is not None:
+        # Committed together with the images only after the game data import succeeds.
+        for name, record in library.records.items():
+            record.pop("writeback", None)
+            op, reason = outcomes.get(name, ("none", ""))
+            if op == "keep":
+                continue
+            for region, value in grouped.get(name, ()):
+                if value == region["text"]:
+                    continue
+                key = region["picture_id"]
+                fit = name in fitted and region.get("kind") == "banner"
+                error = failures.get(key, [])
+                if not error and op == "skip":
+                    error = [0, 0, BLOCK_REASONS.get(reason, reason)]
+                record.setdefault("writeback", {})[key] = [value, fit, placements.get(key), error]
     return outputs

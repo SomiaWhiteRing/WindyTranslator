@@ -179,6 +179,7 @@ def _reuse_translation_result(result_obj, metadata_obj):
     reused = dict(result_obj)
     reused["status"] = "success"
     reused["failure_context"] = None
+    reused.pop("layout_placement", None)
     reused["original_marker"] = metadata_obj.get("original_marker", reused.get("original_marker", "UnknownMarker"))
     reused["speaker_id"] = metadata_obj.get("speaker_id", reused.get("speaker_id"))
     if "picture_type" in metadata_obj:
@@ -501,7 +502,12 @@ class _TranslationJob:
                 if not self.retry and ((file_name, key) in self.previous_issues
                                   or (existing or {}).get("status") == "fallback"):
                     continue
-            reusable = _is_reusable_translation_result(existing, item)
+            retry_picture = self.retry and self.selected is not None and item.get("picture_id")
+            if not retry_picture and (existing or {}).get("status") == "layout":
+                out[key] = existing
+                self.resumed += 1
+                continue
+            reusable = not retry_picture and _is_reusable_translation_result(existing, item)
             if reusable and (
                 self.selected is not None or existing.get("manual")
             ):
@@ -599,7 +605,7 @@ class _TranslationJob:
             self.batch_count = len(self.batches)
             self.messages.put(("log", ("normal", f"任务预切分完成。共 {self.batch_count} 个批次（来自 {len(self.source)} 个文件），总计 {self.total} 个需翻译原文条目。")))
             if self.resumed > 0:
-                self.messages.put(("log", ("normal", f"续跑已跳过 {self.resumed} 条已有成功译文。")))
+                self.messages.put(("log", ("normal", f"续跑已保留 {self.resumed} 条已有译文。")))
             if self.prefilled > 0:
                 self.messages.put(("log", ("normal", f"按默认数据库规则自动填充 {self.prefilled} 条模板词条译文，避免重复请求 API。")))
             if self.unchanged > 0:
@@ -627,8 +633,8 @@ class _TranslationJob:
             self.messages.put(("done", None))
             return
         if self.resumed > 0:
-            self.messages.put(("success", f"所有条目已有成功译文，已复用 {self.resumed} 条并完成续跑。"))
-            self.messages.put(("status", "翻译全部完成(续跑复用)"))
+            self.messages.put(("success", f"已复用 {self.resumed} 条已有译文，续跑结束。"))
+            self.messages.put(("status", "翻译续跑结束"))
             self.messages.put(("progress", 100.0))
             self.messages.put(("done", None))
             return

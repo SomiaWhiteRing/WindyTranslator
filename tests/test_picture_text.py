@@ -83,7 +83,7 @@ def test_shared_translation_preserves_each_files_inline_pixels(tmp_path):
             "width": 100, "height": 16, "inline_art": [[0, 12], [12, 12]], "advances": [[12, 12]],
             "background": _pack_pixels(raw[:, -1]), "ink": _pack_mask(raw != 0),
             "ink_palette": _pack_pixels(raw[raw != 0]), "styles": {}, "atlas": 0, "shadow": None,
-            "spills": {}, "placement": {"align": "left", "bounds": [0, 0, 100, 16]}, "limits": [0, 0, 100, 16],
+            "placement": {"align": "left", "bounds": [0, 0, 100, 16]}, "limits": [0, 0, 100, 16],
         }
     atlas = np.full((20, 16, 16, 3), 250, np.uint8).tobytes().hex()
     layout = {"assets": assets, "atlases": [atlas], "picture_types": dict.fromkeys(sources, "complex")}

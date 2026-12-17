@@ -11,6 +11,8 @@ EasyRPG Player是RPG Maker 2000/2003游戏的跨平台开源解释器。
 **网站**: <https://easyrpg.org/>
 **许可证文本**: <https://github.com/EasyRPG/Player/blob/master/COPYING>
 
+随附 Player.exe 对应 [EasyRPG Player Kai 源码 5e8b48c7c](https://github.com/SomiaWhiteRing/EasyRPG-Player-Kai/tree/5e8b48c7cafa63e369c8b3f716e4e93c07cbc938)。
+
 GPL-3.0许可证要求：
 
 - 在分发EasyRPG Player时，必须提供其源代码或明确指明获取源代码的方式
@@ -18,6 +20,10 @@ GPL-3.0许可证要求：
 - 必须保留原版权声明
 
 **注意**: 本项目中仅包含EasyRPG Player的预编译二进制版本，作为独立组件与主程序一起分发。主程序与EasyRPG Player通过标准系统接口通信，不构成单一衍生作品。根据GPL-3.0许可证的聚合条款，项目主体代码可以使用不同的许可证（MIT）。
+
+## Rust 工程索引
+
+PyO3、Serde、Rayon、IndexMap、caseless 等依赖的版本记录在 `native/windy_core/Cargo.lock`。构建时从对应的 Rust 包收集许可证文本，随发行程序提供在 `_internal/licenses/windy-core-licenses.txt`。
 
 ## RPGRewriter
 

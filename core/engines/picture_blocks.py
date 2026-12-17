@@ -14,29 +14,30 @@ class PictureLayoutError(ValueError):
         self.geometry = geometry or {}
         self.filename, self.line, self.column = region["file"], line, column
         self.picture_id = region.get("picture_id", self.filename)
-        position = f"第 {line} 行" + (f"第 {column+1} 字「{char}」" if char is not None else "")
+        position = f"第{line}行" + (f"第{column+1}字「{char}」" if char is not None else "")
         if space := region.get("text_space"):
-            message += f"；已核对底纹范围 {space}"
-        super().__init__(f"{self.filename} {position}：{message}")
+            message += f"；已核对底纹范围[{','.join(map(str, space))}]"
+        super().__init__(f"{self.filename}：{position}：{message}")
 
     @classmethod
-    def pixels(cls, region, line, column, char, part, x, y, width, height, shift):
-        distances = (("左", -int(x.min())), ("右", int(x.max())+1-width),
-                     ("上", -int(y.min())), ("下", int(y.max())+1-height))
-        over = "、".join(f"向{side} {amount} px" for side, amount in distances if amount > 0)
-        adjustment = f"，基线已移动 {shift:+d} px" if shift else ""
-        return cls(region, line, column, f"{part}超出排版范围（{over}，可用 {width}×{height} px{adjustment}）",
-                   char=char, reason="out-of-bounds",
-                   geometry={"width": width, "height": height,
-                             "overflow_px": [max(0, amount) for _, amount in distances]})
+    def pixels(cls, region, line, column, char, left, right, y, width, height, shift):
+        overflow = [max(0, amount) for amount in (-left, -int(y.min()), right-width, int(y.max())+1-height)]
+        over = "、".join(f"向{side}{amount}px" for side, amount in zip("左上右下", overflow) if amount)
+        geometry = {"width": width, "height": height, "overflow_px": overflow}
+        if overflow[0] or overflow[2]:
+            geometry["needed_px"] = width + overflow[0] + overflow[2]
+            over = f"整行需要{geometry['needed_px']}px，{over}"
+        adjustment = f"，基线已移动{shift:+d}px" if shift else ""
+        return cls(region, line, column, f"字形超出排版范围（{over}，可用{width}×{height}px{adjustment}）",
+                   char=char, reason="out-of-bounds", geometry=geometry)
 
 
 class PictureWidthError(PictureLayoutError):
     def __init__(self, region, line, column, needed, limit, *, window=False, char=None):
         message = (
-            f"横幅宽度 {needed} 像素，超过游戏窗口的 {limit} 像素"
+            f"横幅宽度{needed}像素，超过游戏窗口的{limit}像素"
             if window
-            else f"译文需要 {needed} 像素，文字区域只有 {limit} 像素"
+            else f"整行需要{needed}px，可用{limit}px，超出{needed-limit}px"
         )
         super().__init__(region, line, column, message, char=char, reason="width",
                          geometry={"needed_px": needed, "limit_px": limit})
@@ -55,16 +56,6 @@ def resource_id(filename):
 
 def format_block(identifier, text):
     return f"#PictureText# {text.count(chr(10)) + 1} {identifier}\n{text}\n##\n"
-
-
-def script_metadata_only(directory, names):
-    """Keep the resource script and layout metadata, excluding image backups."""
-    from pathlib import Path
-
-    if Path(directory).name == "PictureText":
-        return [name for name in names
-                if name.casefold() != "resources.txt" and Path(name).suffix.lower() != ".json"]
-    return []
 
 
 def read_block(lines, start):

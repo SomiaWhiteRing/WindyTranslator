@@ -222,42 +222,21 @@ def _format_translated_line(original_line_no_nl, translated_text):
 def _restore_string_scripts_from_backup(backup_path, string_scripts_path):
     if os.path.exists(string_scripts_path):
         shutil.rmtree(string_scripts_path)
-    from core.engines.picture_blocks import script_metadata_only
-    shutil.copytree(backup_path, string_scripts_path, ignore=script_metadata_only)
+    shutil.copytree(backup_path, string_scripts_path)
     file_count = sum(len(filenames) for _root, _dirs, filenames in os.walk(string_scripts_path))
     return file_count, 1 if file_count else 0
 
 
-def _picture_script_rows(scripts, assets):
+def _picture_script_rows(scripts):
     from core.tasks.json_creation import _extract_strings_from_file
 
-    referenced = set()
     for script in scripts.rglob("*.txt"):
         if b"#PictureText# " not in script.read_bytes():
             continue
         name = str(script.relative_to(scripts))
         for key, row in _extract_strings_from_file(str(script)).items():
             if "picture_id" in row:
-                referenced.add(row["picture_id"])
                 yield name, key, row
-
-    # Earlier backups dropped Resources.txt. Rebuild only the unreferenced
-    # blocks in the staging tree, using the exporter's original order and text.
-    resources = scripts / "PictureText" / "Resources.txt"
-    index = resources.with_name("blocks.json")
-    if resources.exists() or len(referenced) == len(assets) or not index.is_file():
-        return
-    blocks = json.loads(index.read_text(encoding="utf-8"))
-    unused = []
-    for block in dict.fromkeys(blocks.values()):
-        header = picture_blocks.HEADER.fullmatch(block.partition("\n")[0].rstrip("\r"))
-        if header and header[2] in assets and header[2] not in referenced:
-            unused.append(block)
-    if unused:
-        resources.write_text("\n".join(unused), encoding="utf-8")
-        name = str(resources.relative_to(scripts))
-        for key, row in _extract_strings_from_file(str(resources)).items():
-            yield name, key, row
 
 
 def _apply_translations_worker(task):
@@ -273,6 +252,8 @@ def _apply_translations_to_file(file_path, translations_for_this_file):
 
     def translation(key, *, choice=False):
         nonlocal applied_count, skipped_count
+        if not key.strip():
+            return None
         if key in translations_for_this_file:
             entry = translations_for_this_file[key]
             label = f"选项 '{key}'" if choice else f" key '{key[:30]}...'"
@@ -434,7 +415,7 @@ def _distribute_picture_text(game_path, works_dir, selected_json_path, scripts, 
     occurrences = []
     fit_files = set(picture_blocks.editor_settings(scripts / "PictureText").get("fit_width", ()))
     layout = json.loads((staging / "PictureText/layout.json").read_text(encoding="utf-8"))["assets"]
-    for name, key, row in _picture_script_rows(staging, layout):
+    for name, key, row in _picture_script_rows(staging):
         identifier = row["picture_id"]
         occurrences.append((name, key, identifier))
         entry = translations.get(name, {}).get(key, {})
@@ -466,8 +447,7 @@ def _release_files(string_scripts_path, backup_path, staging_scripts_path, all_t
     tasks_to_process = []
     for source_file_name, translations_for_this_file in all_translations_per_file.items():
         backup_source_path = os.path.join(backup_path, source_file_name)
-        if (not os.path.exists(backup_source_path)
-                and Path(source_file_name) != Path("PictureText/Resources.txt")):
+        if not os.path.exists(backup_source_path):
             raise FileNotFoundError(
                 f"翻译 JSON 中的源文件不在 StringScripts_Origin 中: {source_file_name}"
             )

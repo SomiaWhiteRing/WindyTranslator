@@ -440,6 +440,9 @@ class _BatchTranslator:
                 issues[number] = reason
                 del successes[key]
                 self.queue.append([item])
+            elif reason:
+                successes[key].update(status="layout", failure_context=reason,
+                                      layout_placement=bounds.placements.get(item["picture_id"]))
         return retry_width
 
     def _accept_response(self, pending, messages, transports, mappings, source_lines, response,

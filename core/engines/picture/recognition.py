@@ -547,7 +547,6 @@ def _region(parts, pixels, palette, tables, *, align="left", pitch=16):
         "kind": "fixed",
         "text": "\n".join(lines),
         "advances": advances,
-        "spills": {},
         "ink": _pack_mask(ink),
         "ink_palette": _pack_pixels(source[indices][ink]),
         "atlas": atlas,
@@ -943,13 +942,13 @@ def _quoted_parts(proved):
     return indexes
 
 
-def _prove_rows(lines, pixels, palette, tables, alpha, existing, sheet, pending):
+def _prove_rows(lines, pixels, palette, tables, alpha, sheet, pending):
     """Measure complete rows, including unread cells needed for paragraph boundaries."""
-    occupied = [(r["x"], r["y"], r["x"] + r["width"], r["y"] + r["height"]) for r in existing]
+    occupied = []
     proved = []
     for line in lines:
         result = None
-        if len(lines) == 1 and not existing and not sheet and joining.UNKNOWN not in line.text:
+        if len(lines) == 1 and not sheet and joining.UNKNOWN not in line.text:
             result = _clipped_initial(line, pixels, alpha)
         if not result:
             share = pending if joining.UNKNOWN not in line.text else None
@@ -967,7 +966,7 @@ def _prove_rows(lines, pixels, palette, tables, alpha, existing, sheet, pending)
         if pending:
             pending.clear()
         proved = [p for p in proved if decoration.independent_value(pixels, p[1], p[3].pixels, face)]
-    elif len(proved) > 1 and not existing and not sheet:
+    elif len(proved) > 1 and not sheet:
         proved.extend(_grid_labels(proved, pixels, palette, alpha, occupied))
     proved.sort(key=lambda p: (p[1][1], p[1][0]))
     return proved
@@ -1017,30 +1016,30 @@ def _panel_groups(proved, grouped, pixels):
             yield group, "left"
 
 
-def fields(pixels, palette, lines, tables, *, transparency=None, existing=(), sheet=False, pending=None, mode=None):
+def fields(pixels, palette, lines, tables, *, transparency=None, sheet=False, pending=None, mode=None):
     """Group rows on the original frame before deciding which readings can be exported."""
     alpha = transparency_mask(transparency, mode)
-    if lines and not existing and not sheet:
+    if lines and not sheet:
         regions = _block_fields(lines, pixels, palette, tables, alpha)
         if regions is not None:
             return regions
     lines = [field for line in lines for field in joining.field_lines(line, pixels)]
-    proved = _prove_rows(lines, pixels, palette, tables, alpha, existing, sheet, pending)
-    vertical = {} if sheet or existing else _vertical_runs(proved, pixels)
+    proved = _prove_rows(lines, pixels, palette, tables, alpha, sheet, pending)
+    vertical = {} if sheet else _vertical_runs(proved, pixels)
     proved = [p for p in proved if p[1] in vertical or _short_label(p, proved, pixels)]
     if (proved and joining.interrupted(lines)
             and (len(proved) < len(lines) or any(joining.UNKNOWN in p[0].text or not _balanced(p[0].text)
                                                  for p in proved))):
         return []
-    if not sheet and not existing and len(proved) == 1 and _balanced(proved[0][0].text, quotes=True):
+    if not sheet and len(proved) == 1 and _balanced(proved[0][0].text, quotes=True):
         banner = _banner(proved[0], pixels, palette, tables)
         if banner:
             return [banner]
     rows = [(box[0], box[1], line.text) for line, box, _, _ in proved]
     quoted = _quoted_parts(proved)
-    groups = {} if existing else {g[0]: g for g in joining.paragraphs(rows)}
+    groups = {g[0]: g for g in joining.paragraphs(rows)}
     alignment = {}
-    if not existing and len(proved) > 1:
+    if len(proved) > 1:
         for group, align in _panel_groups(proved, groups, pixels):
             groups[group[0]] = group
             alignment[group[0]] = align
@@ -1145,8 +1144,8 @@ def raster(image, *, whole):
     return pixels, palette, scale, indexed.info.get("transparency")
 
 
-def recognize(image, tables, *, existing=(), sheet=False, pending=None, review=None):
-    source = raster(image, whole=not (sheet or existing))
+def recognize(image, tables, *, sheet=False, pending=None, review=None):
+    source = raster(image, whole=not sheet)
     if source is None:
         return
     pixels, palette, scale, transparency = source
@@ -1158,7 +1157,6 @@ def recognize(image, tables, *, existing=(), sheet=False, pending=None, review=N
         and image.mode == "P"
         and scale == 1
         and "transparency" not in image.info
-        and not existing
         and not sheet
     )
     regions = fields(
@@ -1166,7 +1164,6 @@ def recognize(image, tables, *, existing=(), sheet=False, pending=None, review=N
         palette,
         candidates,
         tables,
-        existing=existing,
         sheet=sheet,
         pending=pending if share else None,
         transparency=transparency, mode=image.mode,

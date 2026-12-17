@@ -1,6 +1,7 @@
 """Optional, file-oriented tools within the existing picture translation window."""
 
 import json
+import re
 import tkinter as tk
 from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -11,35 +12,34 @@ from tkinter import filedialog, messagebox, ttk
 from PIL import Image, ImageTk
 
 from core.engines import rm_picture_text as picture
+from core.engines.picture.catalog import BLOCK_REASONS
 from core.engines.picture.joining import UNKNOWN
 from core.engines.picture.selection import bounds, reading
 from core.tasks.picture_review import (
     SourceEdit,
     decide,
-    inventory,
     preflight,
     source_bytes,
     status,
 )
-from core.tasks.picture_translation import PictureTranslations
+from core.tasks.picture_translation import PictureTranslations, preview_error
 from core.tasks.translation_progress import ProgressProject
 
 from .translation_progress import search_box
+from .virtual_list import FrameUpdate
 
 LABEL = {
-    "suggested": "重扫差异",
-    "replaced": "待补译", "missing-reference": "缺少引用",
-    "single-cell": "独立字格",
-    "empty": "未检出", "fields": "待翻译", "translated": "已填译文", "hint": "有线索", "reading": "核对原文",
-    "partial": "疑似缺项", "decode": "读取失败", "invalid-grid": "分帧冲突", "grid-size": "帧尺寸不符",
-    "runtime": "运行时字库", "changed": "原件已变", "external": "待外修", "keep": "保留当前",
-    "ignore": "非文字", "unscanned": "未扫描", "error": "导入问题", "conflict": "引用冲突",
-    "no-original": "缺少原件", "source-missing": "文件缺失", "source-modified": "外部修改",
+    **BLOCK_REASONS, "mixed": "部分写入",
+    "single-cell": "单个字符",
+    "empty": "未识别到文字", "fields": "待翻译", "translated": "已填译文", "hint": "疑似文字", "reading": "核对原文",
+    "decode": "读取失败", "invalid-grid": "分帧方式不一致", "grid-size": "图片无法等分",
+    "runtime": "运行时字库", "external": "手动修图", "keep": "保留当前",
+    "ignore": "非文字", "error": "导入问题",
 }
-PENDING = ("error", "changed", "decode", "invalid-grid", "grid-size", "reading", "partial",
-           "replaced", "suggested", "external")
-ACTIONS = {"write": "写入", "restore": "恢复", "keep": "保留当前", "skip": "跳过", "none": "不改动"}
-VIEWS = ("原图", "清底", "译图", "当前文件")
+PENDING = ("error", "mixed", "changed", "decode", "invalid-grid", "grid-size", "reading", "partial",
+           "replaced", "external")
+ACTIONS = {"write": "写入", "mixed": LABEL["mixed"], "restore": "恢复", "keep": "保留当前", "skip": "跳过", "none": "不改动"}
+VIEWS = ("原图", "去字预览", "翻译预览", "游戏中的图片")
 
 
 class PictureBrowser(ttk.Frame):
@@ -55,7 +55,9 @@ class PictureBrowser(ttk.Frame):
         self.op = self.open_job = self.filter_job = self.thumb_job = None
         self.loaded = OrderedDict()
         self.plan = {}
+        self.summary = ""
         self.zoom = 1
+        self.origin = (0, 0)
         self.fields = {}
         self.rowconfigure(0, weight=1)
         self.columnconfigure(1, weight=1)
@@ -95,8 +97,10 @@ class PictureBrowser(ttk.Frame):
         tree.column("#0", width=215, minwidth=100)
         tree.column("state", width=86, minwidth=60, anchor="e", stretch=False)
         tree.tag_configure("pending", foreground="#9c491c")
-        scroll = ttk.Scrollbar(left, command=tree.yview)
-        tree.configure(yscrollcommand=lambda a, b: (scroll.set(a, b), self.thumbnails()))
+        scroll = self.file_bar = ttk.Scrollbar(left, command=tree.yview)
+        self.thumb_update = FrameUpdate(tree, self.thumbnails)
+        self.thumb_update.connect(scroll)
+        tree.bind("<Map>", self.thumb_update.request)
         tree.grid(row=2, column=0, sticky="nsew")
         scroll.grid(row=2, column=1, sticky="ns")
         tree.bind("<<TreeviewSelect>>", self.browse)
@@ -119,7 +123,7 @@ class PictureBrowser(ttk.Frame):
         for v in VIEWS:
             tab = ttk.Radiobutton(bar, text=v, style="Toolbutton", value=v, variable=self.view,
                                   command=self.preview)
-            if v != "译图" or self.dialog.panel.project.readable:
+            if v != VIEWS[2] or self.dialog.panel.project.readable:
                 tab.pack(side="left")
         self.hide = tk.BooleanVar(self)
         self.hide_check = ttk.Checkbutton(bar, text="隐藏框", variable=self.hide, command=self.toggle_boxes)
@@ -129,7 +133,8 @@ class PictureBrowser(ttk.Frame):
         canvas = self.canvas = tk.Canvas(main, height=130, width=180, background="#e4e7eb",
                                         borderwidth=0, highlightthickness=0, cursor="crosshair")
         canvas.grid(row=2, column=0, sticky="nsew")
-        canvas.bind("<Configure>", lambda _: self.draw(fit=True))
+        self.resize_preview = FrameUpdate(canvas, lambda: self.draw(fit=True))
+        canvas.bind("<Configure>", lambda _: self.resize_preview.request() if self.image else None)
         canvas.bind("<MouseWheel>", self.wheel)
         canvas.bind("<Button-1>", self.start)
         canvas.bind("<B1-Motion>", self.move)
@@ -140,30 +145,50 @@ class PictureBrowser(ttk.Frame):
         self.detail.grid(row=3, column=0, pady=4, sticky="ew")
         self.build_editor(main)
 
+    def issue_text(self, message):
+        # The selected file is already visible. Keep its full name in logs and reports.
+        for name in (self.name, self.data.file_names.get(self.name)):
+            if name and message.startswith(name):
+                message = message[len(name):].lstrip(" ：:")
+                break
+        # Saved import messages can still use the previous spacing.
+        return re.sub(r"(?<=\d) +| +(?=[+-]?\d)|(?<=范围) +(?=\[)", "", message)
+
     def info(self, text="", error=False):
-        self.notice.configure(text=text, foreground="#9c291c" if error else "")
+        self.notice.configure(text=text or self.summary, foreground="#9c291c" if error else "")
 
     def schedule_filter(self):
         if self.filter_job:
             self.after_cancel(self.filter_job)
         self.filter_job = self.after(140, self.filter)
 
-    def display_files(self, rows, preferred):
-        tree = self.files
-        tree.delete(*tree.get_children())
+    def clear_file(self):
         self.name = self.edit = self.image = self.box = None
         self.canvas.delete("all")
         self.head.configure(text="")
         self.detail.configure(text="")
         self.fields.clear()
         self.editor.grid_remove()
-        self.visible = []
-        for name, label, warning in rows:
-            self.visible.append(name)
-            tree.insert("", "end", iid=name, text=name.rsplit("/", 1)[-1], values=(label,),
-                        image=self.loaded.get(name, ""), tags=("pending",) if warning else ())
-        self.count.configure(text=f"{len(self.visible)} 张图片")
         self.info()
+
+    def display_files(self, rows, preferred):
+        tree = self.files
+        tree.delete(*tree.get_children())
+        self.clear_file()
+        self.visible = [name for name, _, _ in rows]
+        # Pass rows as list values, including filenames containing Tcl metacharacters.
+        insert = ("tree rows", """
+            foreach row $rows {
+                lassign $row name title label image tags
+                $tree insert {} end -id $name -text $title -values [list $label] -image $image -tags $tags
+            }
+        """)
+        for start in range(0, len(rows), 256):
+            batch = tuple((name, name.rsplit("/", 1)[-1], label, str(self.loaded.get(name, "")),
+                           "pending" if warning else "") for name, label, warning in rows[start:start+256])
+            tree.tk.call("apply", insert, str(tree), batch)
+        self.thumb_update.request()
+        self.count.configure(text=f"{len(self.visible)}张图片")
         if self.visible:
             name = preferred if preferred in self.visible else self.visible[0]
             tree.selection_set(name)
@@ -175,9 +200,16 @@ class PictureBrowser(ttk.Frame):
         if self.thumb_job or not self.winfo_ismapped() or not hasattr(self, "data"):
             return
         tree, data = self.files, self.data
-        names = {tree.identify_row(y) for y in range(1, tree.winfo_height(), 21)} - {""} - self.loaded.keys()
+        visible = dict.fromkeys(tree.identify_row(y) for y in range(1, tree.winfo_height(), 21))
+        names = []
+        for name in visible:
+            if name in self.loaded:
+                self.loaded.move_to_end(name)
+            elif name and len(names) < 6:
+                names.append(name)
         if not names:
             return
+        self.thumb_limit = max(96, len(visible))
 
         def read():
             for name in names:
@@ -200,12 +232,12 @@ class PictureBrowser(ttk.Frame):
             self.loaded[name] = photo
             if self.files.exists(name):
                 self.files.item(name, image=photo)
-        while len(self.loaded) > 96:
+        while len(self.loaded) > self.thumb_limit:
             name, _ = self.loaded.popitem(last=False)
             if self.files.exists(name):
                 self.files.item(name, image="")
         self.thumb_job = None
-        self.thumbnails()
+        self.thumb_update.request()
 
     def preview(self, fit=False):
         if not self.name:
@@ -224,15 +256,15 @@ class PictureBrowser(ttk.Frame):
                     texts = {k: data.live.get(k, data.assets[k]["text"]) for k in texts}
                     fit = name in data.settings.get("fit_width", ())
                 original, rendered, issues = data.preview(name, texts, fit, placements)
-                return rendered or original, issues[0][-1] if issues else ""
+                return rendered or original, issues[0][-1] if issues and self.page != "check" else ""
             return picture.load_image(source_bytes(data, name)).convert("RGBA"), ""
 
         self.load_preview(read, name, fit)
 
-    def load_preview(self, read, name, fit):
-        if self.open_job:
+    def load_preview(self, read, name, fit, *, prepared=None):
+        if self.open_job and self.open_job is not prepared:
             self.open_job.cancel()
-        future = self.open_job = self.jobs.submit(read)
+        future = self.open_job = prepared or self.jobs.submit(read)
 
         def ready():
             if future != self.open_job or self.name != name:
@@ -244,19 +276,23 @@ class PictureBrowser(ttk.Frame):
                 self.image, problem = self.preview_result(future.result())
             except (OSError, ValueError, RuntimeError) as exc:
                 self.image = None
-                problem = str(exc)
+                problem = preview_error(exc)
             if problem:
-                self.info(problem, True)
+                self.info(self.issue_text(problem), True)
             self.draw(fit)
-        self.after(5, ready)
+        if future.done():
+            ready()
+        else:
+            self.after(5, ready)
 
     def preview_result(self, result):
         return result
 
     def draw(self, fit=False, anchor=None, *, whole=False):
         c = self.canvas
+        self.resize_preview.cancel()
         c.delete("all")
-        if not self.image:
+        if not self.image or c.winfo_width() <= 1 or c.winfo_height() <= 1:
             return
         w, h = self.image.size
         cw, ch = c.winfo_width(), c.winfo_height()
@@ -314,12 +350,7 @@ class PictureBrowser(ttk.Frame):
 
     def review_fields(self):
         record = self.edit.record if self.edit else self.data.library.records[self.name]
-        fields = {i: (hint["box"], hint["text"]) for i, hint in enumerate(record.get("candidates", ()))}
-        if not self.edit:
-            for key in self.data.unconfirmed.get(self.name, ()):
-                region = self.data.assets[key]
-                fields[key] = bounds(region), reading(region)
-        return fields
+        return {i: (hint["box"], hint["text"]) for i, hint in enumerate(record.get("candidates", ()))}
 
     def toggle_boxes(self):
         if self.hide.get():
@@ -329,29 +360,29 @@ class PictureBrowser(ttk.Frame):
         self.outline()
 
     def stop(self):
+        self.thumb_update.cancel()
         self.stop_event.set()
         self.jobs.shutdown(wait=False, cancel_futures=True)
 
 
 class Review(PictureBrowser):
     def options(self, bottom):
-        self.decision = ttk.Menubutton(bottom, text="处理素材")
+        self.decision = ttk.Menubutton(bottom, text="处理图片")
         self.decision.pack(side="left")
         menu = tk.Menu(self.decision, tearoff=False)
         self.decision.configure(menu=menu)
-        for value, label in (("keep", "保留当前图片"), ("ignore", "非文字"), ("external", "转外部修图"), ("", "撤销标记")):
+        for value, label in (("keep", "保留当前图片"), ("ignore", "非文字"), ("external", "标为手动修图"), ("", "撤销标记")):
             menu.add_command(label=label, command=lambda v=value: self.mark(v))
         menu.add_separator()
-        menu.add_command(label="未补译项使用原文", command=lambda: self.mark("use-source"))
+        menu.add_command(label="未译部分用原文", command=lambda: self.mark("use-source"))
         menu.add_command(label="撤销校正", command=lambda: self.suggest(reset=True))
-        menu.add_command(label="建立素材清单", command=self.build_inventory)
         self.menu = menu
         ttk.Button(bottom, text="导出清单…", command=self.report).pack(side="right")
 
     def build_editor(self, main):
         self.restore = tk.BooleanVar(self)
         self.check_mode = ttk.Checkbutton(self.view_bar, text="模拟关闭图片导入", variable=self.restore, command=self.check)
-        self.rescan = ttk.Button(self.view_bar, text="重扫对比", command=self.suggest)
+        self.rescan = ttk.Button(self.view_bar, text="重新识别", command=self.suggest)
         self.cancel_button = ttk.Button(self.view_bar, text="取消", command=self.cancel)
         self.editor = editor = ttk.Frame(main)
         editor.grid(row=4, column=0, sticky="nsew")
@@ -372,8 +403,8 @@ class Review(PictureBrowser):
         actions = self.actions = ttk.Frame(main)
         actions.grid(row=5, column=0, sticky="ew", pady=(5, 0))
         self.buttons = {}
-        for label, fn in (("补选", self.add), ("拆分", self.split), ("合并", self.merge),
-                          ("撤下", self.remove), ("保护", self.protect), ("撤销", self.undo),
+        for label, fn in (("识别选区", self.add), ("拆分", self.split), ("合并", self.merge),
+                          ("移除", self.remove), ("保护", self.protect), ("撤销", self.undo),
                           ("校正", self.correct), ("译文校对", self.translate)):
             button = ttk.Button(actions, text=label, command=fn, width=-5, padding=(6, 2))
             button.pack(side="left", padx=(0, 3))
@@ -398,14 +429,14 @@ class Review(PictureBrowser):
         self.kind.set("全部状态")
         self.folder.set("全部目录")
         self.plan = {}
+        self.summary = ""
+        self.field_errors = {key: issues[0][-1] for key, issues in self.dialog.problems.items() if issues}
         self.refresh(name or self.name)
         if page == "check":
             self.check()
 
     def refresh(self, preferred=None):
         self.states = {n: status(self.data, n, self.dialog.error_files) for n in self.data.library.records}
-        legacy = any(r.get("unscanned") for r in self.data.library.records.values())
-        self.menu.entryconfigure("建立素材清单", state="normal" if legacy else "disabled")
         directories = {n.rpartition("/")[0] or "Picture" for n in self.states}
         self.folder.configure(values=["全部目录", *sorted(directories)])
         labels = [*ACTIONS.values()] if self.page == "check" else [
@@ -442,7 +473,7 @@ class Review(PictureBrowser):
             elif kind not in ("全部状态", label):
                 continue
             if (query and query not in name.casefold() and query not in self.data.file_names.get(name, "").casefold()
-                    and not any(query in self.data.search_terms[k] for k in self.data.grouped.get(name, ()))
+                    and not any(query in self.data.search_text(k) for k in self.data.grouped.get(name, ()))
                     and not any(query in c["text"].casefold() for c in record.get("candidates", ()))):
                 continue
             rows.append((name, label, state in PENDING))
@@ -453,7 +484,7 @@ class Review(PictureBrowser):
         if not chosen:
             return
         if len(chosen) > 1:
-            self.info(f"已选 {len(chosen)} 张")
+            self.info(f"已选{len(chosen)}张")
             return
         name, = chosen
         if self.name == name:
@@ -466,16 +497,16 @@ class Review(PictureBrowser):
         self.hide.set(name in self.dialog.hidden_boxes)
         self.menu.entryconfigure("撤销校正", state="normal" if self.data.library.decisions.get(name, {}).get("edited")
                                  else "disabled")
-        self.menu.entryconfigure("未补译项使用原文", state="normal" if self.states[name] == "replaced" else "disabled")
+        self.menu.entryconfigure("未译部分用原文", state="normal" if self.states[name] == "replaced" else "disabled")
         action = self.plan.get(name, ("none", ""))[0]
-        view = {"write": VIEWS[2], "skip": VIEWS[3], "keep": VIEWS[3]}.get(action, VIEWS[0])
+        view = {"write": VIEWS[2], "mixed": VIEWS[2], "skip": VIEWS[3], "keep": VIEWS[3]}.get(action, VIEWS[0])
         self.view.set(view if self.page == "check" else VIEWS[0])
         self.zoom = 1
         self.edit = self.image = self.box = None
         self.canvas.delete("all")
         actual = self.data.file_names.get(name, name)
-        self.head.configure(text=f"{actual}    {LABEL[self.states[name]]}")
-        self.rescan.configure(text="建立识别记录" if self.states[name] == "unscanned" else "重扫对比")
+        self.head.configure(text=f"{actual}（{LABEL[self.states[name]]}）")
+
         self.info()
         self.populate()
         self.preview(fit=True)
@@ -541,7 +572,7 @@ class Review(PictureBrowser):
             self.text("")
             self.entry.configure(state="normal")
             self.editor.grid()
-            self.detail.configure(text="补选文字    等宽字有缺笔时可填入整行原文核对")
+            self.detail.configure(text="框选漏掉的文字。等宽字有缺笔时可填入整行原文核对。")
         self.outline()
         self.buttons_state()
 
@@ -554,15 +585,18 @@ class Review(PictureBrowser):
         fields.update(self.review_fields())
         self.fields = dict(sorted(fields.items(), key=lambda kv: (kv[1][0][1], kv[1][0][0])))
         for k, (box, value) in self.fields.items():
-            pending = type(k) is int or data.assets.get(k, {}).get("cell_review")
-            prefix = "待核" if pending else ("新增" if edit and k in edit.added else f"{box[0]}, {box[1]}")
-            self.items.insert("end", f"{prefix}   {value.replace(chr(10), ' ')}")
+            prefix = "【待确认】" if isinstance(k, int) else ("【新增】" if edit and k in edit.added else f"（{box[0]},{box[1]}）")
+            self.items.insert("end", f"{prefix}{value.replace(chr(10), ' ')}")
+            if k in self.field_errors:
+                self.items.itemconfigure("end", foreground="#9c291c")
         if self.fields:
             self.editor.grid()
             selected = key if key is not None else self.focus_key
             self.focus_key = None
             if selected not in self.fields:
-                selected = 0 if self.page == "pending" and 0 in fields else next(iter(self.fields))
+                selected = next((k for k in self.fields if k in self.field_errors), next(iter(self.fields)))
+                if self.page == "pending" and 0 in fields and self.data.library.guard(name) == "partial":
+                    selected = 0
             pos = list(self.fields).index(selected)
             self.items.selection_set(pos)
             self.items.see(pos)
@@ -586,10 +620,13 @@ class Review(PictureBrowser):
         if self.edit and self.edit.history:
             retired = self.edit.retired
             count = sum(len(self.data.refs[k]) for k in retired)
-            self.detail.configure(text=f"新增 {len(self.edit.added)} 项    撤下 {len(retired)} 项"
-                                       + (f"    替换 {count} 处引用    旧译文留作参考" if retired else ""))
+            self.detail.configure(text=f"新增{len(self.edit.added)}项，移除{len(retired)}项"
+                                       + (f"，替换{count}处引用，旧译文留作参考" if retired else ""))
         elif self.page == "check" or reason:
-            self.detail.configure(text=f"{ACTIONS[action]}    {LABEL.get(reason, reason)}")
+            if len(keys) == 1 and action in ("mixed", "skip"):
+                reason = self.field_errors.get(keys[0], "" if action == "mixed" else reason)
+            detail = self.issue_text(LABEL.get(reason, reason))
+            self.detail.configure(text=ACTIONS[action] + ("，" + detail if detail else ""))
         elif not self.data.project.readable:
             self.detail.configure(text="")
         elif not keys:
@@ -598,8 +635,8 @@ class Review(PictureBrowser):
         else:
             drafts = self.data.library.decisions.get(self.name, {}).get("drafts", {})
             last = next(reversed(drafts.values()), None)
-            self.detail.configure(text=(f"{refs} 处引用" if refs else "")
-                                  + (f"    旧稿  {last[1]}" if last else ""))
+            self.detail.configure(text="，".join(filter(None, (
+                f"{refs}处引用" if refs else "", f"旧稿「{last[1]}」" if last else ""))))
         self.outline()
         self.center()
         self.buttons_state()
@@ -630,14 +667,14 @@ class Review(PictureBrowser):
         known = [k for k in keys if isinstance(k, str)]
         hint = len(keys) == 1 and not known
         editable = self.name and self.data.project.readable and not self.op
-        values = {"补选": self.box or hint, "拆分": len(known) == len(keys) == 1,
-                  "合并": len(known) == len(keys) > 1, "撤下": known, "保护": self.box or hint,
+        values = {"识别选区": self.box or hint, "拆分": len(known) == len(keys) == 1,
+                  "合并": len(known) == len(keys) > 1, "移除": known, "保护": self.box or hint,
                   "撤销": self.dirty(), "校正": len(keys) == 1, "译文校对": self.name in self.data.grouped}
         for label, button in self.buttons.items():
             button.state(["!disabled" if editable and values[label] else "disabled"])
             button.pack_forget()
             if (self.data.project.readable and self.name and not self.data.library.records[self.name].get("issue")
-                    and (values[label] or label == "补选")):
+                    and (values[label] or label == "识别选区")):
                 button.pack(side="left", padx=(0, 4))
         self.rescan.state(["!disabled" if editable else "disabled"])
         self.save_btn.state(["!disabled" if editable and self.dirty() else "disabled"])
@@ -691,7 +728,7 @@ class Review(PictureBrowser):
             if after:
                 after()
 
-        self.run(work, show, "重扫中…" if rescan else "核对原帧…", cancel=rescan)
+        self.run(work, show, "正在重新识别…" if rescan else "正在核对图片…", cancel=rescan)
 
     def add(self, after=None):
         box = self.box or self.fields[self.selected()[0]][0]
@@ -728,15 +765,6 @@ class Review(PictureBrowser):
                 edit.protected = []
         self.change(scan, rescan=True)
 
-    def build_inventory(self):
-        if not self.leave():
-            return
-
-        def done(_):
-            self.dialog.update_tabs()
-            self.refresh(self.name)
-        self.run(lambda: inventory(self.data, self.stop_event), done, "正在建立素材清单…", cancel=True)
-
     def undo(self):
         if self.entry.get("1.0", "end-1c") != self.original:
             self.text(self.original)
@@ -772,7 +800,8 @@ class Review(PictureBrowser):
 
         def save():
             edit.save()
-            project = ProgressProject(before.game, before.works_dir, before.encoding, source_language=before.source_language)
+            project = ProgressProject(before.game, before.works_dir, before.encoding, source_language=before.source_language,
+                                      picture_session=before.picture_session)
             return PictureTranslations(project, data.encoding, data.language)
 
         def reload(model):
@@ -796,9 +825,9 @@ class Review(PictureBrowser):
             if choice not in ("ignore", "keep", "") or any(
                     self.data.grouped.get(n) or self.data.library.records[n].get("candidates")
                     or self.states[n] not in (("ignore", "keep") if not choice else ("empty",)) for n in names):
-                self.info("批量标记仅用于无候选的未检出素材", True)
+                self.info("只能批量标记没有文字框和疑似文字的图片", True)
                 return
-            if not messagebox.askokcancel("处理素材", f"{names[0]} 等 {len(names)} 张图片，"
+            if not messagebox.askokcancel("处理图片", f"{names[0]}等{len(names)}张图片，"
                                           f"{LABEL[choice] if choice else '撤销标记'}？", parent=self):
                 return
 
@@ -811,13 +840,18 @@ class Review(PictureBrowser):
 
     def check(self):
         restore = self.restore.get()
+        # Opening this tab schedules the row selection after the check has already begun.
+        preferred = self.name or next(iter(self.files.selection()), None)
+        failures = []
 
         def ready(plan):
             self.plan = plan
-            self.filter(self.name)
+            self.field_errors = {e.picture_id: str(e) for e in failures}
             counts = Counter(v[0] for v in plan.values())
-            self.info("    ".join(f"{v} {counts[k]}" for k, v in ACTIONS.items() if k != "none"))
-        self.run(lambda: preflight(self.data, restore, self.stop_event), ready, "按已释放脚本检查…", cancel=True)
+            self.summary = "，".join(f"{v}{counts[k]}" for k, v in ACTIONS.items() if k != "none")
+            self.filter(preferred)
+        self.run(lambda: preflight(self.data, restore, self.stop_event, on_overflow=failures.append),
+                 ready, "按已释放脚本检查…", cancel=True)
 
     def translate(self):
         keys = self.selected()
@@ -830,6 +864,7 @@ class Review(PictureBrowser):
         if not path:
             return
         data = self.data
+        values = data.live if self.page == "check" else data.values
         rows = []
         for name in self.visible:
             record = data.library.records[name]
@@ -839,10 +874,10 @@ class Review(PictureBrowser):
                          "动作": ACTIONS[action], "原因": LABEL.get(reason, reason),
                          "原图": str(data.originals / name if (data.originals / name).exists() else
                                    picture.graphic_path(data.game, data.file_names.get(name, name))),
-                         "待核": record.get("candidates", []),
-                         "译项": [{"原文": reading(data.assets[k]), "译文": data.values[k] if data.values[k] != data.assets[k]["text"] else "",
+                         "待确认": record.get("candidates", []),
+                         "译项": [{"原文": reading(data.assets[k]), "译文": values.get(k, "") if values.get(k) != data.assets[k]["text"] else "",
                                    "帧": data.assets[k].get("frame"), "位置": bounds(data.assets[k]),
-                                   "引用数": len(data.refs[k])} for k in keys]})
+                                   "引用数": len(data.refs[k]), "问题": self.field_errors.get(k, "")} for k in keys]})
         try:
             with open(path, "w", encoding="utf-8") as stream:
                 json.dump(rows, stream, ensure_ascii=False, indent=2)

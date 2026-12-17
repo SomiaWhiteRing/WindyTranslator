@@ -2,8 +2,6 @@
 
 import json
 import struct
-import unicodedata
-import zlib
 from collections import defaultdict
 from pathlib import Path
 
@@ -17,7 +15,6 @@ from .bitmap import (
     GRAPHIC_FOLDERS,
     _geometry,
     _indexed,
-    _palette,
     _source_paper,
     _styled_lines,
     _unpack_mask,
@@ -69,16 +66,11 @@ def graphic_files(game):
 
 
 def default_placement(region):
-    if "center_layout" in region:
-        return region["center_layout"]
-    x, y, w, h = _geometry(region)
-    return region.get("placement", {"align": "left", "bounds": [x, y, x + w, y + h]})
+    return region.get("center_layout", region["placement"])
 
 
 def placement_limits(region):
-    x, y = region["x"], region["y"]
-    original = region.get("placement", {}).get("bounds", [x, y, x + region["width"], y + region["height"]])
-    return region.get("text_space", region.get("limits", original))
+    return region.get("text_space", region["limits"])
 
 
 def _verify_text_spaces(assets, folder, measured=()):
@@ -93,7 +85,8 @@ def _verify_text_spaces(assets, folder, measured=()):
 
 def _verify_file_spaces(siblings, read_image, image_scale=None):
     image = None
-    boxes = [r.get("limits", default_placement(r)["bounds"]) for r in siblings]
+    palettes = {}
+    boxes = [r["limits"] for r in siblings]
     for region, box in zip(siblings, boxes):
         region.pop("text_space", None)
         region.pop("margin_obstacles", None)
@@ -101,13 +94,12 @@ def _verify_file_spaces(siblings, read_image, image_scale=None):
         right, bottom = x + w, y + h
         placement = default_placement(region)["bounds"]
         # The source rectangle may own one extra row of verified shadow.
-        if (region.get("kind") != "fixed" or "placement" not in region
-                or box != [x, y, right, bottom] or placement not in (box, [x, y, right, bottom-1])
-                or region.get("cell_review") or region.get("sample_phase")):
+        if (region.get("kind") != "fixed"
+                or box != [x, y, right, bottom] or placement not in (box, [x, y, right, bottom-1])):
             continue
         if image is None:
             image = read_image()
-            indexed = _indexed(image)
+            indexed = None if image.mode != "P" and region.get("grid") else _indexed(image)
             if indexed is None:
                 # Local palettes are sorted RGBA, including the alpha channel.
                 rgba = np.asarray(image.convert("RGBA"))
@@ -141,7 +133,11 @@ def _verify_file_spaces(siblings, read_image, image_scale=None):
         if len(background) != h or background.shape[1] not in (1, w):
             continue
         if indexed is None:
-            palette = np.unique(raster[y*scale:bottom*scale, x*scale:right*scale])
+            sample = (left_edge, top_edge, left_edge + fw, top_edge + fh) if region.get("grid") else tuple(box)
+            if sample not in palettes:
+                l, t, r, b = sample
+                palettes[sample] = np.unique(raster[t*scale:b*scale, l*scale:r*scale])
+            palette = palettes[sample]
             if len(palette) > 256 or background.max() >= len(palette):
                 continue
             background = palette[background]
@@ -217,158 +213,45 @@ def _verify_file_spaces(siblings, read_image, image_scale=None):
             region["text_space"] = [left, top, end, base]
 
 
-def _center_strip_bounds(region):
-    if "\n" in region["text"] or region.get("cell_review"):
-        return None
-    placement = region.get("placement")
-    if placement and (not region.get("uncertain") or placement["align"] not in ("left", "center")):
-        return None
-    x, y = region["x"], region["y"]
-    box = region.get("limits", [x, y, x + region["width"], y + region["height"]])
-    if box[1:] == [y, x + region["width"], y + region["height"]]:
-        return box
-    return None
-
-
-def _strip_header(path):
-    """Read peer geometry and palette without decoding its sheet of pixels."""
+def image_size(path):
     if path.suffix.lower() == ".xyz":
         with path.open("rb") as f:
             header = f.read(8)
             if header[:4] == b"XYZ1":
-                size = struct.unpack_from("<HH", header, 4)
-                decoder = zlib.decompressobj()
-                palette = bytearray()
-                while len(palette) < 768:
-                    chunk = f.read(1024)
-                    if not chunk:
-                        raise ValueError(f"Incomplete XYZ palette: {path}")
-                    palette.extend(decoder.decompress(chunk, 768 - len(palette)))
-                return size, np.frombuffer(palette, np.uint8).reshape(-1, 3)
+                return struct.unpack_from("<HH", header, 4)
     with Image.open(path) as image:
-        if image.mode == "P" and image.palette is not None:
-            mode, data = image.palette.getdata()
-            # Pillow's getpalette() decodes the image; convert just its raw palette.
-            sample = Image.new("P", (1, 1))
-            sample.putpalette(data, mode)
-            return image.size, _palette(sample)
-        return image.size, None
+        return image.size
 
 
-def _infer_center_layouts(assets, original_folder, headers=None):
-    frames = defaultdict(list)
+def _infer_center_layouts(assets):
     for region in assets.values():
         region.pop("center_layout", None)
-        frames[region["file"], region.get("frame")].append(region)
-
-    families = defaultdict(list)
-    cached_file = None
-    for (filename, frame), regions in frames.items():
-        for region in regions:
-            x, y = region["x"], region["y"]
-            lines = _styled_lines(region["text"])
-            advances = region["advances"]
-            placement = region.get("placement", {})
-            if len(lines) > 1 and not placement.get("row_indents") and placement.get("align", "left") == "left":
-                # Identical starts (lists) and identical lengths give no evidence
-                # of centering. Measure the pen after the literal layout padding.
-                starts, axes, prefixes = [], [], []
-                for line, widths in zip(lines, advances):
-                    text = "".join(ch for ch, _ in line)
-                    prefix = text[:len(text) - len(text.lstrip(" 　"))]
-                    prefixes.append(prefix)
-                    if len(prefix) < len(text):
-                        start = x + sum(widths[:len(prefix)])
-                        starts.append(start)
-                        axes.append(start + x + sum(widths))
-                if len(axes) >= 2 and max(starts) - min(starts) >= 3 and max(axes) - min(axes) <= 2:
-                    axis = int(np.median(axes))
-                    l, t, r, b = placement.get("bounds", [x, y, x+region["width"], y+region["height"]])
-                    bounds = [max(l, axis-r), t, min(r, axis-l), b]
-                    if bounds[0] < bounds[2]:
-                        region["center_layout"] = {"align": "center", "bounds": bounds, "source_padding": prefixes}
-            box = _center_strip_bounds(region) if len(regions) == 1 else None
-            if box is None:
-                continue
-            left, top, right, bottom = box
-            scale = region["scale"]
-            cols, rows = region.get("grid", (1, 1))
-            if filename != cached_file:
-                size, sheet_palette = (headers[filename] if headers is not None and filename in headers
-                                       else _strip_header(original_folder / filename))
-                sheet = None
-                cached_file = filename
-            fw, fh = size[0] // scale // cols, size[1] // scale // rows
-            if fh > region["height"] + 16:
-                continue
-            ox = ((frame-1) % cols) * fw if frame else 0
-            oy = ((frame-1) // cols) * fh if frame else 0
-            background = zlib.decompress(bytes.fromhex(region["background"]))
-            if len(background) != 16:
-                continue
-            palette = sheet_palette
-            if palette is None:
-                if sheet is None:
-                    sheet = load_image((original_folder / filename).read_bytes())
-                image = sheet.crop((ox*scale, oy*scale, (ox+fw)*scale, (oy+fh)*scale)) if frame else sheet
-                indexed = _indexed(image)
-                if indexed is None:
-                    indexed = _indexed(image.crop(((x-ox)*scale, (y-oy)*scale,
-                                                   (right-ox)*scale, (bottom-oy)*scale)))
-                if indexed is None:
-                    continue
-                palette = _palette(indexed)
-            text = "".join(ch for ch, _ in lines[0])
-            prefix = text[:len(text) - len(text.lstrip(" 　"))]
-            padding = sum(advances[0][:len(prefix)])
-            # Share evidence across canvas widths, but keep different panel margins,
-            # palette colours and compact East Asian typography in separate groups.
-            compact = any(unicodedata.east_asian_width(ch) == "H" for ch in text)
-            style = (scale, region.get("font_size", 12), fh, top-oy, bottom-oy, left-ox, ox+fw-right,
-                     palette[list(background)].tobytes(), compact,
-                     palette[region["shadow"]].tobytes() if region["shadow"] is not None else None)
-            families[style].append((region, x+padding-left, sum(advances[0])-padding, right-left, prefix))
-
-    for samples in families.values():
-        em = samples[0][0].get("font_size", 12)
-        # Copied bitmaps must not multiply a vote for one layout.
-        shapes = {(start, width, span) for _, start, width, span, _ in samples}
-        near = [(a, w, 2*a+w-s) for a, w, s in shapes if abs(2*a+w-s) <= 2*em]
-        consensus = (len(near) * 3 >= len(shapes) * 2 and len({a for a, _, _ in near}) >= 3
-                     and max((w for _, w, _ in near), default=0) - min((w for _, w, _ in near), default=0) >= 2*em)
-        precise = [delta for _, _, delta in near if abs(delta) <= 2]
-        offset = int(np.median(precise)) if precise else 0
-        anchors = defaultdict(list)
-        for start, width, span in shapes:
-            anchors[span, start].append(width)
-        for region, start, width, span, prefix in samples:
-            if region.get("placement", {}).get("align") == "center":
-                continue
-            delta = 2*start + width - span
-            if abs(delta) > (2*em if consensus else 4) or (not consensus and min(start, span-start-width) < em):
-                continue
-            # One grid-snapped start can serve two similar centred lengths.
-            # Repeated starts across substantially different widths in the same
-            # panel are stronger evidence for a fixed left edge.
-            stable_width = 2 * em if consensus else em
-            if any(abs(w-width) >= stable_width for a in range(start-1, start+2) for w in anchors[span, a]):
-                continue
-            l, t, r, b = region.get("limits", default_placement(region)["bounds"])
-            axis = l + r + (offset if consensus else 0)
-            region["center_layout"] = {"align": "center", "bounds": [max(l, axis-r), t, min(r, axis-l), b]}
-            if prefix:
-                region["center_layout"]["source_padding"] = [prefix]
+        x, y = region["x"], region["y"]
+        lines = _styled_lines(region["text"])
+        advances = region["advances"]
+        placement = region["placement"]
+        if len(lines) > 1 and not placement.get("row_indents") and placement.get("align", "left") == "left":
+            # Identical starts (lists) and identical lengths give no evidence
+            # of centering. Measure the pen after the literal layout padding.
+            starts, axes, prefixes = [], [], []
+            for line, widths in zip(lines, advances):
+                text = "".join(ch for ch, _ in line)
+                prefix = text[:len(text) - len(text.lstrip(" 　"))]
+                prefixes.append(prefix)
+                if len(prefix) < len(text):
+                    start = x + sum(widths[:len(prefix)])
+                    starts.append(start)
+                    axes.append(start + x + sum(widths))
+            if len(axes) >= 2 and max(starts) - min(starts) >= 3 and max(axes) - min(axes) <= 2:
+                axis = int(np.median(axes))
+                l, t, r, b = placement["bounds"]
+                bounds = [max(l, axis-r), t, min(r, axis-l), b]
+                if bounds[0] < bounds[2]:
+                    region["center_layout"] = {"align": "center", "bounds": bounds, "source_padding": prefixes}
 
 
-def picture_pixel_origin(region):
-    x, y, pad = region.get("sample_phase", (0, 0, 0))
-    return x - 2*pad, y - 2*pad
-
-
-def _frame_bounds(region, image_size):
-    if phase := region.get("sample_phase"):
-        dx, dy, pad = phase
-        return [pad, pad, pad + (image_size[0] - dx + 1)//2, pad + (image_size[1] - dy + 1)//2]
+def manual_placement_limits(region, image_size):
+    """A drag stays in the source frame. Ink is checked against that frame at paint time."""
     cols, rows = region.get("grid", (1, 1))
     width = image_size[0] // region["scale"] // cols
     height = image_size[1] // region["scale"] // rows
@@ -377,10 +260,83 @@ def _frame_bounds(region, image_size):
     return [left, top, left + width, top + height]
 
 
-def manual_placement_limits(region, image_size):
-    frame = _frame_bounds(region, image_size)
-    space = placement_limits(region)
-    return [(max if i < 2 else min)(a, b) for i, (a, b) in enumerate(zip(frame, space))]
+def _blank_pixels(region, bounds, pixels, paper, regions):
+    """Compare the untouched raster with the nearest edge of the measured background."""
+    l, t, r, b = bounds
+    s = region["scale"]
+    x, y, w, h = _geometry(region)
+    if pixels.dtype != np.uint8:
+        # True-colour patches use a local, sorted RGBA palette.
+        palette = np.unique(pixels[y*s:(y+h)*s, x*s:(x+w)*s])
+        paper = palette[paper]
+    yy = np.clip(np.arange(t, b) - y, 0, paper.shape[0] - 1)
+    xx = np.clip(np.arange(l, r) - x, 0, paper.shape[1] - 1)
+    expected = paper[yy[:, None], xx]
+    raster = pixels[t*s:b*s, l*s:r*s].reshape(b-t, s, r-l, s)
+    free = (raster == expected[:, None, :, None]).all(axis=(1, 3))
+    for other, _ in regions:
+        if other is region:
+            continue
+        left, top, right, bottom = other["limits"]
+        if left < r and right > l and top < b and bottom > t:
+            free[max(top-t, 0):bottom-t, max(left-l, 0):right-l] = False
+    return free
+
+
+def manual_pixels(region, bounds, pixels, regions):
+    # The existing automatic area already accounts for the source ink being erased.
+    l, t, r, b = bounds
+    left, top, right, bottom = placement_limits(region)
+    if left <= l and top <= t and right >= r and bottom >= b:
+        return None
+    free = _blank_pixels(region, bounds, pixels, _source_paper(region), regions)
+    if left < r and right > l and top < b and bottom > t:
+        free[max(top-t, 0):bottom-t, max(left-l, 0):right-l] = True
+    return free
+
+
+def overflow_room(region, box, pixels, paper, regions):
+    """Extra width or whole rows on contiguous paper, only after ordinary layout failed."""
+    x, y, right, bottom = box
+    width = right - x
+    if (region.get("kind") != "fixed" or region["placement"]["align"] != "left"
+            or "slot_width" in region or "center_layout" in region):
+        return width, 0
+    _, _, edge, floor = manual_placement_limits(region, pixels.shape[::-1])
+    neighbours = [r for r, _ in regions
+                  if r is not region and r.get("frame") == region.get("frame")]
+    peers = [r for r in neighbours if r["y"] < bottom and r["y"] + r["height"] > y]
+    if region.get("preserve_right_margin"):
+        # Only a last column followed by clean paper and a frame edge qualifies.
+        # A partial vertical obstruction may be a price, icon or cursor.
+        if right >= edge or not peers or any(r["x"] + r["width"] > x for r in peers):
+            return width, 0
+        free = _blank_pixels(region, (right, y, edge, bottom), pixels, paper, regions)
+        inside = free[1:-1] if len(free) >= 4 else free
+        stops = np.flatnonzero(~inside.all(axis=0))
+        if stops.size and inside[:, stops[0]].any():
+            return width, 0
+        stops = np.flatnonzero(~free.all(axis=0))
+        return width + (int(stops[0]) if stops.size else edge - right), 0
+
+    # A solitary title or button does not establish a paragraph.
+    pitch = region.get("row_pitch", 16)
+    if peers or (len(region["advances"]) == 1 and not any(
+        r["x"] == x and r["y"] + len(r["advances"]) * pitch == y for r in neighbours
+    )):
+        return width, 0
+    start = max(bottom, placement_limits(region)[3])
+    if floor - bottom < pitch or start >= floor:
+        return width, 0
+    free = _blank_pixels(region, (x, start, right, floor), pixels, paper, regions)
+    stops = np.flatnonzero(~free.all(axis=1))
+    if stops.size:
+        first = int(stops[0])
+        floor = start + first
+        # Leave a separator before another run of text on a scrolling sheet.
+        if free[first].any() or any(r["y"] == floor for r in neighbours):
+            floor -= pitch
+    return width, max(0, (floor - bottom) // pitch)
 
 
 def checked_placement(region, setting, image_size):
@@ -485,7 +441,7 @@ def _single_picture_type(image, r, scale):
     a = np.asarray(image)[::scale, ::scale]
     h, w = a.shape[:2]
     x, y = r["x"], r["y"]
-    if r.get("placement", {}).get("align") == "center" and h > 32 and x * 2 + r["width"] == w:
+    if r["placement"]["align"] == "center" and h > 32 and x * 2 + r["width"] == w:
         if all(np.all(strip == a[0, 0]) for strip in (a[:y], a[y+r["height"]:], a[:, :x], a[:, w-x:])):
             return "dialogue"
     if (

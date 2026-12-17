@@ -37,11 +37,11 @@ def source_bytes(data, name, *, checked=False):
     record = data.library.records[name]
     expected = record.get("source") if original.is_file() or record.get("issue") != "decode" else None
     if checked and expected and expected != picture.picture_fingerprint(content):
-        raise ValueError("原件与扫描记录不一致")
+        raise ValueError("图片与扫描时不一致")
     return content
 
 
-def preflight(data, restore, stop):
+def preflight(data, restore, stop, *, on_overflow=None):
     """Inspect released script blocks, never unreleased drafts or the preview cache."""
     from core.tasks.picture_translation import _picture_blocks
 
@@ -56,7 +56,7 @@ def preflight(data, restore, stop):
                     texts[key].append(value)
     outcomes = {}
     picture.stage_pictures(data.scripts, texts, None, data.encoding, data.language,
-                           import_pictures=not restore, storage=data.storage, rendered=data.rendered,
+                           import_pictures=not restore, storage=data.storage, rendered=data.rendered, on_overflow=on_overflow,
                            file_names=data.file_names, library=data.library, outcomes=outcomes, stop=stop)
     return outcomes
 
@@ -69,67 +69,31 @@ def status(data, name, issues):
     if record.get("issue"):
         return record["issue"]
     guard = data.library.guard(name)
-    if record.get("suggested"):
-        return "suggested"
     if guard == "partial":
         return "reading" if any(c.get("reason") == "reading" for c in record["candidates"]) else "partial"
     if guard == "replaced":
         return guard
-    if name in issues or record.get("result", [""])[0] == "skip":
+    result = record.get("result", [""])[0]
+    if result == "mixed":
+        return result
+    if name in issues or result == "skip":
         return "error"
     keys = data.grouped.get(name, ())
-    if data.unconfirmed.get(name):
-        return "reading"
     if keys:
-        return "translated" if all(data.values[k] != data.assets[k]["text"] for k in keys) else "fields"
-    if record.get("unscanned"):
-        return "unscanned"
+        return "translated" if all(data.values[k] != data.headers[k]["text"] for k in keys) else "fields"
     return "hint" if record.get("candidates") else "empty"
 
 
-def scanner(data, stop=None):
+def scanner(data):
     """Only explicit scan or structural edits need the game's current event index."""
-    if not hasattr(data, "_scanner") or stop is not None:
+    if not hasattr(data, "_scanner"):
         encoding = easyrpg.resolve_game_encoding(str(data.game), data.project.encoding)
-        scan = picture._ProjectScan(data.game, None, encoding, data.originals, False, data.file_names,
-                                    data.project.source_language, stop, None, None, preview=True)
+        scan = picture._ProjectScan(data.game, None, encoding, data.originals, data.file_names,
+                                    data.project.source_language, None, None, None, preview=True)
         scan.maps = []
         scan.load_references(None, scan.maps)
-        if stop is not None:
-            return scan
         data._scanner = scan
     return data._scanner
-
-
-def inventory(data, stop):
-    """Populate a legacy library without publishing any new fields or replacing old work."""
-    scan = scanner(data, stop)
-    scan.scan()
-    if stop.is_set():
-        return
-    proposed = defaultdict(dict)
-    for key, region in scan.assets.items():
-        proposed[region["file"]][key] = region
-    records = data.library.records.copy()
-    for name, info in scan.inventory.items():
-        if not records.get(name, {}).get("unscanned"):
-            continue
-        entries = proposed[name]
-        scan.filter_cells(name, entries)
-        previous = set(data.grouped.get(name, ()))
-        if previous - entries.keys():
-            info["suggested"] = True
-        for key, region in entries.items():
-            if key not in previous:
-                info["suggested"] = True
-                info.setdefault("candidates", []).append(
-                    {"box": selection.bounds(region), "text": selection.reading(region),
-                     "reason": "suggested", "frame": region.get("frame")})
-        records[name] = info
-    if not stop.is_set():
-        with exclusive_work(data.project.game, data.project.works_dir):
-            _save_project_changes({data.storage / "inventory.json": _json(records)})
-        data.library.records = records
 
 
 def decide(data, names, choice):
@@ -141,7 +105,7 @@ def decide(data, names, choice):
             record = library.records[name]
             old = decisions.get(name, {})
             if choice and library.choice(name) == "changed":
-                raise ValueError("原件或帧已变动，请重新核对")
+                raise ValueError("图片或分帧方式已变，请重新核对")
             if choice == "use-source":
                 decisions[name] = old.copy()
                 decisions[name].pop("awaiting", None)
@@ -160,7 +124,8 @@ class SourceEdit:
         self.decision = data.library.decisions.get(name, {})
         self.original = source_bytes(data, name, checked=True)
         self.image = picture.load_image(self.original)
-        self.before = {k: r for k, r in data.assets.items() if r["file"] == name}
+        headers = getattr(data.assets, "headers", data.assets)
+        self.before = {k: data.assets[k] for k, r in headers.items() if r["file"] == name}
         self.entries = self.before.copy()
         self.atlases = list(data.atlases)
         self.rescan = False
@@ -190,7 +155,7 @@ class SourceEdit:
                     self.atlases.append(table)
                 r["atlas"] = index
             key = reusable.get(field_identity(r))
-            if not key or key in entries or self.before[key].get("cell_review") != r.get("cell_review"):
+            if not key or key in entries:
                 key = f"{picture_blocks.resource_id(self.name)}_{self.next}"
                 self.next += 1
             r["picture_id"] = key
@@ -201,7 +166,6 @@ class SourceEdit:
         automatic = record is not None
         if not automatic:
             record = self.record.copy()
-            record.pop("suggested", None)
             remaining = [c for c in record.get("candidates", ()) if not any(
                 selection.overlaps(c["box"], selection.bounds(r)) for r in rows
             )]
@@ -219,7 +183,7 @@ class SourceEdit:
 
     def protect(self, box):
         if any(selection.overlaps(box, selection.bounds(r)) for r in self.entries.values()):
-            raise ValueError("保护区与原文字格重叠")
+            raise ValueError("保护区与原文重叠")
         record = self.record.copy()
         record["candidates"] = [c for c in record.get("candidates", ()) if not (
             box[0] <= c["box"][0] and box[1] <= c["box"][1] and box[2] >= c["box"][2] and box[3] >= c["box"][3])]
@@ -229,8 +193,6 @@ class SourceEdit:
 
     def select(self, box, *, replace=(), split=None, value=None):
         scan = scanner(self.data)
-        if self.record.get("unscanned"):
-            self.record = self._scan(scan)
         rows = selection.prove_selection(self.image, self.record, box, scan.tables, split=split,
                                          value=value, protected=self.protected)
         if replace:
@@ -261,28 +223,20 @@ class SourceEdit:
             row, = selection.prove_selection(self.image, self.record, box, tables, protected=self.protected)
             self._replace([], [selection.correct(row, value)], tables=tables)
             return
-        r = selection.correct(self.entries[key], value).copy()
-        if r.pop("cell_review", False):
-            r["cell_confirmed"] = True
-            r.pop("cell_anchor", None)
-        self._replace([key], [r])
+        self._replace([key], [selection.correct(self.entries[key], value)])
 
     def remove(self, keys):
         self._replace(keys, [])
 
-    def _scan(self, scan):
+    def suggest(self):
+        scan = scanner(self.data)
         scan.assets.clear()
         scan.pending.clear()
         scan.scan_file(self.name, scan.files[self.name], None)
         scan.filter_cells(self.name, scan.assets)
         record = scan.inventory[self.name]
         if record.get("issue"):
-            raise ValueError("素材用途或原图无法确认")
-        return record
-
-    def suggest(self):
-        scan = scanner(self.data)
-        record = self._scan(scan)
+            raise ValueError("无法确认图片内容或分帧方式")
         self._replace(self.entries, scan.assets.values(), tables=scan.tables, record=record)
 
     def cleared(self):
@@ -303,10 +257,10 @@ class SourceEdit:
     def _validate(self):
         data = self.data
         if not data.project.readable:
-            raise ValueError("请先制作 JSON")
+            raise ValueError("请先制作JSON")
         if source_bytes(data, self.name, checked=True) != self.original:
             raise ValueError("原图已经变化")
-        if self.record.get("issue") or self.record.get("unscanned"):
+        if self.record.get("issue"):
             raise ValueError("请先核对原图与帧")
         entries = deepcopy(self.entries)
         for r in entries.values():
@@ -327,7 +281,7 @@ class SourceEdit:
             check = picture.render_asset(self.image, [(r, r["text"]) for r in entries.values()], self.atlases, {},
                                          redraw_source=True, _as_image=True)
             if check.convert("RGBA").tobytes() != self.image.convert("RGBA").tobytes():
-                raise ValueError("按原文回绘与原图不一致")
+                raise ValueError("重新绘制的原文与原图不一致")
         return entries
 
     def save(self):
@@ -399,7 +353,7 @@ class SourceEdit:
         catalog = data.project.source.copy()
         for name in retired:
             catalog[name] = {k: r for k, r in catalog[name].items() if r.get("picture_id") not in self.retired}
-        new = {k for k in self.added if not self.entries[k].get("cell_review")}
+        new = self.added
         if new or retired:
             package = stage / "StringScripts" / "PictureText"
             package.mkdir(parents=True)
@@ -428,6 +382,7 @@ class SourceEdit:
         records = data.library.records.copy()
         records[name] = self.record.copy()
         records[name].pop("result", None)
+        records[name].pop("writeback", None)
         decisions = data.library.decisions.copy()
         drafts = dict(self.decision.get("drafts", {}))
         for key in self.retired:

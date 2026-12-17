@@ -1,22 +1,100 @@
 """EasyRPG Kai message advances, in native 320x240 pixels."""
 import re
 import subprocess
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
+from threading import Lock, Thread, Timer
 
 from core.utils import file_system
 from core.utils.text_processing import apply_gbk_compatibility
 
 
-def _query(encoding, game_path, request, *options):
+def _command(encoding, game_path):
     worker_root = file_system._picture_worker_resource_root
     root = Path(worker_root) if worker_root else Path(__file__).resolve().parents[2]
     player = root / "modules" / "EasyRPG" / "Player.exe"
-    command = [str(player), "--measure-widths", encoding, "--project-path", str(Path(game_path).resolve())]
+    return [str(player), "--measure-widths", encoding, "--project-path", str(Path(game_path).resolve())]
+
+
+def _query(encoding, game_path, request, *options):
     return subprocess.run(
-        [*command, *options], input=request, capture_output=True, text=True, encoding="utf-8",
+        [*_command(encoding, game_path), *options], input=request, capture_output=True, text=True, encoding="utf-8",
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
     ).stdout
+
+
+class GlyphStream:
+    """One default-slot Player process per open picture editor."""
+
+    def __init__(self, encoding, game_path, language):
+        self.encoding = str(encoding)
+        self.command = [*_command(self.encoding, game_path), "--glyph-masks", "stream"]
+        if language:
+            self.command.extend(("--font-language", language))
+        self.lock = Lock()
+        self.process = None
+        self.closed = self.unsupported = False
+
+    def _start(self):
+        self.process = p = subprocess.Popen(
+            self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        # A Player predating glyph export may wait for EOF instead of sending a banner.
+        timeout = Timer(5, p.kill)
+        timeout.start()
+        try:
+            banner = p.stdout.readline().rstrip()
+        finally:
+            timeout.cancel()
+        if banner not in (f"KAI-GLYPH-STREAM-1 {self.encoding} 0", f"KAI-GLYPH-STREAM-1 {self.encoding} 1"):
+            self.unsupported = True
+            raise ValueError("Player does not support glyph streaming")
+
+    def request(self, size, codes):
+        with self.lock:
+            if self.closed:
+                raise OSError("Picture editor closed")
+            if self.unsupported:
+                return None
+            try:
+                if self.process is None:
+                    self._start()
+                p = self.process
+                p.stdin.write(f"{size} {codes}\n")
+                p.stdin.flush()
+                lines = []
+                for line in p.stdout:
+                    if line == "\n":
+                        return "".join(lines)
+                    lines.append(line)
+            except (OSError, ValueError):
+                pass
+            self._discard()
+            return None  # Retry a broken or unsupported stream with the one-shot command.
+
+    def _discard(self):
+        p, self.process = self.process, None
+        if p is not None:
+            with p:
+                # Windows may report EINVAL while flushing a broken pipe.
+                with suppress(OSError):
+                    p.stdin.close()
+                try:
+                    p.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+
+    def close(self):
+        self.closed = True
+
+        def finish():
+            with self.lock:
+                self._discard()
+
+        if self.process is not None or self.lock.locked():
+            Thread(target=finish, daemon=True).start()
 
 
 def query_widths(encoding: str, characters: set[str], game_path: Path, font_language=None) -> str:
@@ -28,7 +106,7 @@ def query_widths(encoding: str, characters: set[str], game_path: Path, font_lang
     return table
 
 
-def query_glyphs(encoding, characters, game_path, *, slot="default", font_language=None, size=12):
+def query_glyphs(encoding, characters, game_path, *, slot="default", font_language=None, size=12, stream=None):
     """Fetch advances, bearings and monochrome bitmaps from the active Kai font."""
     codes = {ord(ch) for ch in characters} | {0x10FFFF}
     options = ["--glyph-masks", str(slot)]
@@ -37,7 +115,8 @@ def query_glyphs(encoding, characters, game_path, *, slot="default", font_langua
     if font_language:
         options.extend(("--font-language", font_language))
     request = " ".join(map(str, sorted(codes)))
-    header, *rows = _query(str(encoding), game_path, request, *options).splitlines()
+    table = stream.request(size, request) if stream and slot == "default" else None
+    header, *rows = (table or _query(str(encoding), game_path, request, *options)).splitlines()
     expected = (f"KAI-GLYPHS-1 {encoding} {s}" if size == 12 else f"KAI-GLYPHS-2 {encoding} {s} {size}" for s in (0, 1))
     if header not in expected:
         raise ValueError("Invalid EasyRPG Kai glyph table")

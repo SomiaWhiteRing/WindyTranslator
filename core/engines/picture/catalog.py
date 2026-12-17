@@ -2,12 +2,28 @@
 
 import json
 
-from .layout import _validate_resource_name, graphic_files
+
+BLOCK_REASONS = {
+    "missing-reference": "脚本缺少图片文字", "partial": "可能漏字", "replaced": "有新文字未翻译",
+    "conflict": "同一处有不同译文", "changed": "图片已变更", "no-original": "缺少原图备份",
+    "source-missing": "文件缺失", "source-modified": "外部修改",
+}
+
+
+def field_result(entry, text, fit, placement, draft):
+    """None means untested, an empty list means written, otherwise [line, column, reason]."""
+    if entry and entry[:3] == [text, fit, placement]:
+        return entry[3]
+    if (draft.get("status") == "layout" and draft["text"] == text and not fit
+            and draft.get("layout_placement") == placement):
+        return [0, 0, draft["failure_context"]]
 
 
 def read_records(path):
     if not path.is_file():
         return {}
+    from .layout import _validate_resource_name
+
     records = json.loads(path.read_text("utf-8"))
     for filename in records:
         _validate_resource_name(filename)
@@ -36,8 +52,6 @@ def blocked(record, decision, translated):
         return choice
     if record.get("issue"):
         return record["issue"]
-    if record.get("suggested"):
-        return "suggested"
     if any(c.get("blocking") for c in record.get("candidates", ())):
         return "partial"
     if any(k not in translated for k in decision.get("awaiting", ())):
@@ -49,14 +63,6 @@ class Library:
         self.folder = storage
         self.records = read_records(storage / "inventory.json")
         self.decisions = read_records(storage / "decisions.json")
-
-    def include_files(self, game, names, managed):
-        if not (self.folder / "inventory.json").is_file():
-            stable = {actual: old for old, actual in names.items()}
-            for name, _ in graphic_files(game):
-                self.records[stable.get(name, name)] = {"unscanned": True}
-        for name in managed:
-            self.records.setdefault(name, {"unscanned": True})
 
     def choice(self, name):
         return action(self.records.get(name, {}), self.decisions.get(name, {}))
@@ -72,6 +78,6 @@ class Library:
         for name, info in self.records.items():
             reason = self.guard(name)
             if reason not in ("keep", "ignore", "runtime", "single-cell") and (
-                    reason or info.get("result", [""])[0] == "skip"):
+                    reason or info.get("result", [""])[0] in ("skip", "mixed")):
                 remaining.add(name)
         return remaining

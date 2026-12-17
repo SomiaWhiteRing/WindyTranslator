@@ -7,18 +7,25 @@ import tempfile
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from itertools import chain
+from copy import copy
+from functools import cached_property
 from pathlib import Path
 from subprocess import SubprocessError
-from threading import Lock
 
 from core.tasks.picture_preview_cache import PicturePreviewCache
 from core.engines import picture_blocks
 from core.engines import rm_picture_text as picture
-from core.engines.picture.catalog import Library
-from core.tasks.json_release import _extract_marker_type, _is_multiline_block_marker
+from core.engines.picture.catalog import field_result
+from core.tasks.picture_session import PictureSession, picture_groups, picture_references, stamp
+from core.engines.picture.layout import image_size
+from core.tasks.json_release import MULTILINE_BLOCK_MARKERS, _extract_marker_type, _is_multiline_block_marker
+from core.tasks.native_progress import IndexedMapping, native
 from core.tasks.translate import _reuse_translation_result
 from core.utils.task_control import exclusive_work
+
+
+def preview_error(exc):
+    return getattr(exc, "strerror", None) or str(exc)
 
 
 def _picture_blocks(lines):
@@ -42,22 +49,18 @@ def _picture_blocks(lines):
 
 
 class PictureTranslations:
-    def __init__(self, project, encoding, language, *, only=None):
+    def __init__(self, project, encoding, language, *, only=None, initial=None):
         self.project = project
         self.game = Path(project.game)
         self.scripts = self.game / "StringScripts"
         self.folder = self.scripts / "PictureText"
         self.storage = picture.picture_storage(self.game, project.works_dir)
         self.originals = self.storage / "original"
-        self.rendered = picture.load_rendered_pictures(self.storage)
-        self.file_names = picture.load_picture_filenames(self.storage)
-        self.assets, self.atlases = picture.load_layout(self.folder) if (self.folder / "layout.json").is_file() else ({}, [])
-        if only is not None:
-            self.assets = {k: r for k, r in self.assets.items() if r["file"] in only}
-        self.library = Library(self.storage)
-        if only is None:
-            self.library.include_files(self.game, self.file_names,
-                                       {r["file"] for r in self.assets.values()} | self.rendered.keys())
+        self.session = getattr(project, "picture_session", None) or PictureSession()
+        self.file_names = self.session.read(self.storage / "filenames.json",
+                                            lambda: picture.load_picture_filenames(self.storage))
+        self.assets, self.atlases = self.session.layout(self.folder)
+        self.library = self.session.library(self.storage)
         self.placements = picture.load_placements(self.folder)
         self.encoding, self.language = str(encoding), language
         self.settings = picture_blocks.editor_settings(self.folder)
@@ -69,112 +72,147 @@ class PictureTranslations:
             and Path(selected).suffix.lower() == ".json"
         ):
             self.output = self.output.with_name(selected)
-        results = (
-            json.loads(self.output.read_text(encoding="utf-8-sig"))
-            if not (self.settings.get("released") and "fit_width" in self.settings) and self.output.is_file()
-            else {}
-        )
-        self.grouped = defaultdict(list)
-        self.refs = defaultdict(list)
+        results = {}
+        if not (self.settings.get("released") and "fit_width" in self.settings):
+            version = stamp(self.output)
+            if version is not None:
+                if self.output == project.output and version == getattr(project, "output_stamp", None):
+                    results = project.results
+                else:
+                    results = json.loads(self.output.read_text(encoding="utf-8-sig"))
+
+        refs = getattr(project, "picture_refs", None)
+        if refs is None:
+            refs = picture_references(project.source)
+        if self.assets is getattr(project, "picture_assets", None):
+            groups = project.picture_groups
+        else:
+            groups = picture_groups(self.assets, refs, project.readable)
+        self.headers = getattr(self.assets, "headers", self.assets)
+        if only is not None:
+            groups = {name: keys for name, keys in groups.items() if name in only}
+            self.assets = {k: self.assets[k] for k, r in self.headers.items() if r["file"] in only}
+
+        self.remaining = None
+        if initial and project.readable and len(groups) > 1:
+            focus, subtype = initial
+            name = self.assets[focus]["file"] if focus in self.assets and focus in refs else focus
+            if name not in groups:
+                name = next((n for n, keys in groups.items() if subtype not in picture_blocks.PICTURE_TYPES
+                             or self.headers[keys[0]]["picture_type"] == subtype), None)
+            if name is not None:
+                self.remaining = groups, refs, results
+                groups = {name: groups[name]}
+        first = next(iter(groups)) if self.remaining else None
+        self.cache = PicturePreviewCache(self.output.parent, self.game, self.folder, self.storage,
+                                         self.encoding, language, file_names=self.file_names, first=first)
+        self.glyphs, self.missing, self.glyph_lock = self.session.glyphs(self.cache.environment)
+        self.stream = None
+        self.project_catalog = getattr(project, "catalog", None)
+        self._load(groups, refs, results)
+
+    @cached_property
+    def rendered(self):
+        return self.session.read(self.storage / "rendered.json", lambda: picture.load_rendered_pictures(self.storage))
+
+    def load_remaining(self):
+        # The worker owns its dictionaries. Tk keeps the first editor and its drafts.
+        groups, refs, results = self.remaining
+        self.cache.load_remaining(next(iter(self.grouped)))
+        other = copy(self)
+        other.remaining = None
+        other._load({n: keys for n, keys in groups.items() if n not in self.grouped}, refs, results)
+        return other
+
+    def merge_remaining(self, other):
+        self.grouped = self.remaining[0]
+        self.remaining = None
+        self.values.update(other.values)
+        if self.project_catalog:
+            self.refs = IndexedMapping(self.values, self.project_catalog.references, 256)
+        else:
+            self.refs.update(other.refs)
+        self.live.update(other.live)
+        self.fit.update(other.fit)
+        self.conflicts.update(other.conflicts)
+        self.known_problems.update(other.known_problems)
+
+    def _script_blocks(self, path):
+        def parse():
+            if native:
+                return native.script_blocks(path, MULTILINE_BLOCK_MARKERS)
+            with path.open(encoding="utf-8-sig", errors="replace") as script:
+                return [(key, text) for _, _, key, text in _picture_blocks(script.readlines())]
+
+        return self.session.read(path, parse)
+
+    def _load(self, groups, refs, results):
+        self.grouped = groups
+        identifiers = [k for keys in groups.values() for k in keys if k in refs]
+        if self.project_catalog:
+            self.refs = IndexedMapping(identifiers, self.project_catalog.references, 256)
+            script_names = self.project_catalog.scripts(identifiers)
+        else:
+            self.refs = defaultdict(list, ((k, refs[k]) for k in identifiers))
+            script_names = dict.fromkeys(name for pairs in self.refs.values() for name, _ in pairs)
         self.values, self.fit, self.conflicts = {}, {}, {}
-        live = defaultdict(set)
-        owners = {}
+        self.search_terms = {}
+        self.known_problems = {}
         scripts = []
-        for name, rows in project.source.items():
-            picture_keys = [
-                (key, row)
-                for key, row in rows.items()
-                if row.get("picture_id") in self.assets
-            ]
-            if not picture_keys:
-                continue
+        for name in script_names:
             path = Path(name)
-            if (
-                path.is_absolute()
-                or path.drive
-                or ".." in path.parts
-                or path.suffix.lower() != ".txt"
-            ):
+            if path.is_absolute() or path.drive or ".." in path.parts or path.suffix.lower() != ".txt":
                 raise ValueError(f"无效的图片文字脚本路径：{name}")
-            for key, row in picture_keys:
-                pair = name, key
-                identifier = row["picture_id"]
-                self.refs[identifier].append(pair)
-                if not row.get("picture_ref"):
-                    owners.setdefault(identifier, pair)
             scripts.append(self.scripts / path)
 
-        def read_lines(path):
-            with path.open(encoding="utf-8-sig", errors="replace") as script:
-                return script.readlines()
-
-        # Overlap cold file opens; parse on one thread in the same order as before.
+        live = defaultdict(set)
         with (ThreadPoolExecutor(max_workers=8) if len(scripts) >= 32 else nullcontext()) as readers:
-            files = (
-                chain.from_iterable(readers.map(read_lines, scripts[i:i + 32]) for i in range(0, len(scripts), 32))
-                if readers else map(read_lines, scripts)
-            )
-            for lines in files:
-                for _, _, identifier, text in _picture_blocks(lines):
-                    if identifier in self.assets and text != self.assets[identifier]["text"]:
+            files = readers.map(self._script_blocks, scripts) if readers else map(self._script_blocks, scripts)
+            for blocks in files:
+                for identifier, text in blocks:
+                    if identifier in self.refs and text != self.headers[identifier]["text"]:
                         live[identifier].add(text)
+        self.live = {k: min(values) for k, values in live.items()}
         released = self.settings.get("released")
-        self.live = {k: min(values) for k, values in live.items() if values}
-        self.search_terms = {}
-        self.unconfirmed = defaultdict(list)
-        for key, region in self.assets.items():
-            if not project.readable:
-                self.grouped[region["file"]].append(key)
-                self.values[key] = region["text"]
-                self.fit[region["file"]] = False
-                self.search_terms[key] = self.text_search_terms(region["text"])
+        fitted = set(self.settings["fit_width"]) if "fit_width" in self.settings else None
+        for filename, keys in groups.items():
+            if not self.project.readable:
+                self.values.update((key, self.headers[key]["text"]) for key in keys)
+                self.fit[filename] = False
                 continue
-            if region.get("cell_review"):
-                self.unconfirmed[region["file"]].append(key)
-                self.search_terms[key] = self.text_search_terms(region["text"])
-                continue
-            if key not in self.refs:
-                continue
-            filename = region["file"]
-            self.grouped[filename].append(key)
-            refs = self.refs[key]
-            owner = owners.get(key, refs[0])
-            if owner != refs[0]:
-                refs.remove(owner)
-                refs.insert(0, owner)
-            result = results.get(owner[0], {}).get(owner[1], {})
-            value = None if released else result.get("text")
-            live_values = live.get(key, ())
-            self.values[key] = value = min(live_values, default=region["text"] if value is None else value)
-            self.search_terms[key] = self.search_pair(region["text"], value)
-            if len(live_values) > 1:
-                self.conflicts[key] = "同一图片在多个引用处的译文不一致，请统一译文。"
-            self.fit[filename] = region["kind"] == "banner" and (
-                filename in self.settings["fit_width"]
-                if "fit_width" in self.settings
-                else result.get("picture_fit_width") is True
-            )
-        self.glyphs = {}
-        self.glyph_lock = Lock()
-        self.missing = set()
-        self.cached_review = {}
-        self.cache = PicturePreviewCache(self.output.parent, self.game, self.folder, self.storage, self.encoding, language)
-        self.known_problems = {}
-        imported = self.folder / "import-issues.json"
-        if imported.is_file():
-            report = json.loads(imported.read_text("utf8"))
-            if report["environment"] == self.cache.environment.hex():
-                for name, (stamp, issues) in report["files"].items():
-                    if name in self.grouped and self.signature(name).hex() == stamp:
-                        for key, line, col, reason in issues:
-                            self.known_problems.setdefault(key, []).append((line, col, reason))
-        for name, (signature, issues) in self.cache.index.items():
-            imported_issue = name in self.grouped and any(k in self.known_problems for k in self.grouped[name])
-            if (issues or imported_issue) and name in self.grouped and self.signature(name) == signature:
-                for key in self.grouped[name]:
-                    self.known_problems.pop(key, None)
-                for key, line, col, reason in issues:
-                    self.known_problems.setdefault(key, []).append((line, col, reason))
+            for key in keys:
+                region = self.headers[key]
+                if self.project_catalog and self.output == self.project.output and (not results or results is self.project.results):
+                    draft = self.project.picture_results[key]
+                    result = draft if results else {}
+                else:
+                    name, entry = self.refs[key][0]
+                    result = results.get(name, {}).get(entry, {})
+                    draft = self.project.results.get(name, {}).get(entry, {}) if self.output == self.project.output else result
+                value = None if released else result.get("text")
+                self.values[key] = value = self.live.get(key, region["text"] if value is None else value)
+                if len(live.get(key, ())) > 1:
+                    self.conflicts[key] = "同一图片在多个引用处的译文不一致，请统一译文。"
+                self.fit[filename] = region["kind"] == "banner" and (
+                    filename in fitted if fitted is not None else result.get("picture_fit_width") is True
+                )
+                writeback = self.library.records.get(filename, {}).get("writeback", {}).get(key)
+                problem = field_result(writeback, value, self.fit[filename], self.placements.get(key), draft)
+                if problem:
+                    self.known_problems[key] = [tuple(problem)]
+            cached = self.cache.index.get(filename)
+            if cached and (cached[1] or any(k in self.known_problems for k in keys)):
+                signature, issues = cached
+                if self.signature(filename) == signature:
+                    for key in keys:
+                        self.known_problems.pop(key, None)
+                    for key, line, col, reason in issues:
+                        self.known_problems.setdefault(key, []).append((line, col, reason))
+
+    def search_text(self, key):
+        if key not in self.search_terms:
+            self.search_terms[key] = self.search_pair(self.headers[key]["text"], self.values[key])
+        return self.search_terms[key]
 
     @staticmethod
     def text_search_terms(text):
@@ -197,51 +235,16 @@ class PictureTranslations:
     def signature(self, name):
         return self.cache.signature(name, *self.inputs(name))
 
-    def cached_preview(self, name, texts, fit, placements):
-        if name not in self.cache.index:
-            return None
-        hit = self.cache.get(name, self.cache.signature(name, texts, fit, placements))
-        if hit is None:
-            return None
-        original, preview, issues, geometry = hit
-        for key, (derived, review) in geometry.items():
-            self.assets[key].update(derived)
-            self.cached_review[key] = texts[key], review
-        return original, preview, issues
-
-    def needs_review(self, key, text, placements):
-        r = self.assets[key]
-        if key in placements or not r.get("uncertain") or text == r["text"]:
-            return False
-        if key in self.cached_review and self.cached_review[key][0] == text:
-            return self.cached_review[key][1]
-        try:
-            widths = [
-                sum(self.glyphs[picture.glyph_key(r, ch)][0] for ch, _ in line)
-                for line in picture._styled_lines(text)
-            ]
-        except (KeyError, ValueError):
-            return False
-        l, _, right, _ = picture.default_placement(r)["bounds"]
-        return widths != [sum(row) for row in r["advances"]] and any(
-            0 < width < right - l for width in widths
-        )
-
-    def thumbnail(self, filename, size):
-        source = picture.load_image((self.originals / filename).read_bytes())
-        source.thumbnail(size)
-        return source.convert("RGBA")
-
     def preview(self, filename, texts, fit, placements=None, *, nearby=(), stop_event=None):
         """Returns the original and preview images plus (region, line, column, reason)."""
         if stop_event is not None and stop_event.is_set():
             return None
         placements = self.placements if placements is None else placements
         placements = {k: placements[k] for k in texts if k in placements}
-        cached = self.cached_preview(filename, texts, fit, placements)
+        signature = self.cache.signature(filename, texts, fit, placements) if self.cache.enabled else None
+        cached = self.cache.get(filename, signature)
         if cached is not None:
             return cached
-        signature = self.cache.signature(filename, texts, fit, placements) if self.cache.enabled else None
         source = (self.originals / filename).read_bytes()
         raster = picture.load_image(source)
         original = raster.convert("RGBA")
@@ -249,85 +252,22 @@ class PictureTranslations:
             return None
         if not fit and not placements and all(value == self.assets[key]["text"] for key, value in texts.items()):
             return original, original, []
-        errors = []
-        chars = set()
-        for key, text in texts.items():
-            try:
-                chars.update(picture.render_characters([(self.assets[key], text)]))
-            except ValueError as exc:
-                for i, line in enumerate(text.split("\n"), 1):
-                    try:
-                        picture._styled_lines(line)
-                    except ValueError:
-                        errors.append((key, i, 0, str(exc)))
+        regions = [(self.assets[key], value) for key, value in texts.items()]
         try:
-            self.prepare_glyphs(chars, nearby, stop_event)
+            self.prepare_glyphs(picture.render_characters(regions), nearby, stop_event)
+            if stop_event is not None and stop_event.is_set():
+                return None
+            picture.check_picture_base(self.game, filename, source, self.rendered, self.file_names)
+            protected = self.library.decisions.get(filename, {}).get("protected", ())
+            preview, failures = picture.draw_file(raster, regions, self.atlases, self.glyphs, fit, placements, protected)
         except (ValueError, OSError, SubprocessError) as exc:
-            return original, None, [(key, 0, 0, str(exc)) for key in texts]
-        if stop_event is not None and stop_event.is_set():
-            return None
-        for key, text in texts.items():
-            if chars & self.missing and text != self.assets[key]["text"]:
-                for i, line in enumerate(text.split("\n"), 1):
-                    missing = {ch for ch in line if picture.glyph_key(self.assets[key], ch) in self.missing}
-                    if missing:
-                        errors.append(
-                            (key, i, 0, "目标字体缺少字符：" + "".join(sorted(missing)))
-                        )
-        invalid = {key for key, _, _, _ in errors}
-        regions = [
-            (self.assets[key], self.assets[key]["text"] if key in invalid else value)
-            for key, value in texts.items()
-        ]
-        issues = []
-        try:
-            changed = any(
-                region["text"] != value or region["picture_id"] in placements
-                for region, value in regions
-            )
-            if changed:
-                picture.check_picture_base(self.game, filename, source, self.rendered, self.file_names)
-            rendered = (
-                picture.render_asset(
-                    raster,
-                    regions,
-                    self.atlases,
-                    self.glyphs,
-                    fit_width=fit,
-                    problems=issues,
-                    redraw_source=True,
-                    placements=placements,
-                    _as_image=True,
-                )
-                if fit or changed
-                else None
-            )
-            if rendered is not None and (protected := self.library.decisions.get(filename, {}).get("protected")):
-                picture.check_protected(original, rendered, protected, regions[0][0])
-        except (ValueError, OSError) as exc:
-            return (
-                original,
-                None,
-                [
-                    *errors,
-                    *[(key, 0, 0, str(exc)) for key in texts if key not in invalid],
-                ],
-            )
-        for region, line, column, reason in issues:
-            errors.append((region["picture_id"], line, column, reason))
-        if invalid == set(texts):
-            preview = None
-        else:
-            preview = rendered if rendered is not None else original
-        if stop_event is not None and stop_event.is_set():
-            return None
+            message = preview_error(exc)
+            return original, None, [(key, 0, 0, message) for key in texts]
+        errors = [(error.picture_id, error.line, error.column, str(error)) for error in failures]
+        if preview is not None:
+            preview = preview.convert("RGBA")
         if signature is not None and (texts, fit, placements) == self.inputs(filename):
-            geometry = {
-                k: ({field: self.assets[k][field] for field in ("text_space", "center_layout", "margin_obstacles")
-                     if field in self.assets[k]}, self.needs_review(k, value, placements))
-                for k, value in texts.items()
-            }
-            self.cache.put(filename, signature, original, preview, errors, geometry)
+            self.cache.put(filename, signature, original, preview, errors)
         return original, preview, errors
 
     def prepare_glyphs(self, chars, nearby, stop_event):
@@ -353,14 +293,14 @@ class PictureTranslations:
                 batch = {glyph for glyph in batch if glyph not in self.glyphs and glyph not in self.missing}
                 try:
                     glyphs = picture.query_picture_glyphs(
-                        self.encoding, batch, self.game, font_language=self.language
+                        self.encoding, batch, self.game, font_language=self.language, stream=self.stream
                     )
                 except (ValueError, OSError, SubprocessError):
                     if batch == unknown:
                         raise
                     batch = unknown
                     glyphs = picture.query_picture_glyphs(
-                        self.encoding, batch, self.game, font_language=self.language
+                        self.encoding, batch, self.game, font_language=self.language, stream=self.stream
                     )
                 self.glyphs.update(glyphs)
                 self.missing.update(batch - glyphs.keys())
@@ -401,15 +341,13 @@ class PictureTranslations:
                     row, catalog[name][entry]
                 )
             width_rows_changed = False
-            for key, refs in self.refs.items():
-                filename = self.assets[key]["file"]
-                if filename not in widths:
-                    continue
-                name, entry = refs[0]
-                row = results.get(name, {}).get(entry)
-                if row is not None and row.get("picture_fit_width") != widths[filename]:
-                    row["picture_fit_width"] = widths[filename]
-                    width_rows_changed = True
+            for filename, fit in widths.items():
+                for key in self.grouped[filename]:
+                    name, entry = self.refs[key][0]
+                    row = results.get(name, {}).get(entry)
+                    if row is not None and row.get("picture_fit_width") != fit:
+                        row["picture_fit_width"] = fit
+                        width_rows_changed = True
             settings = dict(
                 self.settings,
                 result_file=self.output.name,
@@ -423,7 +361,7 @@ class PictureTranslations:
                         region = self.assets[key]
                         filename = region["file"]
                         if filename not in sizes:
-                            sizes[filename] = picture._strip_header(self.originals / filename)[0]
+                            sizes[filename] = image_size(self.originals / filename)
                         picture.checked_placement(region, setting, sizes[filename])
                 payload = (
                     json.dumps(placements, ensure_ascii=False, indent=2) + "\n"
@@ -452,12 +390,23 @@ class PictureTranslations:
             if placements is not None:
                 self.placements = placements.copy()
             self.values.update(edits)
+            for key in edits:
+                self.search_terms.pop(key, None)
             self.live.update(edits)
             self.fit.update(widths)
             for key in edits:
                 self.conflicts.pop(key, None)
-            if self.output == self.project.output:
-                self.project.results = results
+            self.project.fit = set(settings["fit_width"])
+            self.project.placements = self.placements
+            if self.output == self.project.output and (edits or width_rows_changed):
+                for key in edits:
+                    self.project.issues.pop(self.refs[key][0], None)
+                self.project.results_saved(results)
+                self.project_catalog = self.project.catalog
+                if self.project_catalog:
+                    self.refs = IndexedMapping(self.values, self.project_catalog.references, 256)
+            elif self.project_catalog:
+                self.project._build_progress()
 
 def _save_project_changes(changes):
     originals, pending, written = {}, {}, []

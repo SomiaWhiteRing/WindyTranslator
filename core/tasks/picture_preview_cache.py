@@ -3,7 +3,6 @@ import hashlib
 import json
 import logging
 import sqlite3
-import struct
 import sys
 import zlib
 from contextlib import closing
@@ -26,11 +25,11 @@ def _stamp(path):
 
 
 class PicturePreviewCache:
-    def __init__(self, project_dir, game, folder, storage, encoding, language):
+    def __init__(self, project_dir, game, folder, storage, encoding, language, *, file_names=None, first=None):
         self.path = project_dir / "picture-previews.sqlite3"
         self.game = game
         self.storage = storage
-        self.file_names = picture.load_picture_filenames(storage)
+        self.file_names = picture.load_picture_filenames(storage) if file_names is None else file_names
         self.environment = self.environment_key(game, folder, encoding, language)
         self.index = {}
         self.enabled = True
@@ -40,12 +39,27 @@ class PicturePreviewCache:
                 db.execute("CREATE TABLE IF NOT EXISTS entries "
                            "(name TEXT PRIMARY KEY, environment BLOB, signature BLOB, issues TEXT)")
                 db.execute("CREATE TABLE IF NOT EXISTS images "
-                           "(name TEXT PRIMARY KEY, preview BLOB, geometry BLOB)")
-                for name, signature, issues in db.execute(
-                    "SELECT name, signature, issues FROM entries WHERE environment=?", (self.environment,)
-                ):
-                    self.index[name] = signature, json.loads(issues)
+                           "(name TEXT PRIMARY KEY, preview BLOB)")
+                sql = "SELECT name, signature, issues FROM entries WHERE environment=?"
+                if first is None:
+                    self._read_index(db, sql, (self.environment,))
+                else:
+                    self._read_index(db, sql + " AND name=?", (self.environment, first))
         except (OSError, sqlite3.Error, ValueError) as exc:
+            self.disable(exc)
+
+    def _read_index(self, db, sql, params):
+        for name, signature, issues in db.execute(sql, params):
+            self.index[name] = signature, json.loads(issues)
+
+    def load_remaining(self, first):
+        if not self.enabled:
+            return
+        try:
+            with closing(sqlite3.connect(self.path)) as db:
+                self._read_index(db, "SELECT name, signature, issues FROM entries WHERE environment=? AND name<>?",
+                                 (self.environment, first))
+        except (sqlite3.Error, ValueError) as exc:
             self.disable(exc)
 
     @staticmethod
@@ -65,17 +79,21 @@ class PicturePreviewCache:
         else:
             dependencies.extend((player, Path(__file__).with_name("picture_translation.py")))
             dependencies.extend(Path(module.__file__) for module in (picture, bitmap, layout, render))
-        return PicturePreviewCache.digest([3, str(game.resolve()), str(encoding), language,
+        return PicturePreviewCache.digest([5, str(game.resolve()), str(encoding), language,
                                            [(str(path), _stamp(path)) for path in dependencies]])
 
     @staticmethod
     def pack(image):
-        rgba = image.convert("RGBA")
-        return struct.pack("<II", *rgba.size) + zlib.compress(rgba.tobytes(), 1)
+        header = json.dumps([image.size, image.info.get("expanded_bounds", {})]).encode("utf8")
+        return header + b"\n" + zlib.compress(image.convert("RGBA").tobytes(), 1)
 
     @staticmethod
     def unpack(data):
-        return Image.frombytes("RGBA", struct.unpack_from("<II", data), zlib.decompress(data[8:]))
+        header, pixels = data.split(b"\n", 1)
+        size, bounds = json.loads(header)
+        image = Image.frombytes("RGBA", tuple(size), zlib.decompress(pixels))
+        image.info["expanded_bounds"] = bounds
+        return image
 
     def disable(self, exc):
         self.enabled = False
@@ -103,50 +121,28 @@ class PicturePreviewCache:
             return None
         try:
             with closing(sqlite3.connect(self.path)) as db:
-                row = db.execute("SELECT preview, geometry, issues FROM images JOIN entries USING(name) "
+                row = db.execute("SELECT preview, issues FROM images JOIN entries USING(name) "
                                  "WHERE name=? AND environment=? AND signature=?",
                                  (name, self.environment, signature)).fetchone()
             if row:
-                preview, geometry, issues = row
+                preview, issues = row
                 original = picture.load_image((self.storage / "original" / name).read_bytes()).convert("RGBA")
                 preview = self.unpack(preview) if preview else (original if preview == b"" else None)
-                return original, preview, json.loads(issues), json.loads(zlib.decompress(geometry))
-        except (sqlite3.Error, ValueError, OSError, zlib.error, struct.error) as exc:
+                return original, preview, json.loads(issues)
+        except (sqlite3.Error, ValueError, OSError, zlib.error) as exc:
             self.disable(exc)
         return None
 
-    def put(self, name, signature, original, preview, issues, geometry):
+    def put(self, name, signature, original, preview, issues):
         if not self.enabled:
             return
         try:
             translated_pixels = b"" if preview is original else self.pack(preview) if preview is not None else None
-            metadata = zlib.compress(json.dumps(geometry, ensure_ascii=False).encode("utf8"), 1)
             with closing(sqlite3.connect(self.path)) as db, db:
                 db.execute("INSERT OR REPLACE INTO entries VALUES(?,?,?,?)",
                            (name, self.environment, signature, json.dumps(issues, ensure_ascii=False)))
-                db.execute("INSERT OR REPLACE INTO images(name, preview, geometry) VALUES(?,?,?)",
-                           (name, translated_pixels, metadata))
+                db.execute("INSERT OR REPLACE INTO images(name, preview) VALUES(?,?)",
+                           (name, translated_pixels))
             self.index[name] = signature, issues
         except (sqlite3.Error, OSError) as exc:
             self.disable(exc)
-
-
-def record_import_issues(game, works_dir, encoding, language, failures):
-    """Keep the successful import's diagnostics available after restarting the editor."""
-    from core.utils.file_system import write_json_atomic
-
-    folder = game / "StringScripts/PictureText"
-    path = folder / "import-issues.json"
-    if not failures and not path.exists():
-        return
-    try:
-        files = {}
-        storage = picture.picture_storage(game, works_dir)
-        file_names = picture.load_picture_filenames(storage)
-        for name, (texts, fit, placements, issues) in failures.items():
-            stamp = PicturePreviewCache.file_signature(game, storage, name, texts, fit, placements, file_names)
-            files[name] = stamp.hex(), issues
-        write_json_atomic(path, {"environment": PicturePreviewCache.environment_key(
-            game, folder, encoding, language).hex(), "files": files})
-    except OSError as exc:
-        log.warning("无法保存图片导入诊断：%s", exc)

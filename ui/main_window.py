@@ -12,10 +12,6 @@ from core.utils.engine_detection import detect_game_engine, detect_rm2k_rtp
 from . import easy_mode_panel
 from . import pro_mode_panel
 from . import wolf_font_panel
-# 导入需要弹出的窗口 (用于类型提示或方法调用)
-from . import rtp_dialog # 需要调用更新按钮文本
-from . import config_dialogs # 可能需要引用
-from . import dict_editor # 可能需要引用
 from . import tools_panel
 from .output_mode_panel import OutputModePanel
 from .translation_progress import TranslationProgress
@@ -165,8 +161,6 @@ class MainWindow:
             self.pro_panel.get_controls(),  # ProModePanel 需要提供获取其控件的方法
             self.font_panel.get_controls(),
         ]
-        # 扁平化控件列表
-        self.flat_controls = self._flatten_controls(self.all_controls)
 
     # --- 公共方法 (供 App 调用) ---
 
@@ -189,8 +183,8 @@ class MainWindow:
         self.root.update_idletasks()
 
     def picture_result(self, count, exported):
-        if count:
-            self.picture_link.configure(text=f"全部素材 {count}" if exported else f"待处理图片 {count}")
+        if count and not exported:
+            self.picture_link.configure(text=f"待处理图片{count}")
             self.picture_link.grid()
         else:
             self.picture_link.grid_remove()
@@ -244,7 +238,8 @@ class MainWindow:
     def set_controls_enabled(self, enabled):
         """启用或禁用窗口中的主要交互控件。"""
         state = tk.NORMAL if enabled else tk.DISABLED
-        for control in self.flat_controls:
+        # WOLF font controls are created when the first supported game opens.
+        for control in self._flatten_controls(self.all_controls):
              # 检查控件是否存在且有 state 属性
             if control and hasattr(control, 'winfo_exists') and control.winfo_exists() and hasattr(control, 'configure'):
                 try:
@@ -312,7 +307,12 @@ class MainWindow:
             self.progress_panel.project = None
             self.progress_panel.recount()
         self.set_progress_tab_visible(False)
-        self._schedule_game_context_refresh(300)
+        # Pasting or browsing supplies the whole path in one change. Debounce
+        # individual keystrokes without making a complete path wait as long.
+        path = self.app.game_path.get()
+        pasted = len(path) > getattr(self, "_path_length", 0) + 1
+        self._path_length = len(path)
+        self._schedule_game_context_refresh(15 if pasted else 300)
 
     def set_progress_tab_visible(self, visible):
         if not visible and self.functions_notebook.select() == str(self.progress_panel):

@@ -26,12 +26,12 @@ def _command():
     root = Path(file_system.get_application_path())
     binary = root / "modules" / "PictureScan" / "worker" / "WindyPictureWorker.exe"
     # Old helpers contain their own recognizer and would silently use old rules.
-    if binary.is_file() and binary.with_name("picture-glyphs-v3").is_file():
+    if binary.is_file() and binary.with_name("picture-glyphs-v4").is_file():
         return [str(binary)]
     return None
 
 
-def try_prepare(game, package, encoding, *, originals, file_names, source_language,
+def try_prepare(game, package, encoding, *, originals, source_language,
                 stop, message_queue, diagnostics, map_references, staging):
     command = _command()
     if command is None:
@@ -46,7 +46,6 @@ def try_prepare(game, package, encoding, *, originals, file_names, source_langua
         "folder": str(package),
         "originals": str(originals),
         "encoding": encoding,
-        "file_names": file_names,
         "source_language": source_language,
         "cancelled": str(cancelled),
     }), encoding="utf-8")
@@ -144,8 +143,8 @@ def _main(request):
     try:
         rm_picture_text.prepare(
             Path(settings["game"]), Path(settings["folder"]), settings["encoding"],
-            originals=Path(settings["originals"]), extend=True, stop_event=Stop(),
-            file_names=settings["file_names"], source_language=settings["source_language"],
+            originals=Path(settings["originals"]), stop_event=Stop(),
+            source_language=settings["source_language"],
             on_issue=issue, report_status=lambda text: emit("status", text),
             map_references=refs,
             inventory_path=Path(request).parent / "pictures.json",

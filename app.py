@@ -249,7 +249,7 @@ class RPGTranslatorApp:
             dict(source_encoding=profile["source_encoding"],
                  export_scope=self.config.get("pro_mode_settings", {}).get("export_scope", {}),
                  source_language=self.config.get("translate_config", {}).get("source_language", "日语"),
-                 message_queue=self.message_queue), task_name="旧工程图片文字补扫",
+                 message_queue=self.message_queue), task_name="首次识别图片文字",
         )
         return True
 
@@ -760,13 +760,12 @@ class RPGTranslatorApp:
             self.root.after(50, lambda: self._maybe_send_completion_notification(has_problem))
         if auto_import_pending:
             self.root.after(100, lambda: self._auto_import_after_release(game_path, mode))
-        if picture_warnings or (task_succeeded and task_name in ("initialize", "export", "import", "easy_flow")):
-            self.main_window.progress_panel.picture_warnings = (game_path, dict(picture_warnings))
-        if picture_warnings:
-            self.main_window.progress_panel.picture_focus = (game_path, picture_warnings[0][0])
-            if task_succeeded and not has_problem:
-                self.update_status(f"导入完成，{len(picture_warnings)} 张图片待修正")
-            summary = f"本次导入跳过了 {len(picture_warnings)} 张无法回绘的图片，已保留当前图片文件。"
+        if task_succeeded and task_name in ("initialize", "export", "import", "easy_flow"):
+            self.main_window.progress_panel.picture_focus = (game_path, picture_warnings[0][0]) if picture_warnings else None
+        if task_succeeded and picture_warnings:
+            if not has_problem:
+                self.update_status(f"导入完成，{len(picture_warnings)}处图片文字待修正")
+            summary = f"本次导入有{len(picture_warnings)}处图片文字因排版或缺字未能写入。"
             self.log_message(f"{summary}请到「翻译进度 → 图片翻译」修改后重新导入。", "warning")
 
     def _replace_message_queue_arg(self, args, replacement_queue):
@@ -917,7 +916,7 @@ class RPGTranslatorApp:
                     # self.update_status(content)
                     # self.root.after(3000, lambda: self.update_status("就绪"))
                 elif msg_type == "picture_overflow":
-                    self.log_message(f"跳过图片：{content[1]}", "warning")
+                    self.log_message(f"图片文字未写入：{content[1]}", "warning")
                 elif msg_type == "picture_result":
                     path, count, exported = content
                     if path == self.get_game_path():

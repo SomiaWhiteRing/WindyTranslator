@@ -26,13 +26,18 @@ def needs_scan(game, works_dir):
     game = Path(game)
     if output_mode.picture_scan_state(game, works_dir) != "legacy":
         return False
+    # 12.4 exported only text. Never migrate a game or Works that already has picture data.
     work = output_mode.project_settings_path(game, works_dir).parent
-    return (
+    origin = game / "StringScripts_Origin"
+    if any((root / "PictureText").exists() for root in (work, origin, game / "StringScripts")):
+        return False
+    if not (
         (work / "untranslated" / "translation.json").is_file()
         or any((work / "translated").glob("*.json"))
-        or any((game / "StringScripts_Origin").rglob("*.txt"))
-        or any((game / "StringScripts").rglob("*.txt"))
-    )
+        or (work / "extraction_inventory.json").is_file()
+    ):
+        return False
+    return any(origin.rglob("*.txt"))
 
 
 @dataclass
@@ -220,7 +225,7 @@ def _stage_picture_scripts(game, stage, package, origin, live, encoding, export_
     for target in (origin, live):
         overlay = stage / (target.name + ".merged")
         if target == live and not any(live.rglob("*.txt")):
-            shutil.copytree(origin, overlay, ignore=picture_blocks.script_metadata_only)
+            shutil.copytree(origin, overlay)
         if retired:
             from core.tasks.picture_translation import _rewrite_picture_blocks
 
@@ -274,7 +279,7 @@ def _stage_picture_scripts(game, stage, package, origin, live, encoding, export_
 
 
 def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue, *, source_language="日语"):
-    """Caller holds the normal game/work lock. Publish the flag last."""
+    """Scan a 2026.12.4 text project once under the game/work lock."""
     game = Path(game_path)
     if not needs_scan(game, works_dir):
         return True
@@ -282,15 +287,10 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue, 
 
     work = output_mode.project_settings_path(game, works_dir).parent
     storage = rm_picture_text.picture_storage(game, works_dir)
-    originals = storage / "original"
-    file_names = rm_picture_text.load_picture_filenames(storage)
     source_json = work / "untranslated" / "translation.json"
     live, origin = game / "StringScripts", game / "StringScripts_Origin"
-    if not any(origin.rglob("*.txt")):
-        raise ValueError("缺少 StringScripts_Origin 原文脚本，已停止补扫；请先恢复原文备份。")
     encoding = easyrpg.resolve_game_encoding(str(game), source_encoding)
-    message_queue.put(("status", "正在为旧工程补扫图片文字…"))
-    work.mkdir(parents=True, exist_ok=True)
+    message_queue.put(("status", "正在首次识别工程中的图片文字…"))
     with (
         tempfile.TemporaryDirectory(prefix=".windy-picture-scan-", dir=game) as temp,
         tempfile.TemporaryDirectory(prefix=".picture-scan-", dir=work) as json_temp,
@@ -301,34 +301,20 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue, 
         types = {}
         installs = []
         stop = getattr(message_queue, "stop_event", None)
-        # Keep recognition records; the original pixels stay in Works.
-        for baseline in (origin, live):
-            prior = baseline / "PictureText"
-            path = prior / "layout.json"
-            if not path.is_file():
-                continue
-            package.mkdir(parents=True, exist_ok=True)
-            for metadata in prior.glob("*.json"):
-                if metadata.is_file() and metadata.name != "editor.json":
-                    shutil.copyfile(metadata, package / metadata.name)
-            break
-        # On a clean 12.4 project, failed recognition or publication must not
-        # leave a batch of original images with no matching layout in Works.
-        scan_originals = originals if (package / "layout.json").is_file() else Path(json_temp) / "original"
+        scan_originals = Path(json_temp) / "original"
         map_references = []
         with PictureDiagnostics("rescan", message_queue) as diagnostics:
             from core.tasks.picture_scan_worker import try_prepare
 
-            assisted = scan_originals != originals and try_prepare(
-                game, package, encoding, originals=scan_originals, file_names=file_names,
+            assisted = try_prepare(
+                game, package, encoding, originals=scan_originals,
                 source_language=source_language, stop=stop, message_queue=message_queue,
                 diagnostics=diagnostics, map_references=map_references, staging=Path(json_temp),
             )
             if not assisted:
                 rm_picture_text.prepare(
-                    game, package, encoding, originals=scan_originals, extend=True, stop_event=stop,
+                    game, package, encoding, originals=scan_originals, stop_event=stop,
                     inventory_path=Path(json_temp) / "pictures.json",
-                    file_names=file_names,
                     report_status=lambda text: message_queue.put(("status", text)),
                     on_issue=diagnostics.record, source_language=source_language,
                     map_references=map_references,
@@ -342,16 +328,7 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue, 
             path = package / "layout.json"
             layout = json.loads(path.read_text(encoding="utf-8"))
             types = rm_picture_text.picture_type_index(layout)
-            if scan_originals != originals:
-                for image in scan_originals.rglob("*"):
-                    if image.is_file():
-                        relative = image.relative_to(scan_originals)
-                        target = originals / relative
-                        if target.is_file():
-                            if target.read_bytes() != image.read_bytes():
-                                raise ValueError(f"{relative}：图片与 Works 原图备份不一致")
-                        else:
-                            installs.append((image, target, Path(json_temp) / "previous-original" / relative))
+            installs.append((scan_originals, storage / "original", Path(json_temp) / "previous-original"))
             origin_overlay = _stage_picture_scripts(
                 game, stage, package, origin, live, encoding, export_scope, map_references, installs
             )
@@ -406,7 +383,7 @@ def upgrade(game_path, works_dir, source_encoding, export_scope, message_queue, 
             ):
                 directory.rmdir()
             raise
-    message = f"旧工程图片文字扫描完成，共 {count} 个文字区域。"
+    message = f"图片文字识别完成，共{count}个文字区域。"
     message_queue.put(("success", message))
     message_queue.put(("status", message))
     return True

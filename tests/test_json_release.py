@@ -128,7 +128,7 @@ def test_stringpicture_without_translation_keeps_original(tmp_path, translations
     original = "#StringPicture#\nアイテム" + "\n" * 10 + "##\n#StringPicture#\n \t\u3000\n\n##\n"
     path.write_text(original, encoding="utf-8")
 
-    assert _apply_translations_to_file(str(path), translations) == (0, 2)
+    assert _apply_translations_to_file(str(path), translations) == (0, 1)
     assert path.read_text(encoding="utf-8") == original
 
 

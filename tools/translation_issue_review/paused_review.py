@@ -85,7 +85,7 @@ def _legacy_failures(directory, summary, sources, translated):
     return pending
 
 
-def load_paused_entries(path, translated):
+def load_paused_entries(path, translated, sources=None):
     if path.name != "translation_translated.json":
         return {}
     summary_path = path.with_name("translation_run_summary.jsonl")
@@ -103,7 +103,8 @@ def load_paused_entries(path, translated):
     source_path = path.parent.parent / "untranslated" / "translation.json"
     if not source_path.is_file():
         return {}
-    sources = json.loads(source_path.read_text(encoding="utf-8-sig"))
+    if sources is None:
+        sources = json.loads(source_path.read_text(encoding="utf-8-sig"))
     if pending is None:
         pending = _legacy_failures(path.parent, summary, sources, translated)
     entries = {}

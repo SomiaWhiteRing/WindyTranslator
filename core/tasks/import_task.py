@@ -60,7 +60,7 @@ def _commit_import_files(changes, staged, after_write=None):
         raise
 
 
-def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, failed_previews=None, ini_temp_path=None, works_dir=None, import_pictures=True, on_picture_issue=None):
+def _import_game_data(game_path, source_encoding, target_encoding, message_queue, output_mode, font_language=None, *, ini_temp_path=None, works_dir=None, import_pictures=True, on_picture_issue=None):
     lmt_path = Path(game_path) / "RPG_RT.lmt"
     legacy = output_mode == "legacy"
     transcode = str(source_encoding) != str(target_encoding)
@@ -89,10 +89,8 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
     # 不临时搬走用户的脚本目录，也不将兼容化文本写回原 TXT/JSON。
     with tempfile.TemporaryDirectory(prefix=".windy-import-", dir=game_path) as temporary_dir:
         staging_path = Path(temporary_dir)
-        errors = {}
         def warn_overflow(error):
-            errors[error.filename] = (error.picture_id, error.line, error.column, str(error))
-            log.warning("跳过图片：%s", error)
+            log.warning("图片文字未写入：%s", error)
             message_queue.put(("picture_overflow", (error.picture_id, str(error))))
 
         storage = rm_picture_text.picture_storage(Path(game_path), works_dir)
@@ -107,20 +105,6 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             import_pictures=import_pictures, storage=storage, rendered=rendered, file_names=file_names,
             library=library, outcomes=outcomes,
         )
-        if errors and failed_previews is not None:
-            folder = scripts_path / "PictureText"
-            layout = json.loads((folder / "layout.json").read_text("utf8"))["assets"]
-            from core.engines.picture_blocks import editor_settings
-            fitted = set(editor_settings(folder).get("fit_width", ()))
-            placements = rm_picture_text.load_placements(folder)
-            inputs = {name: {} for name in errors}
-            for key, region in layout.items():
-                name = region["file"]
-                if name in inputs and key in picture_texts:
-                    inputs[name][key] = next((s for s in picture_texts[key] if s != region["text"]), region["text"])
-            for name, texts in inputs.items():
-                failed_previews[name] = (texts, name in fitted,
-                                         {k: placements[k] for k in texts if k in placements}, [errors[name]])
         originals = {
             path: path.read_bytes()
             for path in Path(game_path).iterdir()
@@ -194,7 +178,7 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
                 resolved = False
                 for name, record in library.records.items():
                     action, reason = outcomes.get(name, ("none", ""))
-                    if import_pictures and name in outcomes and action in ("write", "none") and (
+                    if import_pictures and name in outcomes and action in ("write", "mixed", "none") and (
                             library.decisions.get(name, {}).pop("awaiting", None)):
                         resolved = True
                     if action == "none":
@@ -210,8 +194,8 @@ def _import_game_data(game_path, source_encoding, target_encoding, message_queue
             if outcomes:
                 from collections import Counter
                 counts = Counter(op for op, _ in outcomes.values())
-                summary = (f"图片写入 {counts['write']}，恢复 {counts['restore']}，"
-                           f"保留 {counts['keep']}，跳过 {counts['skip']}，未变化 {counts['none']}")
+                summary = (f"图片写入{counts['write']}，部分写入{counts['mixed']}，恢复{counts['restore']}，"
+                           f"保留{counts['keep']}，跳过{counts['skip']}，未变化{counts['none']}")
                 message_queue.put(("log", ("normal", summary)))
         return result
 
@@ -321,11 +305,10 @@ def run_import(game_path, source_encoding, target_encoding, message_queue, outpu
             ini_temp_path.write_bytes(ini_bytes)
 
         # 执行导入命令
-        failures = {}
         with PictureDiagnostics("import", message_queue) as diagnostics:
             return_code, stdout, stderr = _import_game_data(
                 game_path, source_encoding, target_encoding, message_queue, output_mode, font_language,
-                failed_previews=failures, ini_temp_path=ini_temp_path,
+                ini_temp_path=ini_temp_path,
                 works_dir=works_dir, import_pictures=import_pictures,
                 on_picture_issue=diagnostics.record,
             )
@@ -333,8 +316,6 @@ def run_import(game_path, source_encoding, target_encoding, message_queue, outpu
 
         if return_code == 0:
             ini_temp_path = None
-            from core.tasks.picture_preview_cache import record_import_issues
-            record_import_issues(Path(game_path), works_dir, target_encoding, font_language, failures)
             message_queue.put(("log", ("success", "RPGRewriter 导入命令成功完成。")))
             message_queue.put(("success", "文本已从 StringScripts 文件夹导入到游戏中。"))
             message_queue.put(("status", "文本导入完成"))

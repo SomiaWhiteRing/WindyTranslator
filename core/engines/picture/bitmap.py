@@ -43,11 +43,10 @@ def _source_paper(region):
     if region.get("source_baselines"):
         return _unpack_pixels(region["source_background"]).reshape(height, -1)
     pitch = region.get("row_pitch", 16)
-    clip = region.get("clip_top", 0)
     data = _unpack_pixels(region["background"]).reshape(len(region["advances"]), 16, -1)
     if pitch == 16:
-        return data.reshape(-1, data.shape[-1])[clip:clip+height]
-    return np.concatenate([tile[clip:clip+pitch] for tile in data[:-1]] + [data[-1, clip:]])[:height]
+        return data.reshape(-1, data.shape[-1])[:height]
+    return np.concatenate([tile[:pitch] for tile in data[:-1]] + [data[-1]])[:height]
 
 
 def _unpack_mask(encoded, *, count=None):
@@ -195,18 +194,8 @@ def system_tables(game, encoding="932"):
     return tables
 
 
-def _glyph_pixels(ink, line, start, width, spills, cell_height=16):
-    cell = ink[line * cell_height : (line + 1) * cell_height, start : start + width]
-    following = spills.get(f"{line},{start + width}")
-    if following:
-        cell = cell.copy()
-        cell[following, -1] = False
-    yy, xx = np.where(cell)
-    own = spills.get(f"{line},{start}")
-    if own:
-        yy = np.concatenate((yy, own))
-        xx = np.concatenate((xx, np.full(len(own), -1)))
-    return yy, xx
+def _glyph_pixels(ink, line, start, width):
+    return np.where(ink[line * 16 : (line + 1) * 16, start : start + width])
 
 
 def _sample_style_slots(samples, tables):

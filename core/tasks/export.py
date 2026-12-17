@@ -177,8 +177,6 @@ def _export_rm_scripts(
 
 
 def _backup_scripts(string_scripts_path, backup_path, message_queue):
-    from core.engines import picture_blocks
-
     message_queue.put(("status", "正在备份原始脚本…"))
     message_queue.put(("log", ("normal", "正在备份原始 StringScripts 到 StringScripts_Origin...")))
     if os.path.exists(backup_path):
@@ -188,11 +186,7 @@ def _backup_scripts(string_scripts_path, backup_path, message_queue):
             # 即使删除失败，copytree 可能会覆盖，所以继续尝试
 
     robocopy = Path(os.environ.get("SystemRoot", "")) / "System32" / "robocopy.exe"
-    picture_folder = Path(string_scripts_path) / "PictureText"
-    metadata_only = not picture_folder.is_dir() or not picture_blocks.script_metadata_only(
-        picture_folder, [p.name for p in picture_folder.iterdir()]
-    )
-    if os.name == "nt" and robocopy.is_file() and not os.path.exists(backup_path) and metadata_only:
+    if os.name == "nt" and robocopy.is_file() and not os.path.exists(backup_path):
         try:
             copied = subprocess.run(
                 [
@@ -218,7 +212,7 @@ def _backup_scripts(string_scripts_path, backup_path, message_queue):
             copied = 8
         if copied < 8:
             return
-    shutil.copytree(string_scripts_path, backup_path, dirs_exist_ok=True, ignore=picture_blocks.script_metadata_only)
+    shutil.copytree(string_scripts_path, backup_path, dirs_exist_ok=True)
 
 
 def _finish_rm_export(

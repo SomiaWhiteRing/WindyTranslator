@@ -48,9 +48,6 @@ class WolfFontPanel(ttk.Frame):
         self._active_preview_fonts = []
         self.combos = []
         self.controls = []
-        self._build()
-        self.sample_var.trace_add("write", lambda *_: self._update_previews())
-        self.size_var.trace_add("write", lambda *_: self._update_previews())
 
     def _build(self):
         preview_background = ttk.Style(self).lookup("TFrame", "background") or "SystemButtonFace"
@@ -160,6 +157,10 @@ class WolfFontPanel(ttk.Frame):
         return self.controls
 
     def set_game_path(self, game_path, context=None):
+        if game_path and not self.controls:
+            self._build()
+            self.sample_var.trace_add("write", lambda *_: self._update_previews())
+            self.size_var.trace_add("write", lambda *_: self._update_previews())
         game_path = os.path.abspath(game_path) if game_path else ""
         if os.path.normcase(game_path) == os.path.normcase(self.game_path):
             if context is not None:
@@ -209,7 +210,8 @@ class WolfFontPanel(ttk.Frame):
 
     def close(self):
         self.set_visible(False)
-        self.canvas.unbind_all("<MouseWheel>")
+        if self.controls:
+            self.canvas.unbind_all("<MouseWheel>")
         self._release_private_fonts()
 
     def _reload_async(self, token):

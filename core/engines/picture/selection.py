@@ -36,7 +36,7 @@ def correct(region, value):
     new = re.findall(tokens, value)
     if len(old) != len(new) or any(a != b and (len(a) != 1 or len(b) != 1 or a in "\n⟦⟧" or b in "\n⟦⟧")
                                     for a, b in zip(old, new, strict=True)):
-        raise ValueError("请保留字格、行数和图案占位符。分组有误可拆分或合并")
+        raise ValueError("请保持字数、行数和图案占位符不变。分组有误可拆分或合并")
     letters = iter(new)
     parts = []
     for m in re.finditer(rf"(?:{COLOR.pattern})|\\\\|{tokens}", region["text"], COLOR.flags):
@@ -130,12 +130,12 @@ def _selected_lines(lines, box, pixels, value):
 
 
 def prove_selection(image, info, box, tables, *, split=None, value=None, protected=()):
-    if info.get("issue") or info.get("unscanned"):
-        raise ValueError("此素材尚未通过用途检查")
+    if info.get("issue"):
+        raise ValueError("这张图片暂时无法添加文字")
     frame_image, x, y, frame = _frame(image, info, box)
     source = recognition.raster(frame_image, whole=not frame)
     if source is None:
-        raise ValueError("无法核对底图")
+        raise ValueError("无法核对背景")
     pixels, palette, scale, transparency = source
     local = [(v - offset) // scale for v, offset in zip(box, (x, y, x, y), strict=True)]
     l, t, right, bottom = local
@@ -186,7 +186,7 @@ def prove_selection(image, info, box, tables, *, split=None, value=None, protect
                         line = line._replace(column_end=min(line.column_end or pixels.shape[1], (left-x)//scale))
             proof = recognition._prove_line(line, pixels, palette, occupied, alpha, tables=tables)
             if not proof:
-                raise ValueError("无法完整还原文字下的底图")
+                raise ValueError("无法完整还原文字下的背景")
             proofs.append(proof)
             occupied.append(proof[1])
         pitches = {b.top - a.top for a, b in pairwise(group)}
@@ -197,7 +197,7 @@ def prove_selection(image, info, box, tables, *, split=None, value=None, protect
             raise ValueError("行间有其他内容，不能合并")
         if r.get("sampled_repeat") and any(
                 c.get("blocking") and not overlaps(box, c["box"]) for c in info.get("candidates", ())):
-            raise ValueError("底纹只在局部重复，无法确认同一文字区的底图")
+            raise ValueError("底纹只在局部重复，无法确认同一文字区的背景")
         r["scale"] = scale
         if frame:
             r.update(x=r["x"] + x, y=r["y"] + y, grid=info["grid"], frame=frame)

@@ -1,6 +1,6 @@
 # ui/dict_editor.py
 import tkinter as tk
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import ttk, messagebox
 import csv
 import os
 import logging
@@ -73,7 +73,7 @@ class DictEditorWindow(tk.Toplevel):
         # self.character_headers (使用 override)
         self.entity_columns = ('original', 'translation', 'category', 'description')
         # self.entity_headers (使用 override)
-        
+
         if not file_system.ensure_dir_exists(self.work_game_dir): # work_game_dir 现在可能是基础字典目录
              messagebox.showerror("错误", f"无法创建工作目录: {self.work_game_dir}", parent=self)
              self.destroy()
@@ -129,7 +129,7 @@ class DictEditorWindow(tk.Toplevel):
             self.apply_base_dict_button.pack(side=tk.RIGHT, padx=10) # 放在保存左边，加点间距
 
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
-    
+
     def _create_table_ui(self, parent_frame, table_type): # <--- 修改：使用 self.character_headers_override
         table_frame = ttk.Frame(parent_frame)
         table_frame.pack(fill=tk.BOTH, expand=True)
@@ -230,8 +230,7 @@ class DictEditorWindow(tk.Toplevel):
          headers_to_use = config["headers"] # <--- 获取正确的表头
          num_columns = len(config["columns"])
 
-         for item in table_widget.get_children():
-             table_widget.delete(item)
+         table_widget.delete(*table_widget.get_children())
 
          if not os.path.exists(table_path):
              log.warning(f"字典文件未找到，将创建空文件: {table_path}")
@@ -250,19 +249,24 @@ class DictEditorWindow(tk.Toplevel):
                      log.info(f"字典文件 {table_path} 为空或只有表头。")
                      return
 
+                 # Pass CSV fields as Tcl list values, never as part of the script.
+                 insert_rows = ("tree rows", "foreach row $rows { $tree insert {} end -values $row }")
+                 batch = []
                  for i, row in enumerate(reader):
                      if not row: continue
                      row_len = len(row)
-                     iid = f"{config['type']}_row_{i}_{os.urandom(4).hex()}"
-                     if row_len == num_columns:
-                         table_widget.insert('', 'end', values=row, iid=iid)
-                     elif row_len > num_columns:
+                     if row_len > num_columns:
                          log.warning(f"{config['type']} 字典文件中第 {i+1} 行有多于{num_columns}列，将只取前{num_columns}列: {row}")
-                         table_widget.insert('', 'end', values=row[:num_columns], iid=iid)
-                     else:
+                         row = row[:num_columns]
+                     elif row_len < num_columns:
                          log.warning(f"{config['type']} 字典文件中第 {i+1} 行少于{num_columns}列，将用空值填充: {row}")
-                         padded_row = list(row) + [''] * (num_columns - row_len)
-                         table_widget.insert('', 'end', values=padded_row, iid=iid)
+                         row.extend([''] * (num_columns - row_len))
+                     batch.append(tuple(row))
+                     if len(batch) == 512:
+                         table_widget.tk.call("apply", insert_rows, str(table_widget), tuple(batch))
+                         batch.clear()
+                 if batch:
+                     table_widget.tk.call("apply", insert_rows, str(table_widget), tuple(batch))
              log.info(f"已从 {table_path} 加载数据到 {config['type']} 表格。")
          except FileNotFoundError:
              log.error(f"字典文件未找到 (意外情况): {table_path}")
@@ -307,7 +311,7 @@ class DictEditorWindow(tk.Toplevel):
                 return self.entity_table
             else:
                 return None
-        except tk.TclError: 
+        except tk.TclError:
             return None
 
     def _load_data(self):
@@ -346,7 +350,7 @@ class DictEditorWindow(tk.Toplevel):
                  self.app.log_message("事物词典已保存，但人物词典保存失败。", "warning")
         else:
              log.error("人物和事物词典均保存失败。")
-        
+
         return all_saved # 返回整体保存状态
 
     def _add_row(self):
@@ -358,9 +362,8 @@ class DictEditorWindow(tk.Toplevel):
 
         num_columns = len(config["columns"])
         empty_values = [''] * num_columns
-        new_iid = f"{config['type']}_new_{len(active_table.get_children())}_{os.urandom(4).hex()}"
 
-        new_item_id = active_table.insert('', 'end', values=empty_values, iid=new_iid)
+        new_item_id = active_table.insert('', 'end', values=empty_values)
         active_table.selection_set(new_item_id)
         active_table.see(new_item_id)
         self._update_delete_button_state()
@@ -378,11 +381,10 @@ class DictEditorWindow(tk.Toplevel):
             self._cancel_edit()
 
         if messagebox.askyesno("确认删除", f"确定要删除选中的 {len(selected_items)} 行吗？\n(在 '{self.notebook.tab(self.notebook.select(), 'text')}' 表格中)", parent=self):
-            for item_id in selected_items:
-                try:
-                    active_table.delete(item_id)
-                except tk.TclError as e:
-                    log.warning(f"删除行 {item_id} 失败: {e}")
+            try:
+                active_table.delete(*selected_items)
+            except tk.TclError as e:
+                log.warning(f"删除所选行失败: {e}")
             self._update_delete_button_state()
 
     def _update_delete_button_state(self):
@@ -572,7 +574,7 @@ class DictEditorWindow(tk.Toplevel):
         self._edit_widget_type = None
         self._editing_table = None
         log.debug("Edit state reset.")
-    
+
     def _on_save_data_clicked(self):
         """当用户点击“保存全部”按钮时调用。"""
         if self._save_data(): # _save_data 现在应返回布尔值
@@ -582,7 +584,7 @@ class DictEditorWindow(tk.Toplevel):
         else:
             # _save_data 内部应该已经弹出了错误框
             self.app.log_message("保存字典数据时发生错误或部分失败。", "warning")
-    
+
     def _get_interactive_controls(self):
         """返回编辑器窗口中需要管理的交互控件列表。"""
         controls = [
@@ -594,7 +596,7 @@ class DictEditorWindow(tk.Toplevel):
         if hasattr(self, 'apply_base_dict_button') and self.apply_base_dict_button.winfo_exists():
             controls.append(self.apply_base_dict_button)
         return controls
-    
+
     def _set_controls_enabled_for_apply(self, enabled):
         """在应用基础字典期间启用/禁用编辑器控件。"""
         state = tk.NORMAL if enabled else tk.DISABLED
@@ -615,7 +617,7 @@ class DictEditorWindow(tk.Toplevel):
                             try:
                                 control.tab(i, state=notebook_tab_state)
                             except tk.TclError: pass
-                        
+
                         # --- 新增：重新启用后，如果之前有记录的活动tab，则尝试恢复 ---
                         if enabled and self._active_tab_before_disable:
                             try:
@@ -633,7 +635,7 @@ class DictEditorWindow(tk.Toplevel):
                                     pass # 最后的尝试也失败了
                             finally:
                                 self._active_tab_before_disable = None # 清理记录
-                                
+
                     elif control == self.character_table or control == self.entity_table:
                         control.configure(takefocus=enabled)
                         # 禁用/启用双击编辑和删除键绑定
@@ -647,7 +649,7 @@ class DictEditorWindow(tk.Toplevel):
                         control.configure(state=state)
                 except tk.TclError:
                     pass # 忽略控件可能已销毁的错误
-                
+
     def _on_apply_base_dictionary_clicked(self):
         """处理“应用基础字典”按钮点击事件。"""
         if self.is_base_dict:
@@ -691,7 +693,7 @@ class DictEditorWindow(tk.Toplevel):
             messagebox.showinfo("操作完成", f"应用基础字典已完成。\n{message}", parent=self)
         else:
             messagebox.showerror("操作失败", f"应用基础字典时发生错误。\n{message}\n请检查主窗口日志获取详细信息。", parent=self)
-        
+
         self.focus_set() # 尝试将焦点带回此窗口
         self.lift()      # 尝试将窗口置于顶层
 
