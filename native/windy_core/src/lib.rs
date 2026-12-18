@@ -4,19 +4,7 @@ mod pictures;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use rayon::ThreadPool;
 use std::path::Path;
-use std::sync::OnceLock;
-
-fn pool() -> &'static ThreadPool {
-    static POOL: OnceLock<ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap()
-    })
-}
 
 fn read(path: &Path) -> PyResult<String> {
     let mut text = std::fs::read_to_string(path)?;

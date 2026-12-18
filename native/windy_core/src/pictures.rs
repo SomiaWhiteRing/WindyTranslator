@@ -98,67 +98,12 @@ pub fn script_blocks(
     multiline: HashSet<String>,
 ) -> PyResult<Vec<(String, String)>> {
     py.detach(|| {
-        let bytes = std::fs::read(path)?;
-        let decoded = String::from_utf8_lossy(&bytes);
-        let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
-        let normalized;
-        let text = if text.contains('\r') {
-            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-            normalized.as_str()
-        } else {
-            text
-        };
-        let lines: Vec<_> = text.split_terminator('\n').collect();
-        let mut blocks = Vec::new();
-        let mut i = 0;
-        while i < lines.len() {
-            let line = lines[i];
-            i += 1;
-            let Some((marker, _)) = line
-                .trim()
-                .strip_prefix('#')
-                .and_then(|s| s.split_once('#'))
-            else {
-                continue;
-            };
-            if marker == "PictureText" {
-                let invalid_header =
-                    || PyValueError::new_err(format!("Invalid PictureText header at line {i}"));
-                let (count, id) = line
-                    .strip_prefix("#PictureText# ")
-                    .and_then(|s| s.split_once(' '))
-                    .ok_or_else(invalid_header)?;
-                if count.starts_with('0')
-                    || !count.bytes().all(|c| c.is_ascii_digit())
-                    || id.is_empty()
-                    || !id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
-                {
-                    return Err(invalid_header());
-                }
-                let end = count
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| i.checked_add(n))
-                    .filter(|n| lines.get(*n) == Some(&"##"))
-                    .ok_or_else(|| {
-                        PyValueError::new_err(format!("Incomplete PictureText block at line {i}"))
-                    })?;
-                blocks.push((id.to_owned(), lines[i..end].join("\n")));
-                i = end + 1;
-            } else if multiline.contains(marker)
-                || marker == "Choice"
-                || marker.starts_with("PluginCommand_")
-            {
-                while i < lines.len() && lines[i].trim() != "##" {
-                    i += 1;
-                }
-                i += 1;
-            } else if !marker.is_empty() {
-                i += 1;
+        windy_project_index::picture_blocks(&path, &multiline).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::InvalidData {
+                PyValueError::new_err(err.to_string())
+            } else {
+                err.into()
             }
-        }
-        Ok(blocks)
+        })
     })
 }

@@ -84,6 +84,8 @@ dist*
 build*
 !/native/desktop/build.rs
 /native/desktop/target/
+/native/backend/target/
+/native/project_index/target/
 /WindyTranslator.exe
 
 modules/WOLF/Extra

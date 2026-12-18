@@ -641,21 +641,11 @@ impl Desktop {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|a| a == "--run-tool")
-    {
-        std::process::exit(bridge::run_tool()?);
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--stdio") {
+        return bridge::stdio();
     }
     let (tx, rx) = mpsc::channel();
-    let (link, mut child) = bridge::spawn(tx.clone())?;
-    // A helper launched by a task may still own a pipe handle. Follow the
-    // lifetime of our controller process, not the lifetime of its stdout.
-    let backend = std::thread::spawn(move || {
-        let status = child.wait();
-        let _ = tx.send(Event::Exit);
-        status
-    });
+    let link = bridge::spawn(tx)?;
     let win = Main::new()?;
     let mut app = Desktop::new(win, link);
     app.win.show()?;
@@ -680,9 +670,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     slint::run_event_loop_until_quit()?;
     drop(timer);
-    let status = backend.join().expect("backend monitor")?;
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
-    }
     Ok(())
 }

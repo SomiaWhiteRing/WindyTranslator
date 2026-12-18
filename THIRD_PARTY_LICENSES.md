@@ -29,7 +29,7 @@ GPL-3.0许可证要求：
 
 ## Rust 工程索引
 
-PyO3、Serde、Rayon、IndexMap、caseless 等依赖的版本记录在 `native/windy_core/Cargo.lock`。构建时从对应的 Rust 包收集许可证文本，随发行程序提供在 `_internal/licenses/windy-core-licenses.txt`。
+主程序内的工程索引与桌面程序共用依赖声明。独立提供给 Python 工具的 PyO3 绑定使用 `native/windy_core/Cargo.lock`，单独编译该扩展时生成 `build/windy-core/windy-core-licenses.txt`。
 
 ## RPGRewriter
 

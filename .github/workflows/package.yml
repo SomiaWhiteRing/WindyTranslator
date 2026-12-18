@@ -20,7 +20,6 @@ jobs:
     runs-on: windows-latest
     env:
       APP_NAME: WindyTranslator
-      SPEC_FILE: WindyTranslator.spec
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
       WINDY_UPDATE_SITE: "https://viprpg.org"
@@ -39,33 +38,36 @@ jobs:
       - name: Validate release metadata
         run: python scripts/release.py validate
 
-      - name: Install dependencies
+      - name: Compile Rust desktop and backend
         shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Build native Slint application and Rust project index
         run: |
           python scripts/compile_desktop.py
           if ($LASTEXITCODE -ne 0) { throw "Rust build failed." }
-          python -c "from core._windy_core import Catalog, Layout, Progress, script_blocks"
+          python scripts/generate_build_info.py
+          if ($LASTEXITCODE -ne 0) { throw "Build identity failed." }
+          python scripts/pack_rtp.py
+          if ($LASTEXITCODE -ne 0) { throw "RTP build failed." }
 
-      - name: Build exact picture scanner
-        shell: cmd
-        run: scripts\compile_picture_scan.cmd
-
-      - name: Build with PyInstaller (.spec)
+      - name: Assemble native application
         shell: pwsh
         run: |
-          python -m PyInstaller --noconfirm --clean $env:SPEC_FILE
-          if ($LASTEXITCODE -ne 0) { throw "Application build failed." }
+          $dist = "dist/$env:APP_NAME"
+          $internal = "$dist/_internal"
+          New-Item -ItemType Directory -Path "$internal/modules/RTPCollection","$internal/licenses" -Force | Out-Null
+          Copy-Item -LiteralPath WindyTranslator.exe -Destination $dist
+          Copy-Item -LiteralPath build/build-info.json -Destination $internal
+          Copy-Item -LiteralPath build/windy-desktop/desktop-licenses.txt -Destination "$internal/licenses"
+          foreach ($name in @("EasyRPG", "RPGRewriter", "UberWolf", "PictureFonts", "WOLF", "dict")) {
+            Copy-Item -LiteralPath "modules/$name" -Destination "$internal/modules" -Recurse
+          }
+          Copy-Item -LiteralPath modules/RTPCollection/rtp-content.zip -Destination "$internal/modules/RTPCollection"
           $csc = Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
           $updaterSource = (Resolve-Path -LiteralPath "scripts/WindyUpdater.cs").Path
           $updaterOutput = Join-Path (Resolve-Path -LiteralPath "dist/$env:APP_NAME/_internal").Path "WindyUpdater.exe"
           & $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:System.Web.Extensions.dll /reference:System.Windows.Forms.dll "/out:$updaterOutput" $updaterSource
           if ($LASTEXITCODE -ne 0) { throw "Updater build failed." }
-          Copy-Item -Path "tools" -Destination "dist/$env:APP_NAME/tools" -Recurse -Force
+          Copy-Item -LiteralPath "tools" -Destination "$dist/tools" -Recurse -Force
+          Copy-Item -LiteralPath windy_client.py -Destination "$dist/tools"
           python scripts/package_manifest.py "dist/$env:APP_NAME"
           if ($LASTEXITCODE -ne 0) { throw "Distribution verification failed." }
           if (-not (Test-Path "dist/$env:APP_NAME/tools")) {
@@ -74,11 +76,8 @@ jobs:
           if (-not (Test-Path "dist/$env:APP_NAME/_internal/modules")) {
             throw "Expected modules directory inside _internal in the onedir package."
           }
-          if (-not (Test-Path "dist/$env:APP_NAME/_internal/core/_windy_core*.pyd")) {
-            throw "Missing native project index."
-          }
-          if (-not (Test-Path "dist/$env:APP_NAME/_internal/WindyBackend.exe")) {
-            throw "Missing translation and engine backend."
+          if (Get-ChildItem -LiteralPath $internal -Recurse -File | Where-Object { $_.Name -match '^(python.*\.dll|WindyBackend\.exe)$|\.pyd$' }) {
+            throw "Unexpected Python runtime in the native application."
           }
           if (-not (Test-Path "dist/$env:APP_NAME/_internal/build-info.json")) {
             throw "Expected build identity for website update checks."

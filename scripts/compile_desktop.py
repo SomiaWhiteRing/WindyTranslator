@@ -1,10 +1,9 @@
-"""Compile the Rust desktop and PyO3 index for a source checkout or CI."""
+"""Compile the native Rust desktop and backend for a source checkout or CI."""
 
 import json
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 
@@ -14,9 +13,6 @@ def main():
     target = root / "build/windy-desktop"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     env.setdefault("CARGO_BUILD_JOBS", "4")
-    subprocess.run(
-        [sys.executable, root / "scripts/compile_windy_core.py"], cwd=root, check=True
-    )
     subprocess.run(
         ["cargo", "build", "--release", "--locked", "--manifest-path", manifest],
         cwd=root,

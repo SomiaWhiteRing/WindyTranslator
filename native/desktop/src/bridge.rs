@@ -1,12 +1,11 @@
-//! One child per window session. stdout is reserved for UTF-8 JSON lines.
-use base64::{engine::general_purpose::STANDARD, Engine};
+//! The UI and task engine communicate in process. The only byte stream is
+//! the opt-in external JSON-lines interface, which never runs a script host.
 use image::RgbaImage;
 use serde_json::Value;
 use std::{
     env,
-    io::{self, BufRead, BufReader, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    io::{self, BufRead, Write},
+    path::PathBuf,
     sync::mpsc::{channel, Sender},
     thread,
 };
@@ -14,136 +13,90 @@ use std::{
 pub enum Event {
     User(Value),
     Data(Value, Option<RgbaImage>),
-    Exit,
     Error(String),
+    Exit,
 }
-
 #[derive(Clone)]
 pub struct Link {
     queue: Sender<Event>,
     writer: Sender<Value>,
 }
-
 impl Link {
-    pub fn send(&self, message: Value) {
-        let _ = self.writer.send(message);
+    pub fn send(&self, msg: Value) {
+        let _ = self.writer.send(msg);
     }
-
-    pub fn local(&self, message: Value) {
-        let _ = self.queue.send(Event::User(message));
+    pub fn local(&self, msg: Value) {
+        let _ = self.queue.send(Event::User(msg));
     }
 }
-
-fn worker(root: &Path, python: Option<PathBuf>) -> Command {
-    let backend = root.join("_internal/WindyBackend.exe");
-    if backend.is_file() {
-        return Command::new(backend);
-    }
-    let venv = root.join(if cfg!(windows) {
-        "venv_rpg/Scripts/python.exe"
-    } else {
-        "venv_rpg/bin/python"
-    });
-    let python = python.unwrap_or_else(|| {
-        if venv.is_file() {
-            venv
-        } else {
-            PathBuf::from("python")
-        }
-    });
-    let mut cmd = Command::new(python);
-    cmd.args(["-B", "-u"]).arg(root.join("main.py"));
-    cmd
-}
-
 pub fn argument(name: &str) -> Option<PathBuf> {
     let mut args = env::args_os();
     args.find(|a| a == name)?;
     args.next().map(PathBuf::from)
 }
-
 pub fn root() -> io::Result<PathBuf> {
-    let binary = env::current_exe()?;
-    for dir in binary.ancestors().skip(1) {
-        if dir.join("_internal/WindyBackend.exe").is_file()
-            || (dir.join("main.py").is_file() && dir.join("core").is_dir())
+    let exe = env::current_exe()?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("程序目录无效"))?;
+    if dir.ends_with("build/windy-desktop/release") || dir.ends_with("build/windy-desktop/debug") {
+        if let Some(repo) = dir
+            .ancestors()
+            .nth(3)
+            .filter(|p| p.join("native/desktop/Cargo.toml").is_file())
         {
-            return Ok(dir.to_owned());
+            return Ok(repo.into());
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "找不到 WindyTranslator 后端",
-    ))
+    Ok(dir.into())
 }
-
-// Preserve the external tool entry point. Everything after --run-tool
-// belongs to the tool, including flags that also exist in the desktop CLI.
-pub fn run_tool() -> io::Result<i32> {
-    let mut cmd = worker(&root()?, None);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    Ok(cmd
-        .args(env::args_os().skip(1))
-        .status()?
-        .code()
-        .unwrap_or(1))
-}
-
-pub fn spawn(queue: Sender<Event>) -> io::Result<(Link, Child)> {
-    let dir = root()?;
-    let mut cmd = worker(&dir, argument("--python"));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW; the task host still owns dialogs.
-    }
-    let mut child = cmd
-        .arg("--desktop-backend")
-        .current_dir(dir)
-        .env("PYTHONUTF8", "1")
-        .env("WINDY_DESKTOP_PID", std::process::id().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let stdout = child.stdout.take().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let (writer, requests) = channel::<Value>();
-    thread::spawn(move || {
-        for request in requests {
-            if writeln!(stdin, "{request}").is_err() {
-                break;
-            }
-        }
-    });
+pub fn spawn(queue: Sender<Event>) -> io::Result<Link> {
+    let root = root()?;
+    let (writer, requests) = channel();
     let link = Link {
         queue: queue.clone(),
         writer,
     };
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            let mut data: Value = match serde_json::from_str(&line) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = queue.send(Event::Error(e.to_string()));
-                    continue;
-                }
-            };
-            let pixels = data.get_mut("png").and_then(|v| {
-                v.take()
-                    .as_str()
-                    .and_then(|s| STANDARD.decode(s).ok())
-                    .and_then(|b| image::load_from_memory(&b).ok())
-                    .map(|i| i.to_rgba8())
+    let events = queue.clone();
+    thread::Builder::new()
+        .name("windy-session".into())
+        .spawn(move || {
+            let result = windy_backend::run(root, requests, move |msg, pixels| {
+                let _ = events.send(Event::Data(msg, pixels));
             });
-            if queue.send(Event::Data(data, pixels)).is_err() {
-                return;
+            match result {
+                Ok(()) => {
+                    let _ = queue.send(Event::Exit);
+                }
+                Err(e) => {
+                    let _ = queue.send(Event::Error(format!("{e:#}")));
+                    let _ = queue.send(Event::Exit);
+                }
+            }
+        })?;
+    Ok(link)
+}
+pub fn stdio() -> Result<(), Box<dyn std::error::Error>> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            let msg = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if tx.send(msg).is_err() {
+                break;
             }
         }
     });
-    Ok((link, child))
+    windy_backend::run(root()?, rx, |mut msg, image| {
+        if let Some(img) = image {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            let mut buf = io::Cursor::new(Vec::new());
+            if img.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
+                msg["png"] = STANDARD.encode(buf.into_inner()).into();
+            }
+        }
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{msg}");
+        let _ = out.flush();
+    })?;
+    Ok(())
 }

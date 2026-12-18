@@ -10,33 +10,24 @@
    cd WindyTranslator
    ```
 
-2. Windows x64 开发环境建议使用 Python 3.11、Rust 稳定工具链和 Visual Studio C++ 桌面开发工具。
+2. Windows x64 开发环境需要 Rust 稳定工具链及 Visual Studio 的 C++ 桌面开发工具。在 PowerShell 中编译、运行。
 
-3. （可选）创建并激活虚拟环境：
-   ```
-   python -m venv venv_rpg
-   venv_rpg\Scripts\activate
-   ```
-
-4. 安装依赖并运行程序
-   ```
-   python -m pip install -r requirements.txt
-   python scripts/pack_rtp.py
-   python scripts/compile_desktop.py
-   python main.py
+   ```powershell
+   $env:CARGO_TARGET_DIR = Join-Path $PWD.Path 'build/windy-desktop'
+   cargo build --release --locked --manifest-path native/desktop/Cargo.toml
+   Copy-Item -LiteralPath build/windy-desktop/release/WindyTranslator.exe -Destination . -Force
+   .\WindyTranslator.exe
    ```
 
-   首次运行或更新 RTP 源文件后，先执行 `pack_rtp.py` 生成离线资源库。
+3. 程序支持 `--game "游戏目录"`。主窗口、项目索引、翻译和引擎任务在同一原生进程内运行。EasyRPG、RPGRewriter 和 WOLF 辅助程序保留独立的可执行文件。
 
-   默认入口是 Rust + Slint 主程序。编译后可以直接运行仓库根目录的 `WindyTranslator.exe`，也可以通过 `python main.py` 使用当前解释器作为任务后端。两种方式都支持 `--game "游戏目录"`。直接启动 EXE 时优先使用仓库中的 `venv_rpg`，也可通过 `--python` 指定解释器。
+   已有发行目录可直接启动。源码环境若缺少离线 RTP 库，可用 `python scripts/pack_rtp.py` 从原始资源生成。构建机也可以用 `python scripts/compile_desktop.py` 编译并生成依赖声明。上述维护脚本不参与程序运行。
 
-   修改 Rust 或 Slint 源码、切换 Python 版本后，关闭程序并重新运行 `python scripts/compile_desktop.py`。Python 负责翻译、引擎和工程写回。可用 `python main.py --tk` 打开旧版窗口对照。`WINDY_DISABLE_RUST=1` 仅关闭索引扩展，界面仍由 Slint 绘制。详见[桌面程序结构](docs/native-desktop.md)。
-
-   原生索引负责读取工程、统计翻译状态、搜索和索引图片引用。脚本及布局的完整记录按需交给编辑器，保存仍使用原有工程格式。图片翻译窗口在需要新字形时启动随附的 EasyRPG Kai，并在关闭窗口时结束字形进程。
+   Python 工具可使用 [windy_client.py](windy_client.py) 主动调用原生程序。接口、数据兼容性和迁移限制见[桌面程序结构](docs/native-desktop.md)。
 
 ## 启动与校对检查
 
-翻译 SDK 和 Excel 依赖在使用对应功能时加载。主程序启动、JSON/TXT 校对无需提前加载它们；首次获取模型列表、测试连接、翻译或使用 Excel 功能时，可能有一次依赖加载等待。
+主程序通过 Rust HTTP 客户端请求翻译服务。独立校对工具若使用 Excel 功能，需要在工具自己的环境中安装对应依赖。
 
 校对工具读取数据后仍自动执行全部启动检查，数据分析在后台进行，结果按原顺序逐项显示。检查期间可以继续操作；重新载入数据或调整检查选项后使用最新状态的结果，手动检查结果不会被较早的后台结果覆盖。字体像素测量和列表更新仍由界面线程执行。备份规则、译文即时原子保存、失败暂停与续跑规则保持原样。
 
@@ -118,7 +109,7 @@
 
 ## OpenAI 兼容接口配置
 
-在翻译配置，或世界观字典配置的“OpenAI 兼容端点”模式中，填写 API 基础地址和 Key 后，停止输入约 0.7 秒即会自动获取模型列表。基础地址应包含服务商要求的路径（例如 `https://example.com/v1`），不要填写完整的 `/chat/completions` 地址。打开已有配置时也会自动获取，可以点击“刷新模型”重新获取。
+在翻译配置或世界观字典配置的 OpenAI 兼容模式中填写 API 基础地址和 Key，点击“刷新模型”获取列表。基础地址应包含服务商要求的路径，省略结尾的 `/chat/completions`。
 
 OpenAI 兼容模式的模型下拉框只显示当前接口返回的模型，不再提供固定示例列表；新建翻译配置的 API 地址和模型名称均为空。已有模型选择会保留，接口不支持模型列表、返回为空或获取失败时，仍可手动输入模型名称，再测试连接并保存。获取列表本身不会发起翻译请求。
 
@@ -147,54 +138,7 @@ GitHub 自动构建的完整 ZIP 含构建身份、发行文件清单和独立�
 
 ## 打包发布
 
-Windows 发行目录包含 Rust 主程序和 PyInstaller 生成的 Python 任务后端。
-
-1. 创建并激活虚拟环境（建议）
-   ```
-   python -m venv venv_rpg
-   venv_rpg\Scripts\activate
-   ```
-
-2. 安装依赖，编译 Slint 主程序和当前解释器对应的 Rust 扩展
-   ```
-   pip install -r requirements.txt
-   python scripts/compile_desktop.py
-   ```
-
-3. 使用已维护好的 spec 构建（默认 onedir，GUI，无控制台）
-   ```
-   python -m PyInstaller --noconfirm --clean WindyTranslator.spec
-   ```
-
-   spec 自动将六套 RTP 源 ZIP 按内容去重，生成 `modules/RTPCollection/rtp-content.zip`；发行包只包含该资源库，保留六套资源各自的文件名和安装顺序。源码 ZIP 仍保留在仓库作为构建输入，无需联网安装 RTP。
-
-4. 产物位置与启动方式
-   - 可执行文件：`dist/WindyTranslator/WindyTranslator.exe`
-   - 运行：双击上述 exe，或在命令行执行：
-     ```
-     .\dist\WindyTranslator\WindyTranslator.exe
-     ```
-
-5. 打包内容说明（由 spec 与打包步骤配置）
-   - 主程序入口为 `native/desktop/src/main.rs`。`main.py` 对应的任务后端放在 `_internal/WindyBackend.exe`。
-   - 资源与数据（运行库、`modules` 和 `assets` 位于 `_internal`；`tools` 与可执行文件同级）：
-      - `modules/EasyRPG`, `modules/RPGRewriter`, `modules/UberWolf`, `modules/WOLF`, `modules/RTPCollection`, `modules/dict`
-      - `tools`（翻译辅助工具目录）
-      - `assets/icon.ico`（应用图标）
-   - 运行时自动生成（与可执行文件同级）：
-     - `dict`（可编辑基础字典，缺失时从内置模板复制，已有文件保持不变）
-     - `Works`（工作目录）
-     - `app_config.json`（配置文件）
-
-6. 常见问题
-   - 构建日志可能提示：`Hidden import "tzdata" not found!`，通常可忽略。如需消除，可将 `tzdata` 加入 `requirements.txt` 或在 spec 的 `hiddenimports` 中显式添加。
-   - 跨平台打包需在目标平台执行（例如 Windows 可执行文件应在 Windows 上构建）。
-
-7. 发布建议
-   - 将 `dist/WindyTranslator/` 目录整体打包为 zip 分发。
-   - 初次运行会在程序同级目录生成 `logs/`，日志与配置会写到可执行文件同级目录。
-   - 发行 ZIP 必须不超过 95,000,000 字节；CI 会在上传和发布之前检查大小。
-   - “安装乱码 RTP”使用同一资源库中的 `2000fix`，仍只补充缺失文件，并保留已有 XYZ 图像。
+Windows 构建流程见 [package.yml](.github/workflows/package.yml)。Rust 主程序同时包含桌面界面、任务后端和工程索引。发行目录将资源、更新器、构建信息和依赖声明放在 `_internal`，外部工具放在 `tools`。工作流校验发行目录、更新清单和 95,000,000 字节的 ZIP 上限。源码开发无需组装发行目录。
 
 ## 贡献指南
 

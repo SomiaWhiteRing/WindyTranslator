@@ -1,0 +1,414 @@
+//! Exact bitmap cell recognition, independent of Tk, Pillow and numpy.
+//! Only publish complete runs on a reversible, indexed background.
+use super::*;
+use crate::raster::{fingerprint, Raster};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use flate2::{write::ZlibEncoder, Compression};
+use rayon::prelude::*;
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::{Read, Write},
+};
+
+type Fonts = HashMap<(usize, usize), HashMap<Vec<u16>, char>>;
+fn insert(table: &mut Fonts, height: usize, ch: char, cols: Vec<u16>) {
+    if cols.len() < 3
+        || cols.iter().map(|v| v.count_ones()).sum::<u32>() < 5
+        || ch.is_control()
+        || ch.is_whitespace()
+    {
+        return;
+    }
+    let font = table.entry((height, cols.len())).or_default();
+    font.entry(cols)
+        .and_modify(|v| {
+            if *v != ch && *v != '\0' {
+                *v = '\0'
+            }
+        })
+        .or_insert(ch);
+}
+#[cfg(windows)]
+fn windows_font(table: &mut Fonts, face: &str, size: i32) {
+    use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::*};
+    let name: Vec<u16> = face.encode_utf16().chain(Some(0)).collect();
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = 32;
+    info.bmiHeader.biHeight = -24;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    let mut pixels = std::ptr::null_mut();
+    // SAFETY: 32 x 24 top-down DIB, four bytes per pixel, flushed before
+    // reading. All handles are unselected and destroyed on this thread.
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return;
+        }
+        let bmp = CreateDIBSection(
+            dc,
+            &info,
+            DIB_RGB_COLORS,
+            &mut pixels,
+            std::ptr::null_mut(),
+            0,
+        );
+        let font = CreateFontW(-size, 0, 0, 0, 400, 0, 0, 0, 128, 0, 0, 3, 0, name.as_ptr());
+        if !bmp.is_null() && !font.is_null() && !pixels.is_null() {
+            let old = SelectObject(dc, bmp);
+            let old_font = SelectObject(dc, font);
+            SetTextColor(dc, 0xffffff);
+            SetBkMode(dc, TRANSPARENT as i32);
+            for code in (32u16..=255).chain(0x8100..=0xfcff) {
+                let bytes = code.to_be_bytes();
+                let Some(txt) = encoding_rs::SHIFT_JIS
+                    .decode_without_bom_handling_and_without_replacement(
+                        &bytes[usize::from(code < 256)..],
+                    )
+                else {
+                    continue;
+                };
+                let mut chars = txt.chars();
+                let Some(ch) = chars.next() else { continue };
+                if chars.next().is_some() || ch.len_utf16() != 1 {
+                    continue;
+                }
+                let c = ch as u16;
+                let mut extent = SIZE::default();
+                if GetTextExtentPoint32W(dc, &c, 1, &mut extent) == 0
+                    || !(3..=size + 1).contains(&extent.cx)
+                {
+                    continue;
+                }
+                std::ptr::write_bytes(pixels, 0, 32 * 24 * 4);
+                TextOutW(dc, 4, 0, &c, 1);
+                GdiFlush();
+                let bits = std::slice::from_raw_parts(pixels.cast::<u32>(), 32 * 24);
+                let cols = (0..extent.cx as usize)
+                    .map(|x| {
+                        (0..size as usize)
+                            .fold(0u16, |a, y| a | ((bits[32 * y + x + 4] != 0) as u16) << y)
+                    })
+                    .collect();
+                insert(table, size as usize, ch, cols);
+            }
+            SelectObject(dc, old_font);
+            SelectObject(dc, old);
+        }
+        if !font.is_null() {
+            DeleteObject(font);
+        }
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        DeleteDC(dc);
+    }
+}
+fn fonts(modules: &Path) -> Result<Fonts> {
+    let mut table = HashMap::new();
+    let archive = modules.join("PictureFonts/misaki-gothic.zip");
+    if archive.exists() {
+        let mut zip = zip::ZipArchive::new(fs::File::open(archive)?)?;
+        for name in ["2021.columns", "2012.columns"] {
+            let mut bytes = vec![];
+            zip.by_name(name)?.read_to_end(&mut bytes)?;
+            for row in bytes.chunks_exact(13) {
+                let Some(c) = char::from_u32(u32::from_le_bytes(row[..4].try_into()?)) else {
+                    continue;
+                };
+                insert(
+                    &mut table,
+                    8,
+                    c,
+                    row[5..]
+                        .iter()
+                        .take(row[4] as usize)
+                        .map(|c| c.reverse_bits() as u16)
+                        .collect(),
+                );
+            }
+        }
+    }
+    #[cfg(windows)]
+    for (face, h) in [
+        ("MS Gothic", 12),
+        ("MS PGothic", 12),
+        ("MS Gothic", 10),
+        ("MS Mincho", 12),
+    ] {
+        windows_font(&mut table, face, h);
+    }
+    Ok(table)
+}
+pub fn packed(raw: &[u8]) -> Result<String> {
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw)?;
+    Ok(enc.finish()?.iter().map(|b| format!("{b:02x}")).collect())
+}
+fn dominant(data: &[u8]) -> u8 {
+    let mut bins = [0usize; 256];
+    for c in data {
+        bins[*c as usize] += 1;
+    }
+    bins.iter().enumerate().max_by_key(|(_, n)| **n).unwrap().0 as u8
+}
+pub fn region(img: &Raster, name: &str, area: [i32; 4], text: &str) -> Result<Value> {
+    let [l, t, r, b] = area;
+    let w = img.image.width() as usize;
+    let h = img.image.height() as usize;
+    ensure!(
+        l >= 0
+            && t >= 0
+            && r > l
+            && b > t
+            && r <= w as i32
+            && b <= h as i32
+            && b - t <= 16
+            && img.indices.len() == w * h,
+        "请选择索引图中的单行文字"
+    );
+    let width = (r - l) as usize;
+    let height = (b - t) as usize;
+    let mut pixels = vec![];
+    for y in t..b {
+        pixels.extend_from_slice(
+            &img.indices[y as usize * w + l as usize..y as usize * w + r as usize],
+        );
+    }
+    let bg = dominant(&pixels);
+    let mut ink = vec![0u8; 2 * width];
+    let mut colors = vec![];
+    for (i, c) in pixels.iter().enumerate() {
+        if *c != bg {
+            ink[i / 8] |= 128 >> (i % 8);
+            colors.push(*c);
+        }
+    }
+    let count = text.chars().count();
+    ensure!(
+        count > 0 && count <= width && !colors.is_empty() && !text.contains(['\n', '\r', '\0']),
+        "请核对选区文字"
+    );
+    let advances: Vec<_> = (0..count)
+        .map(|i| (i + 1) * width / count - i * width / count)
+        .collect();
+    Ok(
+        json!({"file":name,"x":l,"y":t,"width":width,"height":height,"scale":1,"font_size":height,"kind":"fixed","text":text,"advances":[advances],"ink":packed(&ink)?,"ink_palette":packed(&colors)?,"background":packed(&vec![bg;16*width])?,"shadow":null,"atlas":null,"styles":{},"limits":area,"placement":{"align":"left","bounds":area}}),
+    )
+}
+pub fn recognize(img: &Raster, name: &str, modules: &Path) -> Result<Vec<Value>> {
+    scan(img, name, &fonts(modules)?)
+}
+fn scan(img: &Raster, name: &str, fonts: &Fonts) -> Result<Vec<Value>> {
+    let w = img.image.width() as usize;
+    let h = img.image.height() as usize;
+    if w < 8 || h < 8 || img.indices.len() != w * h {
+        return Ok(vec![]);
+    }
+    let mut hits = vec![];
+    for size in [12usize, 10, 8] {
+        if size > h {
+            continue;
+        }
+        let mut widths: Vec<_> = fonts
+            .iter()
+            .filter(|((height, _), _)| *height == size)
+            .map(|((_, w), f)| (*w, f))
+            .collect();
+        widths.sort_by_key(|(w, _)| std::cmp::Reverse(*w));
+        let mut cols = vec![0u16; w];
+        let mut bgs = vec![0u8; w];
+        for y in 0..=h - size {
+            for x in 0..w {
+                let mut col = [0u8; 16];
+                for j in 0..size {
+                    col[j] = img.indices[(y + j) * w + x];
+                }
+                let mut majority = 0i32;
+                let mut common = 0;
+                for c in &col[..size] {
+                    if majority == 0 {
+                        common = *c
+                    }
+                    majority += if common == *c { 1 } else { -1 };
+                }
+                bgs[x] = common;
+            }
+            let bg = dominant(&bgs);
+            for (x, mask) in cols.iter_mut().enumerate() {
+                *mask = 0;
+                for j in 0..size {
+                    if img.indices[(y + j) * w + x] != bg {
+                        *mask |= 1 << j;
+                    }
+                }
+            }
+            let mut x = 0;
+            while x < w {
+                let start = x;
+                let mut line = String::new();
+                while let Some((width, c)) = widths.iter().find_map(|(width, font)| {
+                    let c = *font.get(cols.get(x..x + width)?)?;
+                    (c != '\0').then_some((*width, c))
+                }) {
+                    x += width;
+                    line.push(c);
+                }
+                if line.chars().count() >= 2
+                    && line
+                        .chars()
+                        .any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿'|'ｦ'..='ﾟ'))
+                {
+                    let area = [start as i32, y as i32, x as i32, (y + size) as i32];
+                    if !hits.iter().any(|(b, _): &([i32; 4], String)| {
+                        b[0] < area[2] && area[0] < b[2] && b[1] < area[3] && area[1] < b[3]
+                    }) {
+                        hits.push((area, line));
+                    }
+                } else {
+                    x = start + 1;
+                }
+            }
+        }
+    }
+    hits.sort_by_key(|r| (r.0[1], r.0[0]));
+    hits.into_iter()
+        .map(|(b, t)| region(img, name, b, &t))
+        .collect()
+}
+fn collect(root: &Path, dir: &Path, entries: &mut BTreeMap<String, PathBuf>) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for f in fs::read_dir(dir)? {
+        let f = f?;
+        let path = f.path();
+        if f.file_type()?.is_dir() {
+            collect(root, &path, entries)?;
+        } else if f.file_type()?.is_file()
+            && matches!(
+                path.extension()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "bmp" | "png" | "xyz"
+            )
+        {
+            let rel = path
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let key = rel
+                .strip_prefix("Picture/")
+                .filter(|v| !v.contains('/'))
+                .unwrap_or(&rel);
+            entries.insert(key.to_owned(), path);
+        }
+    }
+    Ok(())
+}
+pub fn blocks(layout: &Value) -> Value {
+    let mut files = BTreeMap::<String, Vec<_>>::new();
+    for (id, r) in map(&layout["assets"]) {
+        let name = s(&r["file"]);
+        let suffix = if r["frame"].is_number() {
+            format!("|{}x{}|{}", r["grid"][0], r["grid"][1], r["frame"])
+        } else {
+            String::new()
+        };
+        let text = s(&r["text"]);
+        let block = format!(
+            "#PictureText# {} {id}\n{text}\n##\n",
+            text.matches('\n').count() + 1
+        );
+        for key in [name, name.rsplit_once('.').map(|q| q.0).unwrap_or(name)] {
+            files.entry(format!("{key}{suffix}")).or_default().push((
+                raster::num(&r["y"]),
+                raster::num(&r["x"]),
+                block.clone(),
+            ));
+        }
+    }
+    let mut result = json!({});
+    for (name, mut rows) in files {
+        rows.sort_by_key(|v| (v.0, v.1));
+        result[name] = rows
+            .into_iter()
+            .map(|v| v.2)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into();
+    }
+    result
+}
+pub fn prepare(p: &Paths, modules: &Path, folder: &Path, out: &Events) -> Result<Value> {
+    let mut entries = BTreeMap::new();
+    for d in ["Picture", "Title", "Panorama"] {
+        collect(&p.game, &p.game.join(d), &mut entries)?;
+    }
+    let previous = p.game.join("StringScripts_Origin/PictureText");
+    let mut layout = object(&previous.join("layout.json"))?;
+    let mut records = object(&p.pictures.join("inventory.json"))?;
+    if layout.is_object() && layout.get("assets").is_none() {
+        layout = json!({"assets":{},"picture_types":{},"atlases":[]});
+    }
+    if entries.is_empty() && map(&layout["assets"]).next().is_none() {
+        return Ok(records);
+    }
+    let mut templates = None;
+    let names = entries.into_iter().collect::<Vec<_>>();
+    for (i, batch) in names.chunks(64).enumerate() {
+        out.running()?;
+        out.status(&format!("正在识别图片文字… {}/{}", i * 64, names.len()));
+        if templates.is_none() && batch.iter().any(|(name, _)| records.get(name).is_none()) {
+            templates = Some(fonts(modules)?);
+        }
+        let found: Vec<_> = batch
+            .par_iter()
+            .map(|(name, path)| -> Result<_> {
+                if records.get(name).is_some() {
+                    return Ok(None);
+                }
+                let data = fs::read(path)?;
+                let id = fingerprint(&data);
+                let Ok(img) = Raster::read(path) else {
+                    return Ok(Some((json!({"source":id,"issue":"decode"}), vec![])));
+                };
+                let rows = scan(&img, name, templates.as_ref().unwrap())?;
+                let target = child(&p.pictures.join("original"), name)?;
+                if !target.exists() {
+                    atomic(&target, |w| {
+                        w.write_all(&data)?;
+                        Ok(())
+                    })?;
+                }
+                Ok(Some((
+                    json!({"source":id,"size":[img.image.width(),img.image.height()]}),
+                    rows,
+                )))
+            })
+            .collect::<Result<_>>()?;
+        for ((name, _), found) in batch.iter().zip(found) {
+            let Some((rec, rows)) = found else { continue };
+            records[name] = rec;
+            if !rows.is_empty() {
+                layout["picture_types"][name] = "complex".into();
+            }
+            for (j, row) in rows.into_iter().enumerate() {
+                layout["assets"][format!("{}_{j}", URL_SAFE_NO_PAD.encode(name))] = row;
+            }
+        }
+    }
+    save(&folder.join("layout.json"), &layout)?;
+    save(&folder.join("blocks.json"), &blocks(&layout))?;
+    if previous.join("placements.json").is_file() {
+        fs::copy(
+            previous.join("placements.json"),
+            folder.join("placements.json"),
+        )?;
+    }
+    Ok(records)
+}

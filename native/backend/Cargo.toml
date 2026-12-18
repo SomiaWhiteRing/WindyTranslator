@@ -1,0 +1,30 @@
+[package]
+name = "windy-backend"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+publish = false
+
+[dependencies]
+windy-project-index = { path = "../project_index" }
+anyhow = "1"
+ureq = {version="3",default-features=false,features=["native-tls","json","gzip"]}
+image = {version="0.25",default-features=false,features=["bmp","png"]}
+flate2 = "1"
+png = "0.18"
+encoding_rs = "0.8"
+zip = {version="4",default-features=false,features=["deflate"]}
+base64 = "0.22"
+blake2 = "0.10"
+caseless = "0.2.2"
+csv = "1"
+indexmap = { version = "2", features = ["serde"] }
+rayon = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value","preserve_order"] }
+sha2 = "0.10"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_SystemInformation","Win32_Graphics_Gdi","Win32_Storage_FileSystem","Win32_System_IO","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_System_Com"] }

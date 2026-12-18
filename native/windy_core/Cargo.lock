@@ -282,9 +282,19 @@ dependencies = [
 name = "windy-core"
 version = "0.1.0"
 dependencies = [
- "caseless",
  "indexmap",
  "pyo3",
+ "serde",
+ "serde_json",
+ "windy-project-index",
+]
+
+[[package]]
+name = "windy-project-index"
+version = "0.1.0"
+dependencies = [
+ "caseless",
+ "indexmap",
  "rayon",
  "serde",
  "serde_json",

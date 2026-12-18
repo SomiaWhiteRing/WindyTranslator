@@ -1,0 +1,12 @@
+[package]
+name = "windy-project-index"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+caseless = "0.2.2"
+indexmap = { version = "2", features = ["serde"] }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
