@@ -48,6 +48,10 @@ jobs:
           python scripts/pack_rtp.py
           if ($LASTEXITCODE -ne 0) { throw "RTP build failed." }
 
+      - name: Prepare private Python runtime for Tk tools
+        shell: pwsh
+        run: python -B scripts/prepare_tool_python.py
+
       - name: Assemble native application
         shell: pwsh
         run: |
@@ -55,6 +59,7 @@ jobs:
           $internal = "$dist/_internal"
           New-Item -ItemType Directory -Path "$internal/modules/RTPCollection","$internal/licenses" -Force | Out-Null
           Copy-Item -LiteralPath WindyTranslator.exe -Destination $dist
+          Copy-Item -LiteralPath build/tool-python -Destination "$internal/tool-python" -Recurse
           Copy-Item -LiteralPath build/build-info.json -Destination $internal
           Copy-Item -LiteralPath build/windy-desktop/desktop-licenses.txt -Destination "$internal/licenses"
           foreach ($name in @("EasyRPG", "RPGRewriter", "UberWolf", "PictureFonts", "WOLF", "dict")) {
@@ -76,8 +81,17 @@ jobs:
           if (-not (Test-Path "dist/$env:APP_NAME/_internal/modules")) {
             throw "Expected modules directory inside _internal in the onedir package."
           }
-          if (Get-ChildItem -LiteralPath $internal -Recurse -File | Where-Object { $_.Name -match '^(python.*\.dll|WindyBackend\.exe)$|\.pyd$' }) {
-            throw "Unexpected Python runtime in the native application."
+          $runtime = (Resolve-Path -LiteralPath "$internal/tool-python").Path
+          foreach ($file in @("python.exe", "python311.dll", "python311.zip", "python311._pth", "launch.py", "_tkinter.pyd", "tcl/tcl8.6/init.tcl", "tcl/tk8.6/tk.tcl")) {
+            if (-not (Test-Path -LiteralPath "$runtime/$file" -PathType Leaf)) {
+              throw "Missing tool runtime file: $file"
+            }
+          }
+          if (Get-ChildItem -LiteralPath $internal -Recurse -File | Where-Object {
+            $_.Name -eq "WindyBackend.exe" -or
+              ($_.Name -match '^python.*\.(dll|exe)$|\.pyd$' -and $_.DirectoryName -ne $runtime)
+          }) {
+            throw "Unexpected backend or Python runtime outside the private tool directory."
           }
           if (-not (Test-Path "dist/$env:APP_NAME/_internal/build-info.json")) {
             throw "Expected build identity for website update checks."

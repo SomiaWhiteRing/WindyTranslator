@@ -1,5 +1,5 @@
 //! Each native tool runs in its own process. Built-ins re-enter this executable
-//! through an allowlisted ID. Script tools remain callable by external clients.
+//! through an allowlisted ID. The two Tk tools share a private CPython runtime.
 use super::*;
 use std::{
     collections::{HashMap, HashSet},
@@ -15,15 +15,46 @@ pub struct Tools {
     running: HashSet<String>,
 }
 impl Tools {
-    fn exe(dir: &Path, m: &Value) -> Result<PathBuf> {
+    fn command(root: &Path, dir: &Path, m: &Value) -> Result<std::process::Command> {
         if m["runtime"] == "builtin" {
             ensure!(
                 m["id"] == m["entry"] && builtin::IDS.contains(&s(&m["id"])),
                 "未知内置工具"
             );
-            return Ok(std::env::current_exe()?);
+            let mut cmd = crate::engine::command(&std::env::current_exe()?);
+            cmd.args(["--run-tool", s(&m["id"])]);
+            return Ok(cmd);
         }
         let raw = child(dir, s(&m["entry"]))?;
+        if m["runtime"] == "host_python"
+            && matches!(
+                (s(&m["id"]), s(&m["entry"])),
+                ("rm2k3_asset_auditor", "rm_asset_auditor.py")
+                    | ("rpg_maker_proofreading", "workbench_app.py")
+            )
+        {
+            let runtime = if root.join("_internal").is_dir() {
+                root.join("_internal/tool-python")
+            } else {
+                root.join("build/tool-python")
+            };
+            let interpreter = runtime.join("python.exe");
+            let launcher = runtime.join("launch.py");
+            if interpreter.is_file() && launcher.is_file() && raw.is_file() {
+                ensure!(
+                    raw.canonicalize()?.starts_with(dir.canonicalize()?),
+                    "工具入口无效"
+                );
+                for resource in list(&m["resources"]) {
+                    ensure!(child(dir, s(resource))?.is_file(), "工具资源不存在");
+                }
+                let mut cmd = crate::engine::command(&interpreter);
+                cmd.args(["-I", "-B", "-u", "-X", "utf8"])
+                    .arg(launcher)
+                    .arg(raw);
+                return Ok(cmd);
+            }
+        }
         let exe = match s(&m["runtime"]) {
             "exe" => raw,
             "host_python" => raw.with_extension("exe"),
@@ -36,7 +67,7 @@ impl Tools {
                 && exe.canonicalize()?.starts_with(dir.canonicalize()?),
             "未找到独立工具程序"
         );
-        Ok(exe)
+        Ok(crate::engine::command(&exe))
     }
     pub fn finished(&mut self, id: &str, result: &str, root: &Path, cfg: &Value, out: &Events) {
         self.running.remove(id);
@@ -66,7 +97,7 @@ impl Tools {
                 .iter()
                 .map(|o| json!([o["id"], o["name"]]))
                 .collect::<Vec<_>>();
-            let available = Self::exe(&path, &m).is_ok();
+            let available = Self::command(root, &path, &m).is_ok();
             items.push(json!({"name":m["name"],"id":id,"version":m["version"],"author":m["author"],"description":m["description"],"available":available,"running":self.running.contains(&id),"options":options,"label":m["launch_options_label"].as_str().unwrap_or("启动选项"),"shortcut":m["pro_shortcut"]["short_name"].is_string()}));
             self.manifests.insert(id, m);
         }
@@ -80,7 +111,8 @@ impl Tools {
                 m["pro_shortcut"]["short_name"]
                     .as_str()
                     .unwrap_or("问题审阅"),
-                !self.running.contains(id) && Self::exe(&root.join("tools").join(id), m).is_ok()
+                !self.running.contains(id)
+                    && Self::command(root, &root.join("tools").join(id), m).is_ok()
             ]);
         }
         json!(["问题审阅", false])
@@ -99,17 +131,6 @@ impl Tools {
         let dir = root.join("tools").join(id);
         let external = msg["op"] == "tool_args";
         let builtin = m["runtime"] == "builtin";
-        let exe = if external && !builtin {
-            ensure!(m["runtime"] == "host_python", "该工具不是 Python 脚本");
-            let script = child(&dir, s(&m["entry"]))?;
-            ensure!(
-                script.is_file() && script.extension().is_some_and(|v| v == "py"),
-                "工具入口不存在"
-            );
-            script
-        } else {
-            Self::exe(&dir, m)?
-        };
         let options = list(&m["launch_options"]);
         let option = if msg["option"].is_null() {
             options.first()
@@ -118,6 +139,7 @@ impl Tools {
         };
         ensure!(options.is_empty() || option.is_some(), "启动选项无效");
         if msg["shortcut"] == true {
+            Self::command(root, &dir, m)?;
             cfg["tools"]["pro_shortcut"] = json!({"tool_id":id,"launch_option_id":msg["option"]});
             self.discover(root, cfg, out);
             return Ok(());
@@ -170,14 +192,16 @@ impl Tools {
                 );
                 return Ok(());
             }
-            out.push(json!({"event":"tool_args","entry":exe,"cwd":cwd,"args":args}));
+            ensure!(m["runtime"] == "host_python", "该工具不是 Python 脚本");
+            let script = child(&dir, s(&m["entry"]))?;
+            ensure!(
+                script.is_file() && script.extension().is_some_and(|v| v == "py"),
+                "工具入口不存在"
+            );
+            out.push(json!({"event":"tool_args","entry":script,"cwd":cwd,"args":args}));
             return Ok(());
         }
-        let mut cmd = crate::engine::command(&exe);
-        if builtin {
-            cmd.args(["--run-tool", id]);
-        }
-        let mut process = cmd
+        let mut process = Self::command(root, &dir, m)?
             .current_dir(cwd)
             .args(args)
             .stdin(Stdio::null())

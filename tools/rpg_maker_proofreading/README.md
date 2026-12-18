@@ -218,11 +218,9 @@ v4.4 继续保留 v4.3 的：
 
 ## 运行
 
-Windows 双击：
+在 WindyTranslator 的“小工具”页选择“RPG 制作大师校对工具”，按需选择工程 JSON 或 StringScript。发行包已随附 Python、Tk 和 openpyxl，可离线启动。
 
-`启动工具.bat`
-
-首次运行会按需安装 `openpyxl`。
+以下独立打包和测试步骤适用于本工具原始项目。
 
 ## 打包 EXE
 

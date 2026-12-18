@@ -2,7 +2,7 @@
 
 ## 运行边界
 
-`WindyTranslator.exe` 在同一个进程里运行 Slint 和 Rust 任务线程。界面不启动解释器，不导入 PyO3 扩展，也不查找 Python 虚拟环境。默认配置从 `native/backend/defaults.json` 编译进程序。配置信息、日志、字典和 Works 仍以主程序目录为基准。源码目录使用 `modules`，发行目录使用 `_internal/modules`。
+`WindyTranslator.exe` 在同一个进程里运行 Slint 和 Rust 任务线程。主程序启动和翻译任务不加载 Python，也不查找 Python 虚拟环境。默认配置从 `native/backend/defaults.json` 编译进程序。配置信息、日志、字典和 Works 仍以主程序目录为基准。源码目录使用 `modules`，发行目录使用 `_internal/modules`。
 
 - `native/desktop` 管理窗口和界面模型。消息通过进程内通道传递。图片在内存中传递 RGBA 像素。
 - `native/backend` 管理工程、编辑、图片、翻译 API、字典、引擎工具、配置与更新。外部 EXE 仍负责 EasyRPG Kai 字形、RPGRewriter 的 LCF 转换以及 WOLF 数据转换。
@@ -42,7 +42,13 @@ with WindyClient(r"D:\WindyTranslator\WindyTranslator.exe") as client:
 
 - `builtin` 通过 `WindyTranslator.exe --run-tool <id>` 调用已编译的 Rust 工具。清单中的 `entry` 必须等于已注册的 ID。逻辑位于 `native/backend/src/builtin`，窗口位于 `native/desktop/ui/builtin.slint`。
 - `exe` 可启动独立编译的 Rust 等 Windows 程序。
-- `host_python` 的源码由外部 `WindyClient.run_tool` 使用调用方的解释器和依赖运行。桌面仅可启动脚本同目录下同名的 EXE。主程序及五个内置工具均无需安装 Python。
+- `host_python` 的两个 JerryHOEI 工具由桌面调用私有解释器运行。其他脚本仍可提供同名 EXE，或者由外部 `WindyClient.run_tool` 使用调用方环境运行。
+
+### 两个 Tk 工具的运行环境
+
+发行包的 `_internal/tool-python` 由 `scripts/prepare_tool_python.py` 在构建时生成，源码环境从 `build/tool-python` 加载。运行时只按清单中的 ID 和入口文件名匹配 `rm2k3_asset_auditor/rm_asset_auditor.py` 与 `rpg_maker_proofreading/workbench_app.py`。文件夹中包含 CPython 3.11、裁剪过的标准库、Tcl/Tk、openpyxl、et_xmlfile 和必要的动态库。主程序不会调用系统 Python、pip 或在线安装器。
+
+启动器在子进程中设置 Tk 的库路径，并只为本次运行加入工具自身和公共客户端目录。与 Rust 工具共用工程参数、专业模式快捷入口、日志和退出状态。素材检查器仍用自带的 `resources/lcf2xml.exe`。第三方工具不能仅靠修改作者字段启用这个运行时。
 
 | 工具 ID | 功能 | 主要参数 |
 | --- | --- | --- |
