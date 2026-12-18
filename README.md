@@ -19,7 +19,9 @@
    .\WindyTranslator.exe
    ```
 
-3. 程序支持 `--game "游戏目录"`。主窗口、项目索引、翻译和引擎任务在同一原生进程内运行。EasyRPG、RPGRewriter 和 WOLF 辅助程序保留独立的可执行文件。
+3. 日常开发可以直接运行 `python main.py`。首次启动或缺少 EXE 时，启动器会调用 Cargo 编译并同步主程序。之后仅在 Rust 源码、Slint 界面、构建配置、内嵌资源或 EXE 发生变化时重新检查构建。编译失败时不会启动旧版。直接双击 EXE 会跳过源码检查。
+
+   两种入口均支持 `--game "游戏目录"`。主窗口、项目索引、翻译和引擎任务在同一原生进程内运行。EasyRPG、RPGRewriter 和 WOLF 辅助程序保留独立的可执行文件。
 
    已有发行目录可直接启动。源码环境若缺少离线 RTP 库，可用 `python scripts/pack_rtp.py` 从原始资源生成。构建机也可以用 `python scripts/compile_desktop.py` 编译并生成依赖声明。上述维护脚本不参与程序运行。
 
