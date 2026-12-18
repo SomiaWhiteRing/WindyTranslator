@@ -16,7 +16,7 @@ from core.tasks.translate import _is_reusable_translation_result, _reuse_transla
 from core.utils import control_tokens, output_mode
 from core.utils.file_system import write_json_atomic
 from core.utils.task_control import WorkBusyError, exclusive_work
-from tools.translation_issue_review.paused_review import load_paused_entries
+from core.tasks.paused_review import load_paused_entries
 
 
 class ProgressProject:

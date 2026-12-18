@@ -1,6 +1,7 @@
 //! One Rust session per window or external client. A single task thread owns
 //! the project, so a save and a background refresh cannot publish mixed data.
 pub mod api;
+pub mod builtin;
 mod correction;
 pub mod dictionary;
 mod engine;
@@ -33,7 +34,19 @@ use std::{
     sync::mpsc::Receiver,
 };
 
+enum Incoming {
+    Request(Value),
+    UpdateChecked,
+    ToolLog(String),
+    ToolFinished {
+        id: String,
+        game: Option<PathBuf>,
+        result: String,
+    },
+}
+
 pub struct Events {
+    queue: std::sync::mpsc::Sender<Incoming>,
     send: Box<dyn Fn(Value, Option<image::RgbaImage>) + Send>,
     epoch: u64,
     stop: Arc<AtomicBool>,
@@ -460,7 +473,9 @@ impl Session {
                     &mut self.cfg,
                     &self.out,
                 )?;
-                self.save_config()?;
+                if msg["shortcut"] == true {
+                    self.save_config()?;
+                }
                 self.state();
             }
             "action"
@@ -532,18 +547,21 @@ pub fn run(
     let cancel = stop.clone();
     let (queue, inbox) = std::sync::mpsc::channel();
     let background = queue.clone();
+    let tools_queue = queue.clone();
     std::thread::spawn(move || {
         for msg in requests {
             let close = msg["op"] == "close";
             if close {
                 cancel.store(true, Ordering::Relaxed);
             }
-            if queue.send(Some(msg)).is_err() || close {
-                break;
+            if queue.send(Incoming::Request(msg)).is_err() || close {
+                return;
             }
         }
+        let _ = queue.send(Incoming::Request(json!({"op":"close"})));
     });
     let out = Events {
+        queue: tools_queue,
         logfile,
         stop,
         send: Box::new(send),
@@ -599,25 +617,49 @@ pub fn run(
         let root = app.root.clone();
         startup = Some(std::thread::spawn(move || {
             let result = updates::check(&root);
-            let _ = background.send(None);
+            let _ = background.send(Incoming::UpdateChecked);
             result
         }));
     } else {
         drop(background);
     }
     for item in inbox {
-        let Some(msg) = item else {
-            if let Some(Ok(Ok(info))) = startup.take().map(|handle| handle.join()) {
-                if info["installedRelease"].is_object()
-                    && app.cfg["updates"]["check_on_startup"] == true
+        let msg = match item {
+            Incoming::Request(msg) => msg,
+            Incoming::ToolLog(text) => {
+                app.out.push(json!({"event":"tool_log","text":text}));
+                continue;
+            }
+            Incoming::ToolFinished { id, game, result } => {
+                app.tools
+                    .finished(&id, &result, &app.root, &app.cfg, &app.out);
+                app.state();
+                if id == "translation_issue_review"
+                    && game
+                        .as_ref()
+                        .is_some_and(|path| app.paths.as_ref().is_some_and(|p| p.game == *path))
                     && app.photos.is_none()
                     && app.pairs.name.is_empty()
-                    && app.choice.is_empty()
                 {
-                    app.show_update(info);
+                    if let Err(e) = app.reload() {
+                        app.out.log(&e.to_string());
+                    }
                 }
+                continue;
             }
-            continue;
+            Incoming::UpdateChecked => {
+                if let Some(Ok(Ok(info))) = startup.take().map(|handle| handle.join()) {
+                    if info["installedRelease"].is_object()
+                        && app.cfg["updates"]["check_on_startup"] == true
+                        && app.photos.is_none()
+                        && app.pairs.name.is_empty()
+                        && app.choice.is_empty()
+                    {
+                        app.show_update(info);
+                    }
+                }
+                continue;
+            }
         };
         if msg["op"] == "close" {
             if valid && app.dirty {

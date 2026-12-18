@@ -33,26 +33,26 @@ Save01.lsd.map-refresh.<UTC时间>.<校验值>.bak
 
 ## 命令行
 
-以下命令在小工具目录中运行。
+在 WindyTranslator.exe 所在目录打开 PowerShell 后运行。
 
 ```powershell
 # 选择存档并处理
-python save_refresh.py --project "D:\Game"
+.\WindyTranslator.exe --run-tool rm2k3_save_refresh --project "D:\Game" | Out-Host
 
 # 只读预览
-python save_refresh.py --project "D:\Game" --dry-run
+.\WindyTranslator.exe --run-tool rm2k3_save_refresh --project "D:\Game" --dry-run | Out-Host
 
 # 只处理指定存档
-python save_refresh.py --project "D:\Game" --save "Save01.lsd"
+.\WindyTranslator.exe --run-tool rm2k3_save_refresh --project "D:\Game" --save "Save01.lsd" | Out-Host
 
 # 已关闭游戏并了解重置范围，免弹窗处理
-python save_refresh.py --project "D:\Game" --save "Save01.lsd" --apply --acknowledge-reset
+.\WindyTranslator.exe --run-tool rm2k3_save_refresh --project "D:\Game" --save "Save01.lsd" --apply --acknowledge-reset | Out-Host
 
 # 免弹窗处理，不创建备份
-python save_refresh.py --project "D:\Game" --save "Save01.lsd" --apply --acknowledge-reset --no-backup
+.\WindyTranslator.exe --run-tool rm2k3_save_refresh --project "D:\Game" --save "Save01.lsd" --apply --acknowledge-reset --no-backup | Out-Host
 
 # 恢复备份，BACKUP 替换为备份的完整路径
-python save_refresh.py --project "D:\Game" --save "Save01.lsd" --restore-backup "BACKUP"
+.\WindyTranslator.exe --run-tool rm2k3_save_refresh --project "D:\Game" --save "Save01.lsd" --restore-backup "BACKUP" | Out-Host
 ```
 
 免弹窗重载时，未指定 `--save` 则处理全部待更新存档。`--no-backup` 仅用于免弹窗重载；恢复备份可用 `--acknowledge-reset` 跳过确认。

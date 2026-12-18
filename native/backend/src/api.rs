@@ -197,7 +197,7 @@ pub fn validate(meta: &Value, original: &str, value: &str) -> Result<()> {
     }
     Ok(())
 }
-fn protect(text: &str) -> (String, Vec<(String, String)>) {
+pub(crate) fn protect(text: &str) -> (String, Vec<(String, String)>) {
     let mut prefix = "C".to_owned();
     while text.contains(&format!("[[{prefix}")) {
         prefix.push('_');

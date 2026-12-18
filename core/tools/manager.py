@@ -10,7 +10,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 SUPPORTED_ARGUMENT_TYPES = {"game_path", "current_game_file", "modules", "fixed", "target_language"}
-SUPPORTED_RUNTIMES = {"host_python", "exe"}
+SUPPORTED_RUNTIMES = {"host_python", "exe", "builtin"}
+BUILTIN_TOOLS = {
+    "database_name_repair", "install_mojibake_rtp", "rm2k3_save_refresh",
+    "text_word_counter", "translation_issue_review",
+}
 SUPPORTED_CATEGORIES = {"gui", "cli"}
 
 
@@ -186,7 +190,12 @@ def load_manifest(path: Path) -> ToolManifest:
     category = payload.get("category", "gui")
     if category not in SUPPORTED_CATEGORIES:
         raise ToolSpecError(f"不支持的 category: {category}")
-    entry = _safe_relative(root, payload.get("entry"), "entry")
+    if runtime == "builtin":
+        if tool_id not in BUILTIN_TOOLS or payload.get("entry") != tool_id:
+            raise ToolSpecError("未知内置工具")
+        entry = root.parent.parent / "WindyTranslator.exe"
+    else:
+        entry = _safe_relative(root, payload.get("entry"), "entry")
     working_directory = _safe_relative(root, payload.get("working_directory", "."), "working_directory")
     resources = tuple(_safe_relative(root, value, "resource") for value in payload.get("resources", []))
     launch_options = _parse_launch_options(payload.get("launch_options"))
@@ -254,7 +263,9 @@ class ToolManager:
     def build_command(self, manifest: ToolManifest, values: dict[str, Any], host_executable: str | list[str] | None = None,
                       option_id: str | None = None) -> list[str]:
         command: list[str]
-        if manifest.runtime == "exe":
+        if manifest.runtime == "builtin":
+            command = [str(manifest.entry), "--run-tool", manifest.id]
+        elif manifest.runtime == "exe":
             command = [str(manifest.entry)]
         else:
             host = host_executable if isinstance(host_executable, list) else [host_executable or sys.executable]
@@ -290,7 +301,7 @@ class ToolManager:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            encoding=locale.getpreferredencoding(False),
+            encoding="utf-8" if manifest.runtime == "builtin" else locale.getpreferredencoding(False),
             errors="replace",
             shell=False,
             creationflags=creationflags,

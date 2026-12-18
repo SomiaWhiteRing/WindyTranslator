@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod bridge;
+mod builtin;
 mod dialogs;
 mod pairs;
 mod pictures;
@@ -641,6 +642,12 @@ impl Desktop {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--run-tool")
+    {
+        std::process::exit(builtin::run());
+    }
     if std::env::args_os().nth(1).is_some_and(|a| a == "--stdio") {
         return bridge::stdio();
     }

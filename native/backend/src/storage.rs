@@ -75,17 +75,24 @@ pub fn path_key(path: &Path) -> Result<String> {
         }
         base.canonicalize()?.join(path.strip_prefix(base)?)
     };
-    let text = real.to_string_lossy();
+    let text = display_path(&real);
+    Ok(if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    })
+}
+pub(crate) fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
     if cfg!(windows) {
-        let normal = text.trim_start_matches(r"\\?\");
-        return Ok(if let Some(unc) = normal.strip_prefix(r"UNC\") {
-            format!(r"\\{unc}")
-        } else {
-            normal.to_string()
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
         }
-        .to_lowercase());
+        if let Some(local) = text.strip_prefix(r"\\?\") {
+            return local.to_owned();
+        }
     }
-    Ok(text.into_owned())
+    text.into_owned()
 }
 pub fn game_name(game: &Path) -> Result<String> {
     let mut s = game

@@ -34,9 +34,25 @@ with WindyClient(r"D:\WindyTranslator\WindyTranslator.exe") as client:
 | 选择图片 | `client.request("picture", action="choose", name=filename)` |
 | 关闭图片 | `client.request("picture", action="close")` |
 | 读取外部文件变化 | `client.request("refresh")` |
-| 外部字数统计脚本 | `client.run_tool("text_word_counter", "original").wait()` |
+| 内置字数统计 | `client.run_tool("text_word_counter", "original").wait()` |
 
-Python 脚本工具使用调用方自己的解释器和依赖。工具清单的参数解析在 Rust 端完成。桌面的小工具页直接启动独立 EXE，只有 Python 源码的工具可从外部客户端运行。程序不会自行寻找或安装解释器。
+## 小工具
+
+桌面读取 `tools/<id>/manifest.json`，解析工程路径、资源和启动选项。工具在独立子进程运行，主窗口接收输出和退出码。可用的运行方式见[接入规范](../tools/小工具文档.md)。
+
+- `builtin` 通过 `WindyTranslator.exe --run-tool <id>` 调用已编译的 Rust 工具。清单中的 `entry` 必须等于已注册的 ID。逻辑位于 `native/backend/src/builtin`，窗口位于 `native/desktop/ui/builtin.slint`。
+- `exe` 可启动独立编译的 Rust 等 Windows 程序。
+- `host_python` 的源码由外部 `WindyClient.run_tool` 使用调用方的解释器和依赖运行。桌面仅可启动脚本同目录下同名的 EXE。主程序及五个内置工具均无需安装 Python。
+
+| 工具 ID | 功能 | 主要参数 |
+| --- | --- | --- |
+| `database_name_repair` | 数据库名称修正 | `--project`、`--rpgrewriter`、`--easyrpg` |
+| `install_mojibake_rtp` | 补齐乱码 RTP | `--project`、`--rtp-collection` |
+| `rm2k3_save_refresh` | 存档地图重载 | [存档选择、备份及恢复](../tools/rm2k3_save_refresh/README.md) |
+| `text_word_counter` | 原文或译文字数统计 | [统计命令](../tools/text_word_counter/README.md) |
+| `translation_issue_review` | 译文问题审阅 | `--translated-dir`、`--game-path`、`--initial-fallback-csv`、`--font-language` |
+
+单独运行 `WindyTranslator.exe --run-tool translation_issue_review` 可选文件并另存为。传入译文路径或目录时进入工程模式，保存或关闭时写回已确认的修改。旧的规则文件仍使用 `.linecheck_rules.json`，使用 Rust 的 fancy-regex 引擎，支持常用捕获组、前后查找和替换引用。复杂 Python 正则可能有语法差异，请先预览再应用。
 
 ## 进程协议
 

@@ -72,8 +72,11 @@ pub fn browse() -> Option<String> {
     None
 }
 pub fn detect_encoding(p: &Paths, modules: &Path) -> Result<String> {
-    let output = command(&modules.join("EasyRPG/Player.exe"))
-        .current_dir(&p.game)
+    detect_with_player(&p.game, &modules.join("EasyRPG/Player.exe"))
+}
+pub(crate) fn detect_with_player(game: &Path, player: &Path) -> Result<String> {
+    let output = command(player)
+        .current_dir(game)
         .arg("--detect-encoding")
         .output()?;
     ensure!(output.status.success(), "EasyRPG 编码检测失败");
@@ -163,18 +166,40 @@ fn install_rtp(p: &Paths, modules: &Path, cfg: &Value) -> Result<()> {
     if selected.is_empty() {
         return Ok(());
     }
-    let mut zip = zip::ZipArchive::new(fs::File::open(
-        modules.join("RTPCollection/rtp-content.zip"),
-    )?)?;
+    install_packs(
+        &p.game,
+        &modules.join("RTPCollection/rtp-content.zip"),
+        selected.into_iter().map(String::as_str),
+    )
+}
+pub(crate) fn install_packs<'a>(
+    game: &Path,
+    archive: &Path,
+    selected: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let mut zip = zip::ZipArchive::new(fs::File::open(archive)?)?;
     let manifest: Value = serde_json::from_reader(zip.by_name("manifest.json")?)?;
     ensure!(manifest["schema"] == 1, "不支持的 RTP 资源库");
     for pack in selected {
-        for record in list(&manifest["packs"][pack]) {
+        let entries = manifest["packs"][pack]
+            .as_array()
+            .context("未知 RTP 类型")?;
+        for record in entries {
             if record["directory"] == true {
                 continue;
             }
-            let raw = STANDARD.decode(s(&record["name"]))?;
-            let enc = match pack.as_str() {
+            let mut raw = STANDARD.decode(s(&record["name"]))?;
+            // The original RTP ZIP writer changed trail byte 0x5c into 0x2f.
+            if matches!(pack, "2000fix" | "2003zh_tw") {
+                if let Some(first) = raw.iter().position(|b| *b == b'/') {
+                    for b in &mut raw[first + 1..] {
+                        if *b == b'/' {
+                            *b = b'\\';
+                        }
+                    }
+                }
+            }
+            let enc = match pack {
                 "2000fix" => encoding_rs::GBK,
                 "2003zh_tw" => encoding_rs::BIG5,
                 _ if std::str::from_utf8(&raw).is_ok() => encoding_rs::UTF_8,
@@ -182,7 +207,8 @@ fn install_rtp(p: &Paths, modules: &Path, cfg: &Value) -> Result<()> {
             };
             let (name, _, bad) = enc.decode(&raw);
             ensure!(!bad, "RTP 文件名解码失败");
-            let target = child(&p.game, &name)?;
+            ensure!(!name.contains(['\\', ':']), "无效的 RTP 路径：{name}");
+            let target = child(game, &name)?;
             if target.exists()
                 || target
                     .extension()
@@ -199,15 +225,28 @@ fn install_rtp(p: &Paths, modules: &Path, cfg: &Value) -> Result<()> {
                 record["size"] == bytes.len() && format!("{:x}", Sha256::digest(&bytes)) == hash,
                 "RTP 资源校验失败"
             );
-            fs::create_dir_all(target.parent().unwrap())?;
-            fs::File::create_new(target)?.write_all(&bytes)?;
+            let dir = target.parent().unwrap();
+            fs::create_dir_all(dir)?;
+            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            temp.write_all(&bytes)?;
+            temp.persist_noclobber(target)?;
         }
     }
     Ok(())
 }
 fn rewrite(modules: &Path, dir: &Path, args: &[&str], answer: bool) -> Result<()> {
-    let mut cmd = command(&modules.join("RPGRewriter/RPGRewriter.exe"));
-    cmd.current_dir(dir).arg(dir.join("RPG_RT.lmt")).args(args);
+    run_rewriter(
+        &modules.join("RPGRewriter/RPGRewriter.exe"),
+        dir,
+        args,
+        answer,
+    )
+}
+pub(crate) fn run_rewriter(exe: &Path, dir: &Path, args: &[&str], answer: bool) -> Result<()> {
+    let mut cmd = command(exe);
+    // RPGRewriter rejects Win32 verbatim paths but still exits with code zero.
+    let dir = PathBuf::from(crate::storage::display_path(&std::path::absolute(dir)?));
+    cmd.current_dir(&dir).arg(dir.join("RPG_RT.lmt")).args(args);
     let mut process = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

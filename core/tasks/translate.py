@@ -392,7 +392,7 @@ class _TranslationJob:
                     file_name, owner_key = translation_owner(self.source, (name, key))
                     owners.setdefault(file_name, set()).add(owner_key)
             self.selected = owners
-            from tools.translation_issue_review.paused_review import load_paused_entries
+            from core.tasks.paused_review import load_paused_entries
             self.previous_issues = load_paused_entries(Path(self.result_path), self.previous)
             self.results = {name: dict(rows) for name, rows in self.previous.items()}
         existing_success_count = 0

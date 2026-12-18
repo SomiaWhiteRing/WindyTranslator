@@ -6,8 +6,8 @@
   "author": "WindyTranslator",
   "description": "安装乱码版本的RTP（可能对某些奇怪的BUG有效？）",
   "category": "cli",
-  "runtime": "host_python",
-  "entry": "install_mojibake_rtp.py",
+  "runtime": "builtin",
+  "entry": "install_mojibake_rtp",
   "working_directory": ".",
   "arguments": [
     {

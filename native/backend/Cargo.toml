@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 windy-project-index = { path = "../project_index" }
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+fancy-regex = "0.16"
 ureq = {version="3",default-features=false,features=["native-tls","json","gzip"]}
 image = {version="0.25",default-features=false,features=["bmp","png"]}
 flate2 = "1"
@@ -27,4 +29,4 @@ sha2 = "0.10"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_SystemInformation","Win32_Graphics_Gdi","Win32_Storage_FileSystem","Win32_System_IO","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_System_Com"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_SystemInformation","Win32_Graphics_Gdi","Win32_Storage_FileSystem","Win32_System_IO","Win32_UI_Controls_Dialogs","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_System_Com"] }

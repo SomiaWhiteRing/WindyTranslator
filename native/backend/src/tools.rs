@@ -1,31 +1,47 @@
-//! Standalone tools are separate processes. A host_python manifest can ship a
-//! sibling executable; no interpreter lookup or script execution in the desktop.
+//! Each native tool runs in its own process. Built-ins re-enter this executable
+//! through an allowlisted ID. Script tools remain callable by external clients.
 use super::*;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
-    process::{Child, Command},
+    io::{BufRead, BufReader},
+    process::Stdio,
+    thread,
 };
+
 #[derive(Default)]
 pub struct Tools {
     manifests: HashMap<String, Value>,
-    children: HashMap<String, Child>,
+    running: HashSet<String>,
 }
 impl Tools {
     fn exe(dir: &Path, m: &Value) -> Result<PathBuf> {
+        if m["runtime"] == "builtin" {
+            ensure!(
+                m["id"] == m["entry"] && builtin::IDS.contains(&s(&m["id"])),
+                "未知内置工具"
+            );
+            return Ok(std::env::current_exe()?);
+        }
         let raw = child(dir, s(&m["entry"]))?;
-        let exe = if m["runtime"] == "exe" {
-            raw
-        } else {
-            raw.with_extension("exe")
+        let exe = match s(&m["runtime"]) {
+            "exe" => raw,
+            "host_python" => raw.with_extension("exe"),
+            _ => bail!("不支持的工具类型"),
         };
         ensure!(
             exe.extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                && exe.is_file(),
+                && exe.is_file()
+                && exe.canonicalize()?.starts_with(dir.canonicalize()?),
             "未找到独立工具程序"
         );
         Ok(exe)
+    }
+    pub fn finished(&mut self, id: &str, result: &str, root: &Path, cfg: &Value, out: &Events) {
+        self.running.remove(id);
+        out.push(json!({"event":"tool_log","text":result}));
+        self.discover(root, cfg, out);
     }
     pub fn discover(&mut self, root: &Path, cfg: &Value, out: &Events) {
         self.manifests.clear();
@@ -51,7 +67,7 @@ impl Tools {
                 .map(|o| json!([o["id"], o["name"]]))
                 .collect::<Vec<_>>();
             let available = Self::exe(&path, &m).is_ok();
-            items.push(json!({"name":m["name"],"id":id,"version":m["version"],"author":m["author"],"description":m["description"],"available":available,"options":options,"label":m["launch_options_label"].as_str().unwrap_or("启动选项"),"shortcut":m["pro_shortcut"]["short_name"].is_string()}));
+            items.push(json!({"name":m["name"],"id":id,"version":m["version"],"author":m["author"],"description":m["description"],"available":available,"running":self.running.contains(&id),"options":options,"label":m["launch_options_label"].as_str().unwrap_or("启动选项"),"shortcut":m["pro_shortcut"]["short_name"].is_string()}));
             self.manifests.insert(id, m);
         }
         items.sort_by(|a, b| s(&a["id"]).cmp(s(&b["id"])));
@@ -64,7 +80,7 @@ impl Tools {
                 m["pro_shortcut"]["short_name"]
                     .as_str()
                     .unwrap_or("问题审阅"),
-                Self::exe(&root.join("tools").join(id), m).is_ok()
+                !self.running.contains(id) && Self::exe(&root.join("tools").join(id), m).is_ok()
             ]);
         }
         json!(["问题审阅", false])
@@ -82,7 +98,8 @@ impl Tools {
         let m = self.manifests.get(id).context("工具不可用")?;
         let dir = root.join("tools").join(id);
         let external = msg["op"] == "tool_args";
-        let exe = if external {
+        let builtin = m["runtime"] == "builtin";
+        let exe = if external && !builtin {
             ensure!(m["runtime"] == "host_python", "该工具不是 Python 脚本");
             let script = child(&dir, s(&m["entry"]))?;
             ensure!(
@@ -105,9 +122,7 @@ impl Tools {
             self.discover(root, cfg, out);
             return Ok(());
         }
-        if let Some(child) = self.children.get_mut(id) {
-            ensure!(child.try_wait()?.is_some(), "工具已在运行");
-        }
+        ensure!(!self.running.contains(id), "工具已在运行");
         let cwd = child(&dir, m["working_directory"].as_str().unwrap_or("."))?;
         let mut args = Vec::<String>::new();
         for a in list(&option.unwrap_or(m)["arguments"]) {
@@ -149,13 +164,58 @@ impl Tools {
             args.push(path.to_string_lossy().to_string());
         }
         if external {
+            if builtin {
+                out.push(
+                    json!({"event":"tool_args","runtime":"builtin","id":id,"cwd":cwd,"args":args}),
+                );
+                return Ok(());
+            }
             out.push(json!({"event":"tool_args","entry":exe,"cwd":cwd,"args":args}));
             return Ok(());
         }
-        let mut cmd = Command::new(exe);
-        cmd.current_dir(cwd).args(args);
-        self.children.insert(id.into(), cmd.spawn()?);
-        out.push(json!({"event":"tool_log","text":format!("已启动：{}",s(&m["name"]))}));
+        let mut cmd = crate::engine::command(&exe);
+        if builtin {
+            cmd.args(["--run-tool", id]);
+        }
+        let mut process = cmd
+            .current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let display = s(&m["name"]).to_owned();
+        self.running.insert(id.into());
+        out.push(json!({"event":"tool_log","text":format!("已启动：{display}")}));
+        self.discover(root, cfg, out);
+        let id = id.to_owned();
+        let game = p.map(|p| p.game.clone());
+        let queue = out.queue.clone();
+        let stdout = process.stdout.take().unwrap();
+        let stderr = process.stderr.take().unwrap();
+        thread::spawn(move || {
+            let read = |pipe: Box<dyn std::io::Read + Send>| {
+                let queue = queue.clone();
+                let tag = display.clone();
+                thread::spawn(move || {
+                    for bytes in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+                        let line = String::from_utf8_lossy(&bytes);
+                        let _ =
+                            queue.send(Incoming::ToolLog(format!("[{tag}] {}", line.trim_end())));
+                    }
+                })
+            };
+            let a = read(Box::new(stdout));
+            let b = read(Box::new(stderr));
+            let code = process.wait().ok().and_then(|v| v.code()).unwrap_or(-1);
+            let _ = a.join();
+            let _ = b.join();
+            let _ = queue.send(Incoming::ToolFinished {
+                id,
+                game,
+                result: format!("[{display}] 工具已退出，退出码：{code}"),
+            });
+        });
         Ok(())
     }
     pub fn action(
@@ -180,7 +240,7 @@ impl Tools {
                 )?;
             }
             "tools_folder" => {
-                Command::new("explorer.exe")
+                std::process::Command::new("explorer.exe")
                     .arg(root.join("tools"))
                     .spawn()?;
             }

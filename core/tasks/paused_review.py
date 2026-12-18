@@ -1,4 +1,4 @@
-"""Find paused items in the current project; never persist a draft as a translation."""
+"""Read paused items for legacy Python callers without persisting draft translations."""
 import json
 import re
 

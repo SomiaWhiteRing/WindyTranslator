@@ -10,6 +10,7 @@ name = "WindyTranslator"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
 windy-backend = { path = "../backend" }
 slint = { version = "=1.18.1", default-features = false, features = ["std","compat-1-18","backend-winit","unstable-fontique-011","renderer-femtovg","renderer-software"] }
 serde_json = "1"

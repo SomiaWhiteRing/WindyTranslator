@@ -6,8 +6,8 @@
   "author": "WindyTranslator",
   "description": "统计当前游戏原文或译文 JSON 的文本规模。",
   "category": "cli",
-  "runtime": "host_python",
-  "entry": "word_counter.py",
+  "runtime": "builtin",
+  "entry": "text_word_counter",
   "working_directory": ".",
   "launch_options_label": "统计内容",
   "launch_options": [

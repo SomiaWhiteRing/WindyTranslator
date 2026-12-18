@@ -1,0 +1,238 @@
+import { ListView, TextEdit } from "std-widgets.slint";
+import { Caption, Action, Frame, Tick, Option, Input, Drop, Tab } from "common.slint";
+
+export struct SaveRow { name:string, map:string, modified:string, status:string, enabled:bool, selected:bool }
+export component SavePicker inherits Window {
+    title:"存档地图重载";
+    in property <image> app-icon;
+    icon:root.app-icon;
+    background:#dcdad5; default-font-family:"Microsoft YaHei UI"; default-font-size:13px;
+    preferred-width:810px; preferred-height:510px; min-width:730px; min-height:420px;
+    in property <string> game;
+    in property <string> warning;
+    in property <[SaveRow]> rows;
+    in property <int> count;
+    in-out property <bool> backup:true;
+    callback toggle(int);
+    callback finish(bool);
+    init=>{keys.focus();}
+    keys:=FocusScope {key-pressed(e)=>{if e.text==Key.Escape{root.finish(false);return accept;}return reject;}}
+    Caption {x:16px;y:10px;height:24px;width:parent.width - 32px;text:"当前游戏目录："+root.game;}
+    Caption {x:16px;y:42px;height:23px;text:"选择存档（最新在前）";}
+    Frame {
+        x:16px;y:69px;width:parent.width - 32px;height:parent.height - 252px;
+        for label[i] in ["存档","地图","修改时间","状态"]:Caption{
+            x:12px+parent.width*[0,0.31,0.43,0.73][i];y:0;height:27px;text:label;
+        }
+        Rectangle {x:2px;y:27px;width:parent.width - 4px;height:parent.height - 29px;background:white;
+            ListView {
+                for item[i] in root.rows:Rectangle{
+                    height:32px;
+                    background:item.selected ? #e2f1e5 : touch.has-hover && item.enabled ? #f3f5f6 : white;
+                    Tick { x:10px;checked:item.selected;unavailable:!item.enabled; }
+                    for txt[j] in [item.name,item.map,item.modified,item.status]:Caption{
+                        x:j==0 ? 31px : 12px+(parent.width+18px)*[0,0.31,0.43,0.73][j];
+                        width:parent.width*[0.26,0.1,0.28,0.22][j];
+                        text:txt;color:item.enabled ? black : #706d65;
+                    }
+                    touch:=TouchArea {enabled:item.enabled;clicked=>{root.toggle(i);}}
+                }
+            }
+        }
+    }
+    Option {x:16px;y:parent.height - 174px;width:136px;height:24px;chosen:root.backup;label:"处理前备份";clicked=>{root.backup=!root.backup;}}
+    Text {x:16px;y:parent.height - 142px;width:parent.width - 32px;height:91px;color:black;wrap:word-wrap;text:root.warning;}
+    Action {x:parent.width - 280px;y:parent.height - 49px;width:88px;height:32px;label:"取消";clicked=>{root.finish(false);}}
+    Action {x:parent.width - 184px;y:parent.height - 49px;width:168px;height:32px;label:"更新所选存档（"+root.count+"）";enabled:root.count>0;clicked=>{root.finish(true);}}
+}
+
+export struct WidthRow { contents:string, overflow:bool }
+export struct ReviewRow { cells:[string], issue:bool, dirty:bool }
+export struct RuleRow { cells:[string], enabled:bool }
+component ReviewCell inherits Caption {
+    in property <int> cell-index;
+    in property <length> total;
+    x:4px+total*[0,0.16,0.26,0.36,0.52,0.59,0.68,0.875][cell-index];
+    width:total*[0.16,0.1,0.10,0.16,0.07,0.09,0.195,0.125][cell-index] - 5px;
+    font-size:12px;
+}
+export component ReviewWindow inherits Window {
+    in property <bool> integrated;
+    in property <image> app-icon;
+    icon:root.app-icon;
+    title:integrated ? "译文问题审阅器" : "译文行宽检查器";
+    preferred-width:integrated ? 1280px : 1500px; preferred-height:integrated ? 820px : 920px;
+    min-width:1000px; min-height:670px;
+    background:#dcdad5;default-font-family:"Microsoft YaHei UI"; default-font-size:13px;
+    in-out property <string> path;
+    in-out property <string> file-filter;
+    in-out property <string> speaker-filter;
+    in-out property <string> keyword;
+    in-out property <int> filter-index;
+    in-out property <bool> auto-apply;
+    in property <[ReviewRow]> entries;
+    in property <int> selected:-1;
+    in property <string> stats;
+    in property <string> overview;
+    in property <string> original;
+    in-out property <string> translation;
+    in property <string> status;
+    in property <[WidthRow]> metrics;
+    in property <[RuleRow]> rules;
+    in property <int> selected-rule:-1;
+    in-out property <int> scope;
+    in property <string> preview;
+    in-out property <bool> rule-edit;
+    in-out property <string> rule-name;
+    in-out property <string> pattern;
+    in-out property <string> replacement;
+    in-out property <bool> enabled-rule;
+    in-out property <bool> ignore-case;
+    in-out property <bool> multiline;
+    in-out property <bool> dot-all;
+    in-out property <bool> verbose;
+    in-out property <bool> show-rules;
+    callback command(string);
+    callback select(int);
+    callback choose-rule(int);
+    callback changed-text(string);
+    public function see(i:int){
+        if i<=0 {entries-list.content-y=0px;}
+        else if i*28px + entries-list.content-y<0px {entries-list.content-y=-i*28px;}
+        else if (i+1)*28px + entries-list.content-y>entries-list.height {entries-list.content-y=entries-list.height - (i+1)*28px;}
+    }
+    FocusScope {
+        key-pressed(e)=>{
+            if root.rule-edit {if e.text==Key.Escape {root.rule-edit=false;return accept;}return reject;}
+            if e.modifiers.control && e.text=="s" {root.command("save");return accept;}
+            if e.modifiers.control && e.text==Key.Return {root.command("apply");return accept;}
+            if e.text==Key.PageUp || e.text==Key.PageDown {root.select(root.selected+(e.text==Key.PageUp ? -1 : 1));return accept;}
+            return reject;
+        }
+        if !root.integrated: HorizontalLayout {
+            x:12px;y:8px;width:parent.width - 24px;height:31px;spacing:7px;
+            Caption {text:"文件";width:38px;}
+            Input {value <=> root.path;accept=>{root.command("load");}}
+            Action {width:110px;label:"选择文件...";clicked=>{root.command("browse");}}
+        }
+        HorizontalLayout {
+            x:12px;y:root.integrated ? 10px : 46px;width:parent.width - 24px;height:33px;spacing:8px;
+            Option {width:196px;label:"切换条目时自动应用更改";chosen:root.auto-apply;clicked=>{root.auto-apply=!root.auto-apply;}}
+            Action {label:"恢复本条原译文";enabled:root.selected>=0;clicked=>{root.command("restore");}}
+            Action {label:"应用本条修改";enabled:root.selected>=0;clicked=>{root.command("apply");}}
+            Action {label:root.integrated ? "保存到翻译 JSON" : "保存另存为";clicked=>{root.command("save");}}
+        }
+        left:=Rectangle {
+            x:12px;y:root.integrated ? 53px : 89px;width:parent.width*0.455 - 14px;height:parent.height - self.y - 41px;
+            Caption {x:1px;y:0;height:21px;text:"筛选";}
+            Frame {
+                x:0;y:22px;width:parent.width;height:143px;
+                for title[i] in ["视图","文件名","说话人","关键词"]:Caption {
+                    x:9px;y:7px+33px*i;height:26px;text:title;
+                }
+                Drop {x:73px;y:8px;width:parent.width - 84px;height:26px;options:["回退+超限","仅回退","仅超限","已修改","全部已加载"];pick <=> root.filter-index;picked(i)=>{root.command("filter");}}
+                Input {x:73px;y:41px;width:parent.width - 84px;height:26px;value <=> root.file-filter;accept=>{root.command("filter");}}
+                Input {x:73px;y:74px;width:parent.width - 84px;height:26px;value <=> root.speaker-filter;accept=>{root.command("filter");}}
+                Input {x:73px;y:107px;width:parent.width - 84px;height:26px;value <=> root.keyword;accept=>{root.command("filter");}}
+            }
+            Caption {x:1px;y:171px;width:parent.width - 175px;height:28px;text:root.stats;}
+            Action {x:parent.width - 168px;y:170px;height:30px;width:93px;label:"应用筛选";clicked=>{root.command("filter");}}
+            Action {x:parent.width - 69px;y:170px;height:30px;width:69px;label:"清空";clicked=>{root.command("clear");}}
+            Caption {x:1px;y:205px;height:24px;text:"问题列表（pageUP/pageDown键可快速切换）";}
+            Frame {
+                x:0;y:230px;width:parent.width;height:parent.height - 230px;
+                for name[i] in ["文件","类型","标记","说话人","上限","最宽行","译文摘要","状态"]:ReviewCell {
+                    y:0;height:26px;text:name;cell-index:i;total:parent.width - 18px;
+                }
+                Rectangle {x:2px;y:26px;width:parent.width - 4px;height:parent.height - 28px;background:white;
+                    entries-list:=ListView{
+                        for entry[i] in root.entries:Rectangle {
+                            height:28px;
+                            background:i==root.selected ? #4a6984 : region.has-hover ? #e4edf1 : entry.dirty ? #e2f1e5 : white;
+                            for cell[j] in entry.cells:ReviewCell {
+                                text:cell;cell-index:j;total:parent.width;
+                                color:i==root.selected ? white : entry.issue && j==1 ? #9c291c : black;
+                            }
+                            region:=TouchArea {clicked=>{root.select(i);}}
+                        }
+                    }
+                }
+            }
+        }
+        right:=Rectangle {
+            x:left.x+left.width+12px;y:left.y;width:parent.width - self.x - 12px;height:left.height;
+            Caption {x:0;y:0;height:23px;text:root.overview;width:parent.width;}
+            Caption {x:0;y:26px;height:22px;text:"原文";}
+            TextEdit {x:0;y:49px;width:parent.width;height:(parent.height - 337px)*0.45;read-only:true;text:root.original;wrap:word-wrap;}
+            Caption {x:0;y:source.y - 23px;height:22px;text:"译文";}
+            source:=TextEdit {
+                x:0;y:76px+(parent.height - 337px)*0.45;width:parent.width;height:(parent.height - 337px)*0.55;wrap:word-wrap;
+                enabled:root.selected>=0;text <=> root.translation;edited(value)=>{root.changed-text(value);}
+            }
+            for label[i] in ["行宽明细","规则"]:Tab {
+                x:84px*i;y:parent.height - 251px;width:85px;label:label;chosen:root.show-rules==(i==1);clicked=>{root.show-rules=i==1;}
+            }
+            Frame {
+                x:0;y:parent.height - 224px;width:parent.width;height:224px;
+                if !root.show-rules: Rectangle {
+                    x:6px;y:5px;width:parent.width - 12px;height:parent.height - 11px;background:white;
+                    ListView {for line[i] in root.metrics:Rectangle {
+                        height:25px;background:i==0 ? #eeeae5 : white;
+                        Caption {x:6px;width:parent.width - 10px;text:line.contents;color:line.overflow ? #9c291c : black;}
+                    }}
+                }
+                if root.show-rules: Rectangle {
+                    x:5px;y:6px;width:parent.width - 10px;height:parent.height - 12px;
+                    HorizontalLayout {x:0;y:0;height:28px;width:parent.width;spacing:3px;
+                        for label[i] in ["新增","编辑","删除","启用/停用","保存规则","规则说明"]: Action {
+                            label:label;enabled:i==0 || i>=4 || root.selected-rule>=0;
+                            clicked=>{root.command(["new","edit","delete","toggle","rules-save","help"][i]);}
+                        }
+                    }
+                    Rectangle {x:0;y:34px;width:parent.width;height:79px;background:white;
+                        for title[j] in ["启用","名称","Flags","Pattern","Replacement"]:Caption{
+                            x:5px+parent.width*[0,0.1,0.3,0.48,0.74][j];y:0;height:20px;text:title;
+                        }
+                        ListView {x:0;y:21px;width:parent.width;height:parent.height - 21px;
+                            for row[i] in root.rules: Rectangle {
+                                height:24px;background:root.selected-rule==i ? #4a6984 : white;
+                                for c[j] in row.cells:Caption {x:5px+parent.width*[0,0.1,0.3,0.48,0.74][j];width:parent.width*[0.1,0.2,0.18,0.26,0.26][j] - 6px;text:c;color:root.selected-rule==i ? white : black;}
+                                TouchArea {clicked=>{root.choose-rule(i);}double-clicked=>{root.command("edit");}}
+                            }
+                        }
+                    }
+                    HorizontalLayout {y:119px;height:28px;width:parent.width;spacing:4px;
+                        Caption {text:"范围";width:36px;}
+                        Drop {width:134px;options:["当前选中项","当前筛选结果"];pick <=> root.scope;}
+                        Action {label:"预览启用规则";clicked=>{root.command("preview");}}
+                        Action {label:"应用启用规则";clicked=>{root.command("run");}}
+                    }
+                    Caption {x:0;y:150px;height:21px;text:"预览结果";}
+                    Text {x:4px;y:172px;height:40px;width:parent.width - 8px;text:root.preview;color:black;wrap:word-wrap;font-size:12px;}
+                }
+            }
+        }
+        Caption {x:12px;y:parent.height - 35px;height:28px;width:parent.width - 24px;text:root.status;}
+    }
+    if root.rule-edit: Rectangle {
+        background:#44000000;
+        TouchArea {}
+        Frame {
+            width:670px;height:400px;
+            Caption {x:14px;y:8px;height:25px;text:"规则名称";}
+            Input {x:100px;y:9px;width:549px;height:26px;value <=> root.rule-name;}
+            Option {x:14px;y:44px;width:70px;height:26px;label:"启用";chosen:root.enabled-rule;clicked=>{root.enabled-rule=!root.enabled-rule;}}
+            for label[i] in ["IGNORECASE","MULTILINE","DOTALL","VERBOSE"]:Option{
+                x:93px+140px*i;y:44px;width:137px;height:26px;label:label;chosen:[root.ignore-case,root.multiline,root.dot-all,root.verbose][i];
+                clicked=>{if i==0{root.ignore-case=!root.ignore-case;}else if i==1{root.multiline=!root.multiline;}else if i==2{root.dot-all=!root.dot-all;}else{root.verbose=!root.verbose;}}
+            }
+            Caption {x:14px;y:76px;height:23px;text:"匹配模式";}
+            TextEdit {x:14px;y:100px;width:640px;height:101px;text <=> root.pattern;}
+            Caption {x:14px;y:207px;height:23px;text:"替换文本";}
+            TextEdit {x:14px;y:231px;width:640px;height:104px;text <=> root.replacement;}
+            Action {x:14px;y:351px;width:105px;height:32px;label:"字段说明";clicked=>{root.command("fields");}}
+            Action {x:455px;y:351px;width:95px;height:32px;label:"取消";clicked=>{root.rule-edit=false;}}
+            Action {x:559px;y:351px;width:95px;height:32px;label:"确定";clicked=>{root.command("rule-ok");}}
+        }
+    }
+}

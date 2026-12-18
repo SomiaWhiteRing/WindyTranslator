@@ -1,0 +1,133 @@
+import { ListView, TextEdit } from "std-widgets.slint";
+
+export component Caption inherits Text {
+    color: black;
+    font-size: 12px;
+    vertical-alignment: center;
+    overflow: elide;
+}
+export component Frame inherits Rectangle {
+    background: #dcdad5;
+    border-width: 1px;
+    border-color: #9e9a91;
+    border-radius: 2px;
+    Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: 1px; background: #eeebe7; }
+    Rectangle { x: 1px; y: 1px; width: 1px; height: parent.height - 2px; background: #eeebe7; }
+}
+export component Action inherits Frame {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> active;
+    out property <bool> hovered:touch.has-hover;
+    in property <bool> flat;
+    callback clicked();
+    border-width: flat && !active && !touch.has-hover ? 0px : 1px;
+    background: touch.pressed ? #bab5ab : touch.has-hover && enabled ? #eeebe7 : #dcdad5;
+    if flat && !active && !touch.has-hover: Rectangle { background: #dcdad5; }
+    Caption { text: root.label; color: root.enabled ? black : #9e9a91; horizontal-alignment:center; }
+    touch := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+export component Input inherits Rectangle {
+    in property <bool> enabled:true;
+    in-out property <string> value <=> field.text;
+    in property <string> hint;
+    callback edited(string);
+    callback accept();
+    background: white; border-color: field.has-focus ? #4a6984 : #9e9a91; border-width: 1px;
+    if root.value == "" && !field.has-focus: Caption { x: 3px; width: parent.width - 6px; text: root.hint; color:#808080; }
+    field := TextInput {
+        enabled:root.enabled;
+        x: 3px; width: parent.width - 6px; height: parent.height - 2px;
+        color: black; font-size: 12px;  vertical-alignment:center;
+        edited => { root.edited(self.text); }
+        accepted => { root.accept(); }
+    }
+}
+export component Tick inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> unavailable;
+    width: 11px; height: 11px;
+    border-color: unavailable ? #ccc : #9e9a91; border-width: 1px;
+    background: unavailable ? #eee : white;
+    if root.checked: Caption { text: "×"; font-size:10px; horizontal-alignment:center; }
+}
+export component Scroll inherits Rectangle {
+    in property <length> total;
+    in property <length> page;
+    in-out property <length> pos;
+    in property <length> step: 29px;
+    property <length> travel: self.height - 28px - thumb.height;
+    property <length> limit: max(0px,total - page);
+    width: 14px;
+    background: #bab5ab; border-color:#9e9a91; border-width:1px;
+    callback slide(length);
+    slide(v) => { pos = clamp(v,-limit,0px); }
+    Action { y:0; width:100%; height:14px; label:"▲"; clicked=>{root.slide(root.pos + root.step);} }
+    Action { y:parent.height - 14px; width:100%; height:14px; label:"▼"; clicked=>{root.slide(root.pos - root.step);} }
+    TouchArea { y:14px; height:parent.height - 28px; clicked=>{ root.slide(root.pos + (self.mouse-y < thumb.y - 14px ? root.page : -root.page)); } }
+    thumb := Frame {
+        height: max(16px, (root.height - 28px) * min(1,root.page/max(root.total,1px)));
+        y: 14px - root.travel * root.pos / max(root.limit,1px);
+        width: 100%;
+        Caption { text:"≡"; color:#9e9a91; horizontal-alignment: center; }
+        TouchArea {
+            property <length> offset;
+            pointer-event(e) => { if e.kind == PointerEventKind.down { offset=self.mouse-y; } }
+            moved => { if self.pressed { root.slide(root.pos - (self.mouse-y - offset) * root.limit/max(1px,root.travel)); } }
+        }
+    }
+}
+export component Tab inherits Frame {
+    in property <string> label;
+    in property <bool> chosen;
+    callback clicked();
+    y: chosen ? 0px : 2px;
+    height: chosen ? 29px : 26px;
+    background: chosen ? #dcdad5 : #bab5ab;
+    Caption { text: root.label; horizontal-alignment:center; }
+    if root.chosen: Rectangle { x: 1px; y: parent.height - 3px; height: 3px; width:parent.width - 2px; background:#dcdad5; }
+    TouchArea { clicked=>{root.clicked();} }
+}
+
+export component Console inherits Rectangle {
+    in property <string> content;
+    in-out property <length> content-y <=> box.content-y;
+    out property <length> content-height: lines.height;
+    background:white;
+    box:=Flickable {
+        x:0; width:parent.width - 15px; content-width:self.width; content-height:lines.height;
+        lines:=TextInput { x:3px;y:1px;width:box.width - 6px; height:max(box.height,self.preferred-height);
+            text:root.content; color:black; font-family:"NSimSun"; font-size:13px; wrap:word-wrap; read-only:true;single-line:false;}
+    }
+    Scroll {x:parent.width - 14px; height:parent.height;page:parent.height;total:lines.height; pos <=> box.content-y;}
+}
+
+export component Drop inherits Frame {
+    in property <[string]> options;
+    in-out property <int> pick:0;
+    callback picked(int);
+    Caption { x:3px; width:parent.width - 20px; text:root.options[root.pick]; }
+    Action { x:parent.width - 15px; width:15px; label:"▼"; }
+    TouchArea { clicked=>{ pop.show(); } }
+    pop := PopupWindow {
+        y:root.height; width:root.width; height:min(300px,root.options.length*23px + 2px);
+        Rectangle { background:white; border-width:1px; border-color:#9e9a91; }
+        ListView { for op[i] in root.options: Rectangle {
+            x:1px; width:root.width - 2px; height:23px;
+            background:t.has-hover ? #4a6984 : white;
+            Caption { x:3px; text:op; color:t.has-hover ? white : black; }
+            t:=TouchArea { clicked=>{ root.pick=i;root.picked(i);pop.close(); } }
+        }}
+    }
+}
+export component Option inherits Rectangle {
+    in property <string> label;
+    in property <bool> chosen;
+    in property <bool> radio;
+    callback clicked();
+    if !radio: Tick {x:0; checked:root.chosen;}
+    if radio: Rectangle {x:0; width:11px;height:11px; border-width:1px; border-radius:6px; border-color:#9e9a91; background:white;
+        if root.chosen: Rectangle {width:5px;height:5px;background:black;border-radius:3px;} }
+    Caption { x:15px;text:root.label; }
+    TouchArea { clicked=>{root.clicked();} }
+}

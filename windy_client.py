@@ -77,11 +77,16 @@ class WindyClient:
         return next((e["groups"] for e in self.request("search", query=query) if e["event"] == "progress"), [])
 
     def run_tool(self, tool_id: str, option: str | None = None) -> subprocess.Popen:
-        """Start a local script tool with this client's own interpreter."""
+        """Start a native built-in or use the caller’s interpreter for a script tool."""
         desc = next(
             item for item in self.request("tool_args", id=tool_id, option=option)
             if item["event"] == "tool_args"
         )
+        if desc.get("runtime") == "builtin" and desc["id"] == tool_id:
+            return subprocess.Popen(
+                [self._child.args[0], "--run-tool", tool_id, *desc["args"]],
+                cwd=desc["cwd"], stdout=sys.stdout, stderr=sys.stderr, stdin=subprocess.DEVNULL,
+            )
         folder = (self._root / "tools" / tool_id).resolve()
         entry = Path(desc["entry"]).resolve()
         cwd = Path(desc["cwd"]).resolve()

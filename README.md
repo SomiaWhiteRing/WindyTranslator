@@ -25,6 +25,8 @@
 
    已有发行目录可直接启动。源码环境若缺少离线 RTP 库，可用 `python scripts/pack_rtp.py` 从原始资源生成。构建机也可以用 `python scripts/compile_desktop.py` 编译并生成依赖声明。上述维护脚本不参与程序运行。
 
+   署名 WindyTranslator 的数据库名称修正、安装乱码 RTP、存档地图重载、翻译文本字数统计和译文问题审阅都已内置于 Rust 主程序。保留同级 `tools` 下的清单即可在“小工具”页启动。第三方 Rust 工具可以用独立 EXE 接入，详见[小工具接入规范](tools/小工具文档.md)。
+
    Python 工具可使用 [windy_client.py](windy_client.py) 主动调用原生程序。接口、数据兼容性和迁移限制见[桌面程序结构](docs/native-desktop.md)。
 
 ## 启动与校对检查
