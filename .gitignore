@@ -2,17 +2,21 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
+.ruff_cache/
 
 # C extensions
 *.so
 /core/_windy_core*.pyd
-/native/windy_core/target/
+
+# Rust build products (keep Cargo.lock and build.rs)
+/native/*/target/
 
 # Distribution / packaging
 .Python
-build/
+/build*/
 develop-eggs/
-dist/
+/dist*/
 downloads/
 eggs/
 .eggs/
@@ -43,7 +47,7 @@ renames_log.txt
 .env
 .venv
 env/
-venv/
+/venv*/
 ENV/
 env.bak/
 venv.bak/
@@ -56,8 +60,11 @@ venv.bak/
 
 # Project specific
 # 忽略Works文件夹下的所有内容，但保留文件夹本身
-Works/*
-!Works/.gitkeep
+/Works/*
+!/Works/.gitkeep
+
+# Local prototypes, migration comparisons, timings and test screenshots
+/output/
 
 # Windows specific
 Thumbs.db
@@ -71,29 +78,21 @@ Desktop.ini
 .DS_Store
 
 # Compiled binaries
-release.zip 
+/release.zip
+/WindyTranslator-windows-*.zip
+/WindyTranslator.exe
 
 # 配置文件
 app_config.json
-dict/
+/dict/
 
 repomix-output.xml
 
-venv*
-dist*
-build*
-!/native/desktop/build.rs
-/native/desktop/target/
-/native/backend/target/
-/native/project_index/target/
-/WindyTranslator.exe
-
 modules/WOLF/Extra
 modules/RTPCollection/rtp-content.zip
-/output/update-build/
 /WindyUpdater.spec
 /windy-errors.sqlite
+/windy-errors.sqlite-*
 
 # Optional local picture worker (keep out of the standard download).
 /modules/PictureScan/worker/
-!/scripts/build_picture_worker.py
