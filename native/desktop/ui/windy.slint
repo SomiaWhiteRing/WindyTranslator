@@ -222,7 +222,7 @@ export component Main inherits Window {
             }
             tools-console:=Console {x:0;y:130px;width:parent.width;height:99px; content:root.tool-log;}
             Action {x:0;y:237px;width:93px;height:30px;label:"启动工具";enabled:root.can-run && root.tool-can-run;clicked=>{root.act("run_tool");}}
-            if root.tool-shortcut:Option {x:107px;y:237px;height:30px;width:134px;radio:true;chosen:root.tool-registered;label:"设为快捷工具";clicked=>{root.act("set_tool");}}
+            if root.tool-shortcut:Option {x:107px;y:237px;height:30px;width:134px;radio:true;chosen:root.tool-registered;label:"设为快捷工具";clicked=>{if root.can-run {root.act("set_tool");}}}
         }
     }
     if root.page==4: Rectangle {
@@ -363,8 +363,8 @@ export component Pictures inherits Window {
         enabled:root.complete && (i!=3 || root.readable) && (i!=0 || root.translatable); clicked=>{ if i!=root.page {root.review(i);} }
     }
     Input {x:7px; y:38px; width:319px; height:23px; hint:"搜索路径、原文或译文…"; value <=> root.query; edited(v)=>{root.refresh();} }
-    Drop {x:7px;y:66px;width:218px;height:23px;options:root.folders;pick <=> root.category;picked(i)=>{root.refresh();}}
-    Drop {x:229px;y:66px;width:97px;height:23px;options:root.categories;pick <=> root.state-index;picked(i)=>{root.refresh();}}
+    Drop {x:7px;y:66px;width:218px;height:23px;options:root.folders;pick:root.category;picked(i)=>{root.category=i;root.refresh();}}
+    Drop {x:229px;y:66px;width:97px;height:23px;options:root.categories;pick:root.state-index;picked(i)=>{root.state-index=i;root.refresh();}}
     Rectangle {
         x:7px; y:94px; width:319px; height:parent.height - 167px; background:white;
         border-color:#9e9a91; border-width:1px;
@@ -671,7 +671,7 @@ export component Options inherits Window {
         help:=TouchArea {x:62px;y:100px; width:20px;height:21px;}
         Caption {x:62px;y:100px;width:20px;height:21px;text:"?";}
     }
-    if root.kind=="export": Drop {x:16px;y:39px;height:26px;width:parent.width - 32px;options:root.choices;pick <=> root.pick;}
+    if root.kind=="export": Drop {x:16px;y:39px;height:26px;width:parent.width - 32px;options:root.choices;pick:root.pick;picked(i)=>{root.pick=i;}}
     if root.kind=="list": Rectangle {x:14px;y:88px;width:parent.width - 28px;height:parent.height - 149px;background:white;
         ListView { for s[i] in root.choices:Rectangle{
             height:25px;background:i==root.pick ? #4a6984 : white;
@@ -795,8 +795,8 @@ export component Api inherits Window {
         Caption {x:0;y:0;height:26px;text:"每批最多条数:";} Input {x:120px;y:0;height:26px;width:80px; value <=> root.batch;}
         Caption {x:240px;y:0;height:26px;text:"上文行数:";} Input {x:335px;y:0;height:26px;width:79px; value <=> root.context;}
         Caption {x:455px;y:0;height:26px;text:"并发数:";} Input {x:530px;y:0;height:26px;width:76px;value <=> root.concurrency;}
-        Caption {x:0;y:38px;height:26px;text:"源语言:";} Drop {x:120px;y:38px;height:26px;width:176px;options:root.langs;pick <=> root.source;}
-        Caption {x:333px;y:38px;height:26px;text:"目标语言:";} Drop {x:420px;y:38px;height:26px;width:181px;options:root.targets;pick <=> root.target;}
+        Caption {x:0;y:38px;height:26px;text:"源语言:";} Drop {x:120px;y:38px;height:26px;width:176px;options:root.langs;pick:root.source;picked(i)=>{root.source=i;}}
+        Caption {x:333px;y:38px;height:26px;text:"目标语言:";} Drop {x:420px;y:38px;height:26px;width:181px;options:root.targets;pick:root.target;picked(i)=>{root.target=i;}}
     }
     if !root.world:Caption {x:15px;y:root.prompt-y - 21px;height:19px;text:"提示词";}
     Rectangle {x:15px;y:root.prompt-y;width:parent.width - 30px;height:parent.height - self.y - 88px;

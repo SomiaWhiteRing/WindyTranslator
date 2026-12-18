@@ -104,7 +104,7 @@ export component Console inherits Rectangle {
 
 export component Drop inherits Frame {
     in property <[string]> options;
-    in-out property <int> pick:0;
+    in property <int> pick:0;
     callback picked(int);
     Caption { x:3px; width:parent.width - 20px; text:root.options[root.pick]; }
     Action { x:parent.width - 15px; width:15px; label:"▼"; }
@@ -116,7 +116,7 @@ export component Drop inherits Frame {
             x:1px; width:root.width - 2px; height:23px;
             background:t.has-hover ? #4a6984 : white;
             Caption { x:3px; text:op; color:t.has-hover ? white : black; }
-            t:=TouchArea { clicked=>{ root.pick=i;root.picked(i);pop.close(); } }
+            t:=TouchArea { clicked=>{ root.picked(i);pop.close(); } }
         }}
     }
 }

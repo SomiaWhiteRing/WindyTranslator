@@ -135,7 +135,14 @@ impl Editor {
             w.invoke_see(pos as i32);
             w.set_original(e.key.as_str().into());
             w.set_translation(e.text.as_str().into());
+            let line = e
+                .widths
+                .iter()
+                .position(|&width| width > e.limit.unwrap_or(u32::MAX))
+                .unwrap_or(0);
+            let pos: usize = e.text.split_inclusive('\n').take(line).map(str::len).sum();
             self.metrics(w, w.get_translation().as_str())?;
+            w.invoke_focus_translation(pos as i32);
         } else {
             w.set_selected(-1);
             w.set_original(SharedString::default());
@@ -157,11 +164,13 @@ impl Editor {
             contents: "行　　　宽度　　 状态　　 内容".into(),
             overflow: false,
         }];
-        let mut overflow = 0;
+        let mut overflow = Vec::new();
         for (j, line) in text.split('\n').enumerate() {
             let width = widths.get(j).copied();
             let bad = width.zip(e.limit).is_some_and(|(a, b)| a > b);
-            overflow += usize::from(bad);
+            if bad {
+                overflow.push((j + 1).to_string());
+            }
             let status = if bad {
                 "超限"
             } else if width.is_some() {
@@ -176,14 +185,31 @@ impl Editor {
             });
         }
         let limit = e.limit.map_or("—".into(), |n| n.to_string());
-        let reason = e.reason.as_deref().unwrap_or("");
-        w.set_overview(
-            format!(
-                "{}　{}　{}　上限 {limit}　最宽行 {max}　超限 {overflow} 行　{reason}",
-                e.file, e.marker, e.speaker
-            )
-            .into(),
-        );
+        let reason = e
+            .reason
+            .as_ref()
+            .map(|r| format!(" | 原因 {}", r.chars().take(80).collect::<String>()))
+            .unwrap_or_default();
+        let pending = if text != e.text {
+            " | 有未应用修改"
+        } else {
+            ""
+        };
+        let issue = if overflow.is_empty() {
+            "无".to_owned()
+        } else {
+            overflow.join(", ")
+        };
+        let speaker = if e.speaker.is_empty() {
+            "无说话人"
+        } else {
+            &e.speaker
+        };
+        let max = e.limit.map_or("-".into(), |_| max.to_string());
+        w.set_overview(format!(
+            "{} | {} | {} | {speaker} | 限制 {limit} | 当前行数 {} / 原始行数 {} | 最宽行 {max} | 超限行 {issue}{pending}{reason}",
+            e.file, e.issue(), e.marker, rows.len()-1, e.initial.split('\n').count()
+        ).into());
         w.set_metrics(model(rows));
         Ok(())
     }
@@ -350,7 +376,9 @@ impl Editor {
             _ => {}
         }
         ensure!(self.book.is_some(), "请先加载一个翻译 JSON 文件。");
-        if matches!(op, "filter" | "clear" | "preview" | "run") && !self.resolve(w, true)? {
+        if matches!(op, "filter" | "clear" | "preview" | "run")
+            && !self.resolve(w, matches!(op, "filter" | "clear"))?
+        {
             return Ok(());
         }
         let b = self.book.as_mut().unwrap();
@@ -367,6 +395,12 @@ impl Editor {
             }
             "restore" => {
                 if let Some(i) = self.selected {
+                    if !tools::confirm(
+                        "确认恢复",
+                        "将当前条目恢复为文件中最初加载的译文，是否继续？",
+                    ) {
+                        return Ok(());
+                    }
                     b.set(i, b.entries[i].initial.clone(), false)?;
                     self.filter(w)?;
                 }
@@ -469,7 +503,7 @@ impl Editor {
                     )
                 {
                     for (i, value) in p.changes {
-                        b.set(i, value, true)?;
+                        b.set(i, value, false)?;
                     }
                     self.filter(w)?;
                 }

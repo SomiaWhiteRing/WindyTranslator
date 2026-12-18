@@ -42,13 +42,17 @@ with WindyClient(r"D:\WindyTranslator\WindyTranslator.exe") as client:
 
 - `builtin` 通过 `WindyTranslator.exe --run-tool <id>` 调用已编译的 Rust 工具。清单中的 `entry` 必须等于已注册的 ID。逻辑位于 `native/backend/src/builtin`，窗口位于 `native/desktop/ui/builtin.slint`。
 - `exe` 可启动独立编译的 Rust 等 Windows 程序。
-- `host_python` 的两个 JerryHOEI 工具由桌面调用私有解释器运行。其他脚本仍可提供同名 EXE，或者由外部 `WindyClient.run_tool` 使用调用方环境运行。
+- `host_python` 使用随附的精简解释器启动工具目录中的 Python 脚本。没有这个运行环境时仍可使用脚本同名 EXE。外部 `WindyClient.run_tool` 使用调用方的 Python 环境。
 
-### 两个 Tk 工具的运行环境
+### 小工具运行环境
 
-发行包的 `_internal/tool-python` 由 `scripts/prepare_tool_python.py` 在构建时生成，源码环境从 `build/tool-python` 加载。运行时只按清单中的 ID 和入口文件名匹配 `rm2k3_asset_auditor/rm_asset_auditor.py` 与 `rpg_maker_proofreading/workbench_app.py`。文件夹中包含 CPython 3.11、裁剪过的标准库、Tcl/Tk、openpyxl、et_xmlfile 和必要的动态库。主程序不会调用系统 Python、pip 或在线安装器。
+发行包的 `_internal/tool-python` 由 `scripts/prepare_tool_python.py` 在构建时生成，源码环境从 `build/tool-python` 加载。内含 CPython 3.11、裁剪的标准库、Tcl/Tk、openpyxl、et_xmlfile 和必要的动态库。运行时无需下载依赖。每个工具单独启动，加载对应目录及 `vendor`，不依赖系统 Python 环境。工具可读写当前用户的文件，请只安装可信脚本。
 
-启动器在子进程中设置 Tk 的库路径，并只为本次运行加入工具自身和公共客户端目录。与 Rust 工具共用工程参数、专业模式快捷入口、日志和退出状态。素材检查器仍用自带的 `resources/lcf2xml.exe`。第三方工具不能仅靠修改作者字段启用这个运行时。
+旧版五个 Python 文件名仍可用于命令行调用，会将参数转发至同一发行目录的 Rust 程序。工具的内部 Python 类和函数不作为公共 API 提供。启动项按工具 ID 和预设 ID 保留，专业模式快捷启动同时记录主日志。
+
+### 工程兼容
+
+打开 RM2000/2003 工程时自动按根目录中的 accord.dll、ultimate_rt_eb.dll 选择 2003 Steam、2003，均不存在时选择 2000。可以在初始化前更改选择。只有脚本目录的工程也可向工具提供输入。已有工程在缺少图片扫描记录、图片目录及待建索引标志，且存在原始脚本和工程数据时，会在工程锁内补扫一次。补扫保留原始脚本和当前译文，只插入图片块并合并原文索引。已有图片工程不重复扫描。
 
 | 工具 ID | 功能 | 主要参数 |
 | --- | --- | --- |

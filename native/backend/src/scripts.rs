@@ -251,6 +251,57 @@ pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
     );
     Ok(result)
 }
+pub(crate) fn catalog_rows(
+    name: &str,
+    raw: &str,
+    wolf: bool,
+    layout: &Value,
+    owners: &mut HashMap<String, (String, String)>,
+) -> Result<serde_json::Map<String, Value>> {
+    let source = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let blocks = parse(&source, wolf).with_context(|| name.to_string())?;
+    let indexed = blocks.iter().any(|b| b.picture.is_some());
+    let mut rows = serde_json::Map::new();
+    for (i, b) in blocks.into_iter().enumerate() {
+        let row=rows.entry(&b.key).or_insert_with(||json!({"text_to_translate":b.text,"original_marker":b.marker,"speaker_id":b.speaker}));
+        if let Some(id) = b.picture {
+            row["picture_id"] = id.into();
+            if let Some(file) = layout["assets"][id]["file"].as_str() {
+                if let Some(kind) = layout["picture_types"][file].as_str() {
+                    row["picture_type"] = kind.into();
+                }
+            }
+            if let Some(pair) = owners.get(id) {
+                row["picture_ref"] = json!(pair);
+            } else {
+                owners.insert(id.into(), (name.to_owned(), b.key));
+            }
+        }
+        if let Some(c) = b.wolf {
+            let codes = row
+                .as_object_mut()
+                .unwrap()
+                .entry("wolf_codes")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap();
+            if !codes.iter().any(|v| v == &c) {
+                codes.push(c.into())
+            }
+            row["wolf_export_schema"] = 8.into();
+        }
+        if indexed {
+            row.as_object_mut()
+                .unwrap()
+                .entry("source_positions")
+                .or_insert(json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(i.into());
+        }
+    }
+    Ok(rows)
+}
 pub fn create(paths: &Paths) -> Result<usize> {
     let _lock = paths.lock()?;
     let layout = object(&paths.scripts.join("PictureText/layout.json"))?;
@@ -274,54 +325,15 @@ pub fn create(paths: &Paths) -> Result<usize> {
             if lower.starts_with("wolf/logic/") {
                 continue;
             }
-            let source = raw.replace("\r\n", "\n").replace('\r', "\n");
-            let blocks = parse(
-                &source,
+            let rows = catalog_rows(
+                &name,
+                &raw,
                 paths.engine == Engine::Wolf || lower.starts_with("wolf/"),
-            )
-            .with_context(|| name.clone())?;
-            if blocks.is_empty() {
+                &layout,
+                &mut owners,
+            )?;
+            if rows.is_empty() {
                 continue;
-            }
-            let indexed = blocks.iter().any(|b| b.picture.is_some());
-            let mut rows = serde_json::Map::new();
-            for (i, b) in blocks.into_iter().enumerate() {
-                let row=rows.entry(&b.key).or_insert_with(||json!({"text_to_translate":b.text,"original_marker":b.marker,"speaker_id":b.speaker}));
-                if let Some(id) = b.picture {
-                    row["picture_id"] = id.into();
-                    if let Some(file) = layout["assets"][id]["file"].as_str() {
-                        if let Some(kind) = layout["picture_types"][file].as_str() {
-                            row["picture_type"] = kind.into();
-                        }
-                    }
-                    if let Some(pair) = owners.get(id) {
-                        row["picture_ref"] = json!(pair);
-                    } else {
-                        owners.insert(id.into(), (name.clone(), b.key));
-                    }
-                }
-                if let Some(c) = b.wolf {
-                    let codes = row
-                        .as_object_mut()
-                        .unwrap()
-                        .entry("wolf_codes")
-                        .or_insert(json!([]))
-                        .as_array_mut()
-                        .unwrap();
-                    if !codes.iter().any(|v| v == &c) {
-                        codes.push(c.into())
-                    }
-                    row["wolf_export_schema"] = 8.into();
-                }
-                if indexed {
-                    row.as_object_mut()
-                        .unwrap()
-                        .entry("source_positions")
-                        .or_insert(json!([]))
-                        .as_array_mut()
-                        .unwrap()
-                        .push(i.into());
-                }
             }
             total += rows.len();
             docs[name] = Value::Object(rows);

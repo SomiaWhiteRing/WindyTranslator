@@ -173,50 +173,53 @@ impl Paths {
         self.work.join("project.json")
     }
     pub fn lock(&self) -> Result<Vec<File>> {
-        // Same resource identities and first-byte range as exclusive_work / msvcrt.locking.
-        let dir = std::env::temp_dir().join("WindyTranslator-task-locks");
-        fs::create_dir_all(&dir)?;
-        let mut keys = [self.key.clone(), path_key(&self.work)?]
-            .map(|p| format!("{:x}.lock", sha2::Sha256::digest(p.as_bytes())));
-        keys.sort();
-        let mut files = Vec::new();
-        for key in keys {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .append(true)
-                .open(dir.join(key))?;
-            if f.metadata()?.len() == 0 {
-                f.write_all(&[0])?;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::io::AsRawHandle;
-                use windows_sys::Win32::Storage::FileSystem::{
-                    LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
-                };
-                // SAFETY: the handle is owned by files until the operation finishes.
-                let ok = unsafe {
-                    LockFileEx(
-                        f.as_raw_handle(),
-                        LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
-                        0,
-                        1,
-                        0,
-                        &mut std::mem::zeroed(),
-                    )
-                };
-                ensure!(
-                    ok != 0,
-                    "该作品或翻译目录已有任务正在运行，请等待其结束后再试。"
-                );
-            }
-            #[cfg(not(windows))]
-            f.try_lock().context("工程已被占用")?;
-            files.push(f);
-        }
-        Ok(files)
+        lock_work(&self.key, &self.work)
     }
+}
+pub(crate) fn lock_work(game_key: &str, work: &Path) -> Result<Vec<File>> {
+    // Same resource identities and first-byte range as exclusive_work / msvcrt.locking.
+    let dir = std::env::temp_dir().join("WindyTranslator-task-locks");
+    fs::create_dir_all(&dir)?;
+    let mut keys = [game_key.to_owned(), path_key(work)?]
+        .map(|p| format!("{:x}.lock", sha2::Sha256::digest(p.as_bytes())));
+    keys.sort();
+    let mut files = Vec::new();
+    for key in keys {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(dir.join(key))?;
+        if f.metadata()?.len() == 0 {
+            f.write_all(&[0])?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+            };
+            // SAFETY: the handle is owned by files until the operation finishes.
+            let ok = unsafe {
+                LockFileEx(
+                    f.as_raw_handle(),
+                    LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                    0,
+                    1,
+                    0,
+                    &mut std::mem::zeroed(),
+                )
+            };
+            ensure!(
+                ok != 0,
+                "该作品或翻译目录已有任务正在运行，请等待其结束后再试。"
+            );
+        }
+        #[cfg(not(windows))]
+        f.try_lock().context("工程已被占用")?;
+        files.push(f);
+    }
+    Ok(files)
 }
 pub fn defaults() -> Value {
     serde_json::from_str(include_str!("../defaults.json")).expect("built-in settings")

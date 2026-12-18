@@ -101,14 +101,19 @@ export component ReviewWindow inherits Window {
         else if i*28px + entries-list.content-y<0px {entries-list.content-y=-i*28px;}
         else if (i+1)*28px + entries-list.content-y>entries-list.height {entries-list.content-y=entries-list.height - (i+1)*28px;}
     }
-    FocusScope {
-        key-pressed(e)=>{
+    public function focus-translation(pos:int) {
+        source.focus();
+        source.set-selection-offsets(pos,pos);
+    }
+    function shortcut(e: KeyEvent) -> EventResult {
             if root.rule-edit {if e.text==Key.Escape {root.rule-edit=false;return accept;}return reject;}
             if e.modifiers.control && e.text=="s" {root.command("save");return accept;}
             if e.modifiers.control && e.text==Key.Return {root.command("apply");return accept;}
             if e.text==Key.PageUp || e.text==Key.PageDown {root.select(root.selected+(e.text==Key.PageUp ? -1 : 1));return accept;}
             return reject;
-        }
+    }
+    FocusScope {
+        key-pressed(e)=>{return root.shortcut(e);}
         if !root.integrated: HorizontalLayout {
             x:12px;y:8px;width:parent.width - 24px;height:31px;spacing:7px;
             Caption {text:"文件";width:38px;}
@@ -130,7 +135,7 @@ export component ReviewWindow inherits Window {
                 for title[i] in ["视图","文件名","说话人","关键词"]:Caption {
                     x:9px;y:7px+33px*i;height:26px;text:title;
                 }
-                Drop {x:73px;y:8px;width:parent.width - 84px;height:26px;options:["回退+超限","仅回退","仅超限","已修改","全部已加载"];pick <=> root.filter-index;picked(i)=>{root.command("filter");}}
+                Drop {x:73px;y:8px;width:parent.width - 84px;height:26px;options:["回退+超限","仅回退","仅超限","已修改","全部已加载"];pick:root.filter-index;picked(i)=>{root.filter-index=i;root.command("filter");}}
                 Input {x:73px;y:41px;width:parent.width - 84px;height:26px;value <=> root.file-filter;accept=>{root.command("filter");}}
                 Input {x:73px;y:74px;width:parent.width - 84px;height:26px;value <=> root.speaker-filter;accept=>{root.command("filter");}}
                 Input {x:73px;y:107px;width:parent.width - 84px;height:26px;value <=> root.keyword;accept=>{root.command("filter");}}
@@ -161,12 +166,13 @@ export component ReviewWindow inherits Window {
         }
         right:=Rectangle {
             x:left.x+left.width+12px;y:left.y;width:parent.width - self.x - 12px;height:left.height;
-            Caption {x:0;y:0;height:23px;text:root.overview;width:parent.width;}
-            Caption {x:0;y:26px;height:22px;text:"原文";}
-            TextEdit {x:0;y:49px;width:parent.width;height:(parent.height - 337px)*0.45;read-only:true;text:root.original;wrap:word-wrap;}
+            Caption {x:0;y:0;height:40px;text:root.overview;width:parent.width;wrap:word-wrap;}
+            Caption {x:0;y:40px;height:20px;text:"原文";}
+            TextEdit {x:0;y:60px;width:parent.width;height:(parent.height - 337px)*0.45 - 11px;read-only:true;text:root.original;wrap:word-wrap;key-pressed(e)=>{return root.shortcut(e);}}
             Caption {x:0;y:source.y - 23px;height:22px;text:"译文";}
             source:=TextEdit {
                 x:0;y:76px+(parent.height - 337px)*0.45;width:parent.width;height:(parent.height - 337px)*0.55;wrap:word-wrap;
+                key-pressed(e)=>{return root.shortcut(e);}
                 enabled:root.selected>=0;text <=> root.translation;edited(value)=>{root.changed-text(value);}
             }
             for label[i] in ["行宽明细","规则"]:Tab {
@@ -203,7 +209,7 @@ export component ReviewWindow inherits Window {
                     }
                     HorizontalLayout {y:119px;height:28px;width:parent.width;spacing:4px;
                         Caption {text:"范围";width:36px;}
-                        Drop {width:134px;options:["当前选中项","当前筛选结果"];pick <=> root.scope;}
+                        Drop {width:134px;options:["当前选中项","当前筛选结果"];pick:root.scope;picked(i)=>{root.scope=i;}}
                         Action {label:"预览启用规则";clicked=>{root.command("preview");}}
                         Action {label:"应用启用规则";clicked=>{root.command("run");}}
                     }

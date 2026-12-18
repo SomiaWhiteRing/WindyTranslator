@@ -264,7 +264,7 @@ pub(crate) fn run_rewriter(exe: &Path, dir: &Path, args: &[&str], answer: bool) 
     );
     Ok(())
 }
-fn lcf_copy(game: &Path, to: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn lcf_copy(game: &Path, to: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = vec![];
     for entry in fs::read_dir(game)? {
         let path = entry?.path();
@@ -288,10 +288,7 @@ fn lcf_copy(game: &Path, to: &Path) -> Result<Vec<PathBuf>> {
     }
     Ok(paths)
 }
-fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> Result<()> {
-    let temp = tempfile::tempdir_in(&p.game)?;
-    let stage = temp.path();
-    lcf_copy(&p.game, stage)?;
+pub(crate) fn export_args<'a>(code: &'a str, scope: &Value) -> Vec<&'a str> {
     let mut args = vec![
         "-export",
         "-readcode",
@@ -301,7 +298,6 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
         "-miscreadcode",
         code,
     ];
-    let scope = &cfg["pro_mode_settings"]["export_scope"];
     for (k, flag) in [
         ("map_names", "-mapnames"),
         ("map_event_names", "-mapeventnames"),
@@ -312,6 +308,14 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
     ] {
         args.extend([flag, if scope[k] == true { "Y" } else { "N" }]);
     }
+    args
+}
+fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> Result<()> {
+    let temp = tempfile::tempdir_in(&p.game)?;
+    let stage = temp.path();
+    lcf_copy(&p.game, stage)?;
+    let scope = &cfg["pro_mode_settings"]["export_scope"];
+    let mut args = export_args(code, scope);
     let full = stage.join("FullScopeScripts");
     let frame_index = stage.join("frames.json");
     let inv = [

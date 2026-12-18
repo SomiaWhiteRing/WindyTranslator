@@ -10,12 +10,15 @@ def main():
     os.environ["TCL_LIBRARY"] = str(runtime / "tcl/tcl8.6")
     os.environ["TK_LIBRARY"] = str(runtime / "tcl/tk8.6")
     os.environ.pop("TCLLIBPATH", None)
-    sys.argv.pop(0)
+    tool = Path(sys.argv[1])
+    sys.argv = sys.argv[2:]
     entry = Path(sys.argv[0])
-    # Isolated mode excludes the current directory. Resolve local imports (in
-    # particular the auditor's core.py) and the public client explicitly.
-    sys.path.insert(0, str(entry.parent))
-    sys.path.append(str(entry.parent.parent))
+    # Restore the old host's import order even for a nested entry point.
+    sys.path.insert(0, str(tool))
+    vendor = tool / "vendor"
+    if vendor.is_dir():
+        sys.path.insert(0, str(vendor))
+    sys.path.append(str(tool.parent))
     runpy.run_path(str(entry), run_name="__main__")
 
 

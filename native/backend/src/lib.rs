@@ -11,6 +11,7 @@ mod marshal;
 mod other;
 pub mod pairs;
 mod photos;
+mod picture_upgrade;
 pub mod project;
 mod raster;
 mod recognition;
@@ -37,11 +38,12 @@ use std::{
 enum Incoming {
     Request(Value),
     UpdateChecked,
-    ToolLog(String),
+    ToolLog(String, bool),
     ToolFinished {
         id: String,
         game: Option<PathBuf>,
         result: String,
+        failed: bool,
     },
 }
 
@@ -174,6 +176,7 @@ impl Session {
         self.out.push(json!({"event":"picture_result","count":0}));
         self.out
             .push(json!({"event":"availability","visible":false,"loading":false}));
+        self.tools.directory = path.is_dir().then(|| path.to_path_buf());
         if detect(path).is_none() {
             self.state();
             return Ok(());
@@ -189,7 +192,20 @@ impl Session {
         }
         self.paths = Some(paths);
         if rm {
+            let pack = if path.join("accord.dll").is_file() {
+                "2003steam"
+            } else if path.join("ultimate_rt_eb.dll").is_file() {
+                "2003"
+            } else {
+                "2000"
+            };
+            if let Some(options) = self.cfg["pro_mode_settings"]["rtp_options"].as_object_mut() {
+                for (id, enabled) in options {
+                    *enabled = (id == pack).into();
+                }
+            }
             self.ensure_profile()?;
+            self.upgrade_pictures()?;
         }
         self.state();
         self.reload()
@@ -626,11 +642,22 @@ pub fn run(
     for item in inbox {
         let msg = match item {
             Incoming::Request(msg) => msg,
-            Incoming::ToolLog(text) => {
+            Incoming::ToolLog(text, to_main) => {
+                if to_main {
+                    app.out.log(&text);
+                }
                 app.out.push(json!({"event":"tool_log","text":text}));
                 continue;
             }
-            Incoming::ToolFinished { id, game, result } => {
+            Incoming::ToolFinished {
+                id,
+                game,
+                result,
+                failed,
+            } => {
+                if failed {
+                    app.out.log(&result);
+                }
                 app.tools
                     .finished(&id, &result, &app.root, &app.cfg, &app.out);
                 app.state();
@@ -712,6 +739,10 @@ pub fn run(
         }
         if let Err(e) = &result {
             let text = format!("{e:#}");
+            if msg["op"] == "tool" || (msg["op"] == "action" && msg["name"] == "shortcut") {
+                app.out
+                    .push(json!({"event":"tool_log","text":format!("启动失败：{text}")}));
+            }
             app.out.log(&text);
             app.out.push(json!({"event":"failed","text":text}));
         }

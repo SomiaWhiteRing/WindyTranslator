@@ -12,15 +12,16 @@ BUILD = ROOT / "build"
 DEST = BUILD / "tool-python"
 BASE = Path(sys.base_prefix)
 EXTENSIONS = (
-    "_bz2", "_decimal", "_elementtree", "_lzma", "_queue", "_socket",
+    "_asyncio", "_bz2", "_ctypes", "_decimal", "_elementtree", "_hashlib", "_lzma",
+    "_multiprocessing", "_overlapped", "_queue", "_socket", "_sqlite3", "_ssl", "_zoneinfo",
     "_tkinter", "_uuid", "pyexpat", "select", "unicodedata",
 )
 # Pure Python packages are loaded directly from the stdlib archive. Do not
 # include the build machine's site-packages, venv, package manager or tests.
 LIBRARIES = (
-    "collections", "concurrent", "email", "encodings",
+    "asyncio", "collections", "concurrent", "ctypes", "email", "encodings",
     "html", "http", "importlib", "json", "logging", "re", "tkinter",
-    "urllib", "xml",
+    "multiprocessing", "sqlite3", "urllib", "xml", "xmlrpc", "zoneinfo",
 )
 
 
@@ -49,6 +50,7 @@ def prepare(runtime, dependencies):
     for file in (
         BASE / "python.exe", BASE / "python311.dll", BASE / "LICENSE.txt",
         *vc_runtime(), dlls / "tcl86t.dll", dlls / "tk86t.dll",
+        dlls / "libffi-8.dll", dlls / "libcrypto-3.dll", dlls / "libssl-3.dll", dlls / "sqlite3.dll",
         *(dlls / f"{name}.pyd" for name in EXTENSIONS),
     ):
         shutil.copyfile(file, runtime / file.name)
@@ -90,7 +92,7 @@ def main():
                              ("rpg_maker_proofreading", "workbench_app.py")):
             folder = ROOT / "tools" / tool
             subprocess.run([runtime / "python.exe", "-I", "-B", "-u", "-X", "utf8",
-                            runtime / "launch.py", folder / script, "--help"],
+                            runtime / "launch.py", folder, folder / script, "--help"],
                            cwd=folder, stdout=subprocess.DEVNULL, check=True, timeout=60)
         if DEST.exists():
             DEST.rename(Path(temp) / "previous")

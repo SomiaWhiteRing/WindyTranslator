@@ -2,7 +2,7 @@ use super::widths::Widths;
 use super::*;
 use crate::{
     project::{commit, fold, s},
-    storage::{object, save, Paths},
+    storage::{lock_work, object, path_key, save},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -578,13 +578,19 @@ impl Book {
     pub fn save(&mut self, target: &Path, integrated: bool) -> Result<String> {
         let dirty = self.entries.iter().filter(|e| e.dirty()).count();
         if dirty == 0 && integrated {
-            return Ok("没有需要保存的修改。".into());
+            let remaining = self.entries.iter().filter(|e| e.reason.is_some()).count();
+            return Ok(format!("没有需要保存的修改。剩余回退 {remaining} 条。"));
         }
         let _lock = self
             .game
             .as_ref()
             .map(|game| {
-                Paths::new(self.path.ancestors().nth(4).unwrap_or(Path::new(".")), game)?.lock()
+                let work = self
+                    .path
+                    .parent()
+                    .and_then(Path::parent)
+                    .unwrap_or(Path::new("."));
+                lock_work(&path_key(game)?, work)
             })
             .transpose()?;
         let mut latest = object(&self.path)?;
@@ -619,6 +625,12 @@ impl Book {
         }
         let mut changes = BTreeMap::new();
         changes.insert(target.to_owned(), serde_json::to_vec_pretty(&latest)?);
+        let mut pending: HashSet<_> = self
+            .entries
+            .iter()
+            .filter(|e| e.pending.is_some() && !e.dirty())
+            .map(|e| (e.file.clone(), e.key.clone()))
+            .collect();
         let mut remaining = 0;
         if integrated {
             if let Some(path) = self.csv.as_ref().filter(|p| p.exists()) {
@@ -629,14 +641,17 @@ impl Book {
                     .from_writer(vec![0xef, 0xbb, 0xbf]);
                 writer.write_record(CSV)?;
                 for r in fallback(path)? {
-                    if !corrected.contains(&(r[0].into(), r[1].into())) {
+                    let key = (r[0].to_owned(), r[1].to_owned());
+                    if !corrected.contains(&key) {
                         writer.write_record(&r)?;
+                        pending.remove(&key);
                         remaining += 1;
                     }
                 }
                 changes.insert(path.clone(), writer.into_inner()?);
             }
         }
+        remaining += pending.len();
         commit(changes)?;
         if integrated {
             for e in &mut self.entries {

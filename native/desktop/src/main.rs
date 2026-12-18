@@ -76,6 +76,7 @@ struct Desktop {
     tools: Vec<Value>,
     fonts: HashSet<String>,
     shortcut: Value,
+    tool_choices: std::collections::HashMap<String, String>,
     project: Option<Instant>,
     search: Option<Instant>,
     last_click: Option<(i32, Instant)>,
@@ -148,6 +149,7 @@ impl Desktop {
             tools: vec![],
             fonts: HashSet::new(),
             shortcut: Value::Null,
+            tool_choices: Default::default(),
             project: None,
             search: None,
             last_click: None,
@@ -387,7 +389,7 @@ impl Desktop {
     }
 
     fn tool(&mut self, idx: usize, option: i32) {
-        let Some(t) = self.tools.get_mut(idx) else {
+        let Some(t) = self.tools.get(idx) else {
             self.win.set_tool_info(
                 "未发现可用工具。请将带 manifest.json 的工具目录放入 tools。".into(),
             );
@@ -399,15 +401,20 @@ impl Desktop {
         self.win.set_tool_index(idx as i32);
         let registered = t["id"] == self.shortcut["tool_id"];
         let opts = array(&t["options"]);
-        let chosen = if option >= 0 {
-            option
-        } else if registered {
-            opts.iter()
-                .position(|o| o[0] == self.shortcut["launch_option_id"])
-                .unwrap_or(0) as i32
+        let id = text(&t["id"]);
+        if let Some(item) = opts.get(option as usize) {
+            self.tool_choices
+                .insert(id.to_owned(), text(&item[0]).to_owned());
+        }
+        let saved = if registered && option < 0 {
+            self.shortcut["launch_option_id"].as_str()
         } else {
-            int(&t["chosen"])
+            self.tool_choices.get(id).map(String::as_str)
         };
+        let chosen = opts
+            .iter()
+            .position(|o| o[0].as_str() == saved)
+            .unwrap_or(0) as i32;
         self.win
             .set_tool_options(model(opts.iter().map(|o| string(&o[1])).collect()));
         self.win.set_tool_option(chosen);
@@ -432,7 +439,6 @@ impl Desktop {
             .set_tool_shortcut(yes(&t["shortcut"]) && yes(&t["available"]));
         self.win.set_tool_registered(registered);
         self.win.set_tool_label(string(&t["label"]));
-        t["chosen"] = chosen.into();
         if registered && option >= 0 {
             self.launch_tool(true);
         }
@@ -506,6 +512,9 @@ impl Desktop {
                 w.set_log(append_line(w.get_log(), &v["text"]));
                 w.invoke_end_log();
             }
+            "tools_help" => {
+                windy_backend::builtin::message("这是什么", text(&v["text"]), false);
+            }
             "tool_log" => {
                 w.set_tool_log(append_line(w.get_tool_log(), &v["text"]));
                 w.invoke_end_tools();
@@ -531,20 +540,22 @@ impl Desktop {
             "picture_result" => w.set_pending(int(&v["count"])),
             "fault" => self.fault(text(&v["kind"])),
             "tools" => {
-                let first = self.tools.is_empty();
+                let selected = self
+                    .tools
+                    .get(w.get_tool_index() as usize)
+                    .map(|item| &item["id"])
+                    .unwrap_or(&v["shortcut"]["tool_id"])
+                    .clone();
                 self.tools = array(&v["items"]).to_vec();
                 self.shortcut = v["shortcut"].clone();
                 w.set_tools(model(
                     self.tools.iter().map(|t| string(&t["name"])).collect(),
                 ));
-                let idx = if first {
-                    self.tools
-                        .iter()
-                        .position(|t| t["id"] == self.shortcut["tool_id"])
-                        .unwrap_or(0)
-                } else {
-                    (w.get_tool_index() as usize).min(self.tools.len().saturating_sub(1))
-                };
+                let idx = self
+                    .tools
+                    .iter()
+                    .position(|item| item["id"] == selected)
+                    .unwrap_or(0);
                 self.tool(idx, -1);
             }
             "font_status" => {

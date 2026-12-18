@@ -195,6 +195,8 @@ impl Session {
                 self.save_project()?;
                 drop(lock);
                 self.ensure_profile()?;
+                self.upgrade_pictures()?;
+                self.reload()?;
             }
             "output" => {
                 let lock = self.paths()?.lock()?;

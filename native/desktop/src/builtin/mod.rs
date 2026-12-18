@@ -11,6 +11,22 @@ pub fn run() -> i32 {
         eprintln!("用法：WindyTranslator.exe --run-tool <工具 ID> [参数]");
         return 2;
     };
+    let mut input = input.peekable();
+    if input
+        .peek()
+        .is_some_and(|s| matches!(s.as_str(), "--help" | "-h"))
+    {
+        let usage=match id.as_str() {
+            "database_name_repair"=>"--project DIR --rpgrewriter EXE --easyrpg EXE",
+            "install_mojibake_rtp"=>"--project DIR --rtp-collection ZIP",
+            "rm2k3_save_refresh"=>"--project DIR [--save FILE] [--dry-run | --apply --acknowledge-reset [--no-backup] | --restore-backup FILE]",
+            "text_word_counter"=>"--mode original --original-json FILE | --mode translated --translated-json FILE",
+            "translation_issue_review"=>"[JSON | --initial-input JSON | --translated-dir DIR] [--game-path DIR] [--initial-fallback-csv CSV] [--font-language LANG]",
+            _=>return 2,
+        };
+        println!("WindyTranslator.exe --run-tool {id} {usage}");
+        return 0;
+    }
     let args = match Args::parse(&id, input) {
         Ok(v) => v,
         Err(e) => {
