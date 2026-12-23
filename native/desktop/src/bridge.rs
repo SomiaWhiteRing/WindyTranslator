@@ -53,6 +53,19 @@ pub fn root() -> io::Result<PathBuf> {
 pub fn spawn(queue: Sender<Event>) -> io::Result<Link> {
     let root = root()?;
     let (writer, requests) = channel();
+    // Only the source launcher supplies this control pipe. A standalone GUI
+    // never attaches to a console or reads the shell's input.
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--launcher") {
+        let control = writer.clone();
+        thread::Builder::new()
+            .name("windy-launcher".into())
+            .spawn(move || {
+                let mut line = String::new();
+                if io::stdin().read_line(&mut line).is_ok() && line.trim() == "close" {
+                    let _ = control.send(serde_json::json!({"op":"close"}));
+                }
+            })?;
+    }
     let link = Link {
         queue: queue.clone(),
         writer,

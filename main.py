@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import time
 
 
 def main():
@@ -20,8 +21,20 @@ def main():
     command = [str(exe), *sys.argv[1:]]
     if sys.argv[1:2] in (["--stdio"], ["--run-tool"]):
         return subprocess.call(command, stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr)
-    return subprocess.call(command)
+    # Sleep between polls so Windows Python can deliver KeyboardInterrupt.
+    # The private pipe lets the desktop finish pending writes before exit.
+    with subprocess.Popen([exe, "--launcher", *sys.argv[1:]], stdin=subprocess.PIPE, bufsize=0) as child:
+        try:
+            while child.poll() is None:
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            if child.poll() is None:
+                child.stdin.write(b"close\n")
+        return child.wait()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
