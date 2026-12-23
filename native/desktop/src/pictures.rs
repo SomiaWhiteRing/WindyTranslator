@@ -22,6 +22,35 @@ pub fn marks(v: &Value) -> ModelRc<Mark> {
     )
 }
 
+// Keep the centre draggable even when a zoomed-out box is less than
+// eight screen pixels tall. Only the active box has resize handles.
+fn drag_target(w: &Pictures, x: f32, y: f32) -> Option<(i32, Vec<usize>)> {
+    let boxes = w.get_boxes();
+    let active = w.get_active();
+    if let Some(b) = boxes.row_data(active as usize) {
+        let tol = 4.0 / w.get_zoom();
+        if x >= b.left - tol && x <= b.right + tol && y >= b.top - tol && y <= b.bottom + tol {
+            let mut edges = Vec::new();
+            for (axis, (v, lo, hi)) in [(x, b.left, b.right), (y, b.top, b.bottom)]
+                .into_iter()
+                .enumerate()
+            {
+                let inset = tol.min((hi - lo) * 0.25);
+                if v <= lo + inset {
+                    edges.push(axis);
+                } else if v >= hi - inset {
+                    edges.push(axis + 2);
+                }
+            }
+            return Some((active, edges));
+        }
+    }
+    boxes
+        .iter()
+        .position(|b| b.left <= x && x < b.right && b.top <= y && y < b.bottom)
+        .map(|i| (i as i32, Vec::new()))
+}
+
 pub struct Editor {
     win: Pictures,
     link: Link,
@@ -65,9 +94,6 @@ impl Editor {
         win.on_select_row(move |i| {
             let w = w.unwrap();
             if let Some(row) = w.get_rows().row_data(i as usize) {
-                if w.get_active() != i {
-                    w.set_adjusting(false);
-                }
                 w.set_active(i);
                 w.set_align(row.align);
                 w.set_banner(row.banner);
@@ -129,45 +155,49 @@ impl Editor {
         let l = link.clone();
         win.on_preview(move || {
             let w = w.unwrap();
-            w.set_adjusting(false);
             l.send(json!({"op":"picture","action":"view","mode":w.get_mode()}));
         });
-        let l = link.clone();
-        let w = win.as_weak();
-        win.on_change_adjust(move || {
-            let w = w.unwrap();
-            w.set_adjusting(!w.get_adjusting());
-            if w.get_adjusting() {
-                w.set_mode(2);
-                w.set_hidden(false);
-            }
-            l.send(json!({"op":"picture","action":"adjust","value":w.get_adjusting()}));
-        });
         let w = win.as_weak();
         let l = link.clone();
-        win.on_start_drag(move |x, y| {
+        win.on_drag_target(move |x, y, start| {
             let w = w.unwrap();
-            let Some(b) = w.get_boxes().row_data(w.get_active() as usize) else {
-                return false;
+            let Some((i, edges)) = drag_target(&w, x, y) else {
+                return 0;
             };
-            let tol = 4.0 / w.get_zoom();
-            if x < b.left - tol || x > b.right + tol || y < b.top - tol || y > b.bottom + tol {
-                return false;
+            if start {
+                if i != w.get_active() {
+                    w.invoke_select_row(i);
+                }
+                l.send(json!({"op":"picture","action":"drag","edges":edges}));
             }
-            let edges: Vec<_> = [b.left - x, b.top - y, b.right - x, b.bottom - y]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, d)| (d.abs() <= tol).then_some(i))
-                .collect();
-            l.send(json!({"op":"picture","action":"drag","edges":edges}));
-            !edges.is_empty()
+            match edges.as_slice() {
+                [] => 1,
+                [0] | [2] => 2,
+                [1] | [3] => 3,
+                [0, 1] | [2, 3] => 4,
+                _ => 5,
+            }
         });
         let l = link.clone();
-        win.on_resize_box(move |x, y| {
-            l.send(json!({"op":"picture","action":"resize","x":x,"y":y}))
+        let last = Cell::new(None::<Instant>);
+        win.on_resize_box(move |dx, dy, released| {
+            // Bound preview work during a drag. Always deliver the release point.
+            if !released
+                && last
+                    .get()
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(24))
+            {
+                return;
+            }
+            last.set((!released).then(Instant::now));
+            l.send(json!({"op":"picture","action":"resize","delta":[dx,dy]}))
         });
         let l = link.clone();
-        win.on_alignment(move |i| l.send(json!({"op":"picture","action":"align","index":i})));
+        let w = win.as_weak();
+        win.on_alignment(move |i| {
+            w.unwrap().set_mode(2);
+            l.send(json!({"op":"picture","action":"align","index":i}));
+        });
         let l = link.clone();
         win.on_fit_text(move || l.send(command("fit")));
         let w = win.as_weak();
@@ -330,7 +360,6 @@ impl Editor {
                 w.set_filename(string(&v["filename"]));
                 w.set_rows(model(rows));
                 w.set_fit(yes(&v["fit"]));
-                w.set_adjusting(false);
                 w.set_hidden(yes(&v["hidden"]));
                 w.set_picture(Image::default());
                 w.set_boxes(model(vec![]));

@@ -88,6 +88,43 @@ pub enum Effect {
     Saved,
     Close,
 }
+// All motion is measured from the press, so rounding, frame edges and skipped
+// preview updates cannot accumulate drift. No edges means move the whole box.
+struct BoxDrag {
+    area: [i32; 4],
+    edges: Vec<usize>,
+    original: Value,
+}
+
+impl BoxDrag {
+    fn moved(&self, region: &Value, size: [i32; 2], delta: [f64; 2]) -> [i32; 4] {
+        let scale = num(&region["scale"]).max(1);
+        let columns = num(&region["grid"][0]).max(1);
+        let rows = num(&region["grid"][1]).max(1);
+        let frame = num(&region["frame"]).max(1) - 1;
+        let mut area = self.area;
+        for axis in 0..2 {
+            let cell = size[axis] / scale / [columns, rows][axis];
+            let min = [frame % columns, frame / columns][axis] * cell;
+            let max = min + cell;
+            let (lo, hi) = (self.area[axis], self.area[axis + 2]);
+            let shift = (delta[axis] / f64::from(scale)).round() as i32;
+            if self.edges.is_empty() {
+                if hi - lo <= cell {
+                    let distance = shift.clamp(min - lo, max - hi);
+                    area[axis] += distance;
+                    area[axis + 2] += distance;
+                }
+            } else if self.edges.contains(&axis) && hi > min {
+                area[axis] = lo.saturating_add(shift).clamp(min, hi - 1);
+            } else if self.edges.contains(&(axis + 2)) && lo < max {
+                area[axis + 2] = hi.saturating_add(shift).clamp(lo + 1, max);
+            }
+        }
+        area
+    }
+}
+
 pub struct Editor {
     name: String,
     key: String,
@@ -103,8 +140,8 @@ pub struct Editor {
     places: Value,
     widths: HashMap<String, bool>,
     hidden: HashSet<String>,
-    adjust: bool,
-    edges: Vec<usize>,
+    drag: Option<BoxDrag>,
+    image_size: [i32; 2],
     glyphs: Glyphs,
     multi: BTreeSet<String>,
     selected: BTreeSet<usize>,
@@ -159,8 +196,8 @@ impl Editor {
             places: p.album.placements.clone(),
             widths: HashMap::new(),
             hidden: HashSet::new(),
-            adjust: false,
-            edges: vec![],
+            drag: None,
+            image_size: [0; 2],
             glyphs: Glyphs::new(&p.paths, modules, enc, lang),
             multi: BTreeSet::new(),
             selected: BTreeSet::new(),
@@ -373,7 +410,7 @@ impl Editor {
             "未找到图片"
         );
         self.name = name.into();
-        self.adjust = false;
+        self.drag = None;
         self.selection = None;
         self.multi = BTreeSet::from([name.into()]);
         self.ids = a.grouped.get(name).cloned().unwrap_or_default();
@@ -459,15 +496,7 @@ impl Editor {
             .as_i64()
             .map(|i| format!("第{i}帧，"))
             .unwrap_or_default();
-        format!(
-            "{frame}{}项{}",
-            self.ids.len(),
-            if self.adjust {
-                "，拖动边框调整范围"
-            } else {
-                ""
-            }
-        )
+        format!("{frame}{}项", self.ids.len())
     }
     fn align(&self, p: &Project, k: &str) -> usize {
         let r = &p.album.layout["assets"][k];
@@ -486,7 +515,9 @@ impl Editor {
             let r = &p.album.layout["assets"][k];
             let scale = num(&r["scale"]).max(1);
             let [x, y, b, h] = if self.mode == 2
-                && (self.adjust || self.value(p, k) != s(&r["text"]) || !self.places[k].is_null())
+                && (k == &self.key
+                    || self.value(p, k) != s(&r["text"])
+                    || !self.places[k].is_null())
             {
                 rect(r, &self.places[k]).map(|v| v * scale)
             } else {
@@ -588,6 +619,7 @@ impl Editor {
         }
         let result = (|| -> Result<_> {
             let mut img = Raster::read(&raster::path(p, &self.name, self.mode == 3)?)?;
+            self.image_size = [img.image.width() as i32, img.image.height() as i32];
             if matches!(self.mode, 1 | 2) {
                 for k in &self.ids {
                     let r = &p.album.layout["assets"][k];
@@ -674,6 +706,9 @@ impl Editor {
     }
     pub fn dispatch(&mut self, p: &mut Project, m: &Value, out: &Events) -> Result<Effect> {
         let op = s(&m["action"]);
+        if !matches!(op, "resize" | "thumbs") {
+            self.drag = None;
+        }
         let n = self.name.clone();
         if self.correcting()
             && matches!(
@@ -748,9 +783,6 @@ impl Editor {
             }
             "select" if self.page == 0 => {
                 if self.ids.iter().any(|x| *x == m["key"]) {
-                    if self.key != m["key"] {
-                        self.adjust = false;
-                    }
                     self.key = s(&m["key"]).into();
                     self.info(p, out);
                 }
@@ -769,21 +801,14 @@ impl Editor {
             }
             "view" => {
                 self.mode = num(&m["mode"]);
-                self.adjust = false;
                 if self.page != 0 {
                     self.review(p, out);
                 }
                 self.render(p, out, true);
             }
-            "adjust" => {
-                self.adjust = m["value"] == true;
-                self.mode = 2;
-                self.render(p, out, false);
-            }
             "hide" => {
                 if m["value"] == true {
                     self.hidden.insert(n);
-                    self.adjust = false;
                 } else {
                     self.hidden.remove(&n);
                 }
@@ -794,40 +819,48 @@ impl Editor {
                 }
                 self.render(p, out, false);
             }
-            "align" | "resize" => {
-                let r = &p.album.layout["assets"][&self.key];
-                let scale = num(&r["scale"]).max(1);
-                let mut area = rect(r, &self.places[&self.key]);
-                let mut align = self.align(p, &self.key) as i32;
-                if op == "align" {
-                    align = num(&m["index"]);
-                } else {
-                    let limits = &p.album.records[&n]["size"];
-                    for &i in &self.edges {
-                        if i > 3 {
-                            continue;
-                        }
-                        let value = (m[if i % 2 == 0 { "x" } else { "y" }].as_f64().unwrap_or(0.)
-                            / scale as f64)
-                            .round() as i32;
-                        let max = (num(&limits[i % 2]) / scale).max(area[i % 2 + 2]);
-                        area[i] = if i < 2 {
-                            value.clamp(0, (area[i + 2] - 1).max(0))
-                        } else {
-                            value.clamp(area[i - 2] + 1, max.max(area[i - 2] + 1))
-                        };
+            "drag" if self.page == 0 && self.mode == 2 && !self.hidden.contains(&n) => {
+                let region = &p.album.layout["assets"][&self.key];
+                let original = self.places[&self.key].clone();
+                self.drag = Some(BoxDrag {
+                    area: rect(region, &original),
+                    edges: serde_json::from_value(m["edges"].clone())?,
+                    original,
+                });
+            }
+            "align" | "resize" if self.page == 0 && !self.key.is_empty() => {
+                let region = &p.album.layout["assets"][&self.key];
+                let place = if op == "align" {
+                    let index = num(&m["index"]);
+                    if index < 0 {
+                        Value::Null
+                    } else {
+                        json!({"align":ALIGN.get(index as usize).context("无效对齐方式")?,
+                            "bounds":rect(region, &self.places[&self.key])})
                     }
-                }
-                if align < 0 {
-                    self.places.as_object_mut().unwrap().remove(&self.key);
-                    self.adjust = false;
                 } else {
-                    self.places[&self.key] = json!({"align":ALIGN.get(align as usize).context("无效对齐方式")?,"bounds":area});
+                    let Some(drag) = &self.drag else {
+                        return Ok(Effect::None);
+                    };
+                    let delta = serde_json::from_value(m["delta"].clone())?;
+                    let area = drag.moved(region, self.image_size, delta);
+                    if area == drag.area {
+                        drag.original.clone()
+                    } else {
+                        json!({"align":ALIGN[self.align(p,&self.key)],"bounds":area})
+                    }
+                };
+                if place == self.places[&self.key] && self.mode == 2 {
+                    return Ok(Effect::None);
+                }
+                if place.is_null() {
+                    self.places.as_object_mut().unwrap().remove(&self.key);
+                } else {
+                    self.places[&self.key] = place;
                 }
                 self.mode = 2;
                 self.render(p, out, false);
             }
-            "drag" => self.edges = serde_json::from_value(m["edges"].clone())?,
             "apply" => {
                 let a = &p.album.layout["assets"];
                 let r = &a[&self.key];

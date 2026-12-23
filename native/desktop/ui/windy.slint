@@ -298,10 +298,9 @@ export component Pictures inherits Window {
     out property <length> scroll-pos:list.content-y;
     in-out property <bool> pinned;
     in-out property <bool> hidden;
-    in-out property <bool> adjusting;
-    callback start-drag(float,float) -> bool;
-    callback resize-box(float,float);
-    callback change-adjust();
+    property <bool> editable-boxes: root.page==0 && root.mode==2 && !root.hidden && root.active>=0;
+    callback drag-target(float,float,bool) -> int;
+    callback resize-box(float,float,bool);
     callback hide-boxes();
     in-out property <int> mode:2;
     in-out property <float> zoom:1;
@@ -406,7 +405,7 @@ export component Pictures inherits Window {
         x:[334px,366px,422px,478px][i];y:69px; height:25px;width:[32px,56px,56px,80px][i];visible:i!=2 || root.readable;
         label:title;flat:true;active:root.mode==i;clicked=>{root.mode=i;root.preview();}
     }
-    Option { x:568px;y:69px;width:72px;height:25px;label:"隐藏框";chosen:root.hidden;clicked=>{root.hidden=!root.hidden;if root.hidden {root.adjusting=false;}root.hide-boxes();} }
+    Option { x:568px;y:69px;width:72px;height:25px;label:"隐藏框";chosen:root.hidden;clicked=>{root.hidden=!root.hidden;root.hide-boxes();} }
     Action { x:parent.width - 86px;y:65px;width:79px;height:33px;label:root.picture.width>0 ? round(root.zoom*100)+"%" : "适合窗口";clicked=>{root.reset-zoom();}}
     canvas:=Rectangle {
         x:334px;y:102px;width:parent.width - 341px;height:parent.height*0.6 - 103px;
@@ -427,7 +426,7 @@ export component Pictures inherits Window {
                 border-color:box.selected || i==root.active ? #ff9818 : box.kind==3 ? #8c3546 : box.kind==2 ? #1184eb : box.kind==1 ? #d46100 : box.invalid ? #e53333 : #009b9e;
                 background:box.kind==3 ? #b93a533d : transparent;
                 border-width:box.selected ? 2px : 1px;
-                if i==root.active && root.adjusting: Rectangle {
+                if i==root.active && root.editable-boxes: Rectangle {
                     for n in [0,1,2,3]: Rectangle {
                         x:(n==0 || n==2 ? 0px : parent.width) - 3px;
                         y:(n<2 ? 0px : parent.height) - 3px;
@@ -442,12 +441,25 @@ export component Pictures inherits Window {
             border-width:2px;border-color:#1184eb;
         }
         mouse:=TouchArea {
-            property <bool> resizing;
+            property <int> target;
+            property <bool> dragging;
             property <length> ox;
             property <length> oy;
+            property <bool> past-threshold: max(abs(self.mouse-x - self.pressed-x),abs(self.mouse-y - self.pressed-y))>=2px;
+            mouse-cursor: root.editable-boxes ? [MouseCursor.default,MouseCursor.move,MouseCursor.ew-resize,MouseCursor.ns-resize,MouseCursor.nwse-resize,MouseCursor.nesw-resize][target] : MouseCursor.default;
+            function hit(start:bool) -> int {
+                if !root.editable-boxes { return 0; }
+                return root.drag-target((self.mouse-x - picture.x)/1px/root.zoom,(self.mouse-y - picture.y)/1px/root.zoom,start);
+            }
+            function update-box(released:bool) {
+                root.resize-box((self.mouse-x - self.pressed-x)/1px/root.zoom,(self.mouse-y - self.pressed-y)/1px/root.zoom,released);
+            }
             pointer-event(e)=>{ if e.kind==PointerEventKind.down {
                 ox=canvas.dx;oy=canvas.dy;
-                resizing=root.page==0 && root.adjusting && root.start-drag((self.mouse-x - picture.x)/1px/root.zoom,(self.mouse-y - picture.y)/1px/root.zoom);
+                dragging=false;
+                target=self.hit(true);
+            } else if e.kind==PointerEventKind.up && target!=0 && root.editable-boxes {
+                if dragging || past-threshold {self.update-box(true);}
             } else if e.kind==PointerEventKind.up && root.page>0 && root.mode==0
                        && abs(self.mouse-x - self.pressed-x)>=3px && abs(self.mouse-y - self.pressed-y)>=3px {
                 root.hidden=false;
@@ -456,31 +468,35 @@ export component Pictures inherits Window {
                                 (max(self.mouse-x,self.pressed-x) - picture.x)/1px/root.zoom,
                                 (max(self.mouse-y,self.pressed-y) - picture.y)/1px/root.zoom);
             } }
-            moved=>{if self.pressed && (root.page==0 || root.mode!=0) {
-                if resizing { root.resize-box((self.mouse-x - picture.x)/1px/root.zoom,(self.mouse-y - picture.y)/1px/root.zoom); }
-                else { canvas.dx=ox+self.mouse-x - self.pressed-x; canvas.dy=oy+self.mouse-y - self.pressed-y; }
-            }}
-            scroll-event(e)=>{root.zoom=clamp(root.zoom*(e.delta-y>0px ? 1.25 : 0.8),0.1,12);return accept;}
-            clicked=>{if !resizing && abs(self.mouse-x - self.pressed-x)<3px && abs(self.mouse-y - self.pressed-y)<3px {root.point((self.mouse-x - picture.x)/1px/root.zoom,(self.mouse-y - picture.y)/1px/root.zoom);}}
+            moved=>{
+                if !self.pressed {target=self.hit(false);}
+                else if target!=0 && root.editable-boxes {
+                    if past-threshold || dragging {dragging=true;self.update-box(false);}
+                } else if root.page==0 || root.mode!=0 {
+                    canvas.dx=ox+self.mouse-x - self.pressed-x;canvas.dy=oy+self.mouse-y - self.pressed-y;
+                }
+            }
+            scroll-event(e)=>{if !self.pressed {root.zoom=clamp(root.zoom*(e.delta-y>0px ? 1.25 : 0.8),0.1,12);}return accept;}
+            clicked=>{if target==0 && abs(self.mouse-x - self.pressed-x)<3px && abs(self.mouse-y - self.pressed-y)<3px {root.point((self.mouse-x - picture.x)/1px/root.zoom,(self.mouse-y - picture.y)/1px/root.zoom);}}
         }
     }
     callback point(float,float);
     Caption {x:336px;y:canvas.y+canvas.height + 3px;width:parent.width - 344px;height:22px;text:root.detail; }
     tool:=Rectangle {
         visible:root.page==0;
-        property <bool> narrow: self.width < (root.can-apply ? 892px : 705px) && !root.banner;
+        property <bool> narrow: self.width < (root.can-apply ? 728px : 540px) && !root.banner;
         x:334px;y:canvas.y+canvas.height + 28px; width:canvas.width; height:self.narrow ? 54px : 29px;
         Caption {x:10px;y:0;height:29px;text:"原文";}
         Caption {x:parent.width*0.5 - 2px;y:0;height:29px;text:"译文";}
+        if root.banner:Action {x:parent.width - 166px;width:59px;height:25px;label:"恢复自动";clicked=>{root.alignment(-1);}}
         if root.banner:Option {x:parent.width - 97px;width:97px;height:27px;chosen:root.fit;label:"随文字变宽";clicked=>{root.fit-text();}}
         if !root.banner:Rectangle {
-            x:parent.width - (root.can-apply ? 404px : 310px); y:tool.narrow ? 25px : 0px; width:310px; height:29px;
+            x:parent.width - (root.can-apply ? 329px : 235px); y:tool.narrow ? 25px : 0px; width:235px; height:29px;
             for title[i] in ["左对齐","居中","右对齐"]:Option {
                 x:[0px,57px,102px][i]; width:55px; height:29px; label:title;radio:true;chosen:root.align==i;clicked=>{root.alignment(i);}
             }
-            Option {x:164px;width:72px;height:29px; label:"调整范围";chosen:root.adjusting; clicked=>{root.change-adjust();}}
-            if root.can-apply: Action {x:306px; width:93px;height:25px;label:"应用到同类帧"; clicked=>{root.apply-frames();}}
-            Action {x:237px;width:59px;height:25px;label:"恢复自动";clicked=>{root.alignment(-1);}}
+            if root.can-apply: Action {x:231px; width:93px;height:25px;label:"应用到同类帧"; clicked=>{root.apply-frames();}}
+            Action {x:162px;width:59px;height:25px;label:"恢复自动";clicked=>{root.alignment(-1);}}
         }
     }
     Rectangle {

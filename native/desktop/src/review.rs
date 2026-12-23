@@ -38,7 +38,6 @@ pub fn list(w: &Pictures, v: &Value) {
     if page != w.get_page() {
         w.set_page(page);
         w.set_restore(false);
-        w.set_adjusting(false);
         w.set_query(string(&v["query"]));
         w.set_category(0);
         w.set_state_index(0);
