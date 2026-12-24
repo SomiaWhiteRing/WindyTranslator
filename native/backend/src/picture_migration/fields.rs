@@ -2,6 +2,7 @@
 //! prior layout enter these decisions. Proposed groups own their constituent
 //! source rows, rather than treating a display line break as an export boundary.
 
+use super::types::LayerKind;
 use std::collections::HashMap;
 
 /// Lightweight geometry projection for semantic grouping. Rows must be sorted
@@ -985,33 +986,128 @@ fn literal_complete(im: &ScanImage, rows: &[ProvedLine], group: &[usize], text: 
     }
     false
 }
-fn explicit_vertical(im: &ScanImage, a: &ProvedLine, b: &ProvedLine) -> bool {
-    let sz = usize::from(a.line.size);
-    a.line.letters.len() == 1
-        && b.line.letters.len() == 1
-        && a.line.size == b.line.size
-        && a.line.column_end.is_none()
-        && b.line.column_end.is_none()
-        && a.rect.top < b.rect.top
-        && a.rect.left.abs_diff(b.rect.left) <= 1
-        && a.rect.width() == sz
-        && b.rect.width() == sz
-        && a.rect.height() == sz
-        && b.rect.height() == sz
-        && a.paper.as_ref().is_some_and(|p| p.kind == PaperKind::Solid)
-        && b.paper.as_ref().is_some_and(|p| p.kind == PaperKind::Solid)
-        && (b.rect.top - a.rect.top == sz || b.rect.top - a.rect.top == 16)
-        && [&a, &b].iter().all(|p| {
-            let bg = p.paper.as_ref().unwrap().pixels.first().copied();
-            [
-                p.rect.left.checked_sub(1),
-                (p.rect.right < im.width).then_some(p.rect.right),
+/// Proof rectangles may extend one blank pixel for source cast verification.
+/// A vertical glyph still occupies its actual advance cell; require that
+/// every owned pen/cast pixel fits *that* cell and that both sides and the
+/// paper inside it are independently observed.
+fn vertical_cell(im: &ScanImage, p: &ProvedLine) -> Option<(Rect, PixelColor, PixelColor)> {
+    if p.line.letters.len() != 1
+        || p.line.column_end.is_some()
+        || p.line.column_start != 0
+        || p.issue.is_some()
+        || p.grid.is_some()
+        || !p.protected.is_empty()
+    {
+        return None;
+    }
+    let g = &p.line.letters[0];
+    let v = g.variant.as_ref()?;
+    let n = usize::from(p.line.size);
+    let x = usize::try_from(g.origin()).ok()?;
+    let y = usize::try_from(p.line.top).ok()?;
+    let r = Rect::new(x, y, x.checked_add(n)?, y.checked_add(n)?);
+    if g.unresolved
+        || !g.ch().is_some_and(japanese)
+        || v.advance != n as i16
+        || g.dy != 0
+        || !r.within(im.width, im.height)
+        || !p.rect.contains_rect(r)
+        || p.layers.iter().any(|l| {
+            !matches!(l.kind, LayerKind::Primary | LayerKind::Shadow)
+                || (l.mask.rect.top..l.mask.rect.bottom).any(|yy| {
+                    (l.mask.rect.left..l.mask.rect.right)
+                        .any(|xx| l.mask.get(xx, yy) && !r.contains(xx, yy))
+                })
+        })
+    {
+        return None;
+    }
+    let shade = p.layers.iter().find(|l| l.kind == LayerKind::Shadow)?;
+    let s = *shade.colors.first()?;
+    if !shade.colors.iter().all(|c| *c == s) {
+        return None;
+    }
+    let paper = p.paper.as_ref()?;
+    if !paper.rect.contains_rect(r) {
+        return None;
+    }
+    let c = base_at(p, x, y)?;
+    if !(r.top..r.bottom).all(|yy| {
+        (r.left..r.right).all(|xx| base_at(p, xx, yy) == Some(c))
+            && [
+                r.left.checked_sub(1),
+                (r.right < im.width).then_some(r.right),
             ]
             .into_iter()
             .flatten()
-            .all(|x| (p.rect.top..p.rect.bottom).all(|y| im.pixel(x, y) == bg))
+            .all(|xx| im.pixel(xx, yy) == Some(c))
+    }) {
+        return None;
+    }
+    Some((r, c, s))
+}
+fn vertical_chains(
+    im: &ScanImage,
+    rows: &[ProvedLine],
+    ids: &[usize],
+    words: &[String],
+) -> Vec<(Vec<usize>, FieldKind)> {
+    let mut live = BTreeMap::<(usize, usize), Vec<usize>>::new();
+    let mut proof = BTreeMap::new();
+    for &i in ids {
+        if let Some(p) = vertical_cell(im, &rows[i]) {
+            proof.insert(i, p);
+        }
+    }
+    for &i in ids {
+        let Some(&(r, bg, shade)) = proof.get(&i) else {
+            continue;
+        };
+        let n = r.height();
+        let mut options = BTreeSet::new();
+        for pitch in [n, 16] {
+            let Some(top) = r.top.checked_sub(pitch) else {
+                continue;
+            };
+            for x in r.left.saturating_sub(1)..=r.left + 1 {
+                let Some(run) = live.get(&(x, top)) else {
+                    continue;
+                };
+                let (a, old, c) = proof[run.last().unwrap()];
+                let first = proof[&run[0]].0;
+                if old != bg
+                    || c != shade
+                    || r.top - a.top != pitch
+                    || first.left.abs_diff(r.left) > 1
+                    || r.top - first.top != pitch * run.len()
+                {
+                    continue;
+                }
+                let lo = r.left.min(a.left).saturating_sub(1);
+                let hi = (r.right.max(a.right) + 1).min(im.width);
+                if (a.bottom..r.top).all(|yy| (lo..hi).all(|xx| im.pixel(xx, yy) == Some(bg))) {
+                    options.insert((x, top));
+                }
+            }
+        }
+        let mut group = if options.len() == 1 {
+            live.remove(options.first().unwrap()).unwrap()
+        } else {
+            vec![]
+        };
+        group.push(i);
+        live.insert((r.left, r.top), group);
+    }
+    live.into_values()
+        .filter(|g| {
+            g.len() >= 2
+                && (proof[&g[0]].0.bottom == proof[&g[1]].0.top
+                    || g.len() >= 3
+                        && g.iter()
+                            .any(|i| words[*i].chars().any(|c| ('ぁ'..='ヺ').contains(&c))))
         })
-        && same_surface(im, a, b)
+        .map(|v| (v, FieldKind::Vertical))
+        .collect()
 }
 fn field_groups(
     im: &ScanImage,
@@ -1169,32 +1265,7 @@ fn field_groups(
                 unions.push((run, FieldKind::Paragraph));
             }
         }
-        let mut v: Vec<usize> = Vec::new();
-        let mut pitch = None;
-        let close = |v: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, FieldKind)>| {
-            if v.len() >= 2
-                && (rows[v[0]].rect.bottom == rows[v[1]].rect.top
-                    || (v.len() >= 3
-                        && v.iter()
-                            .any(|&i| words[i].chars().any(|c| ('ぁ'..='ヺ').contains(&c)))))
-            {
-                out.push((v.clone(), FieldKind::Vertical));
-            }
-            v.clear();
-        };
-        for i in ids {
-            if let Some(&j) = v.last() {
-                let dy = rows[i].line.top - rows[j].line.top;
-                if !explicit_vertical(im, &rows[j], &rows[i]) || pitch.is_some_and(|d| d != dy) {
-                    close(&mut v, &mut unions);
-                    pitch = None;
-                } else {
-                    pitch = Some(dy);
-                }
-            }
-            v.push(i);
-        }
-        close(&mut v, &mut unions);
+        unions.extend(vertical_chains(im, rows, &ids, words));
     }
     unions.sort_by_key(|(g, _)| (std::cmp::Reverse(g.len()), g[0]));
     let mut used = vec![false; rows.len()];
@@ -2383,6 +2454,72 @@ mod pipeline_regressions {
         assert!(!literal
             .iter()
             .any(|p| p.text == "先へ" || p.status == FieldStatus::Protected));
+    }
+    #[test]
+    fn simultaneous_vertical_columns_use_each_physical_pitch_and_only_their_own_clear_paper() {
+        let cat = inventory("森あ道雨ゆ庭");
+        let scan_scene = |pitch: usize, wall: bool| {
+            let delta = usize::from(pitch == 16);
+            let mut im = photo(
+                &cat,
+                &[
+                    (10, 4, "森"),
+                    (48, 4, "雨"),
+                    (10 + delta, 4 + pitch, "あ"),
+                    (48 + delta, 4 + pitch, "ゆ"),
+                    (10, 4 + 2 * pitch, "道"),
+                    (48, 4 + 2 * pitch, "庭"),
+                ],
+                75,
+                54,
+            );
+            im.palette.push([117, 83, 110, 255]);
+            let w = im.width;
+            let ix = im.indices.as_mut().unwrap();
+            for y in 1..im.height {
+                for x in 1..w {
+                    let i = y * w + x;
+                    if ix[i] == 0 && ix[i - w - 1] == 1 {
+                        ix[i] = 2;
+                    }
+                }
+            }
+            if wall {
+                for x in 4..25 {
+                    ix[17 * w + x] = 3;
+                }
+            }
+            for (c, &i) in im.rgba.iter_mut().zip(ix.iter()) {
+                *c = im.palette[usize::from(i)];
+            }
+            scan(&im, &cat)
+                .into_iter()
+                .filter(|p| p.kind == FieldKind::Vertical && p.status == FieldStatus::Confirmed)
+                .map(|p| {
+                    (
+                        p.text,
+                        p.lines
+                            .iter()
+                            .map(|q| q.line.letters[0].origin())
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for pitch in [8, 16] {
+            let d = i32::from(pitch == 16);
+            assert_eq!(
+                scan_scene(pitch, false),
+                vec![
+                    ("森\nあ\n道".into(), vec![10, 10 + d, 10]),
+                    ("雨\nゆ\n庭".into(), vec![48, 48 + d, 48])
+                ]
+            );
+        }
+        assert_eq!(
+            scan_scene(16, true),
+            vec![("雨\nゆ\n庭".into(), vec![48, 49, 48])]
+        );
     }
     #[test]
     fn real_misaki_spacing_prices_and_independent_labels_scan_without_hand_supplied_lines() {
