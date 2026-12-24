@@ -30,7 +30,11 @@ pub(crate) struct AssetResult {
     pub(crate) shared: Vec<paper::SharedBand>,
 }
 
-fn near_role(role: &RoleEvidence, frame: FrameSpec, image: &ScanImage) -> Option<RoleEvidence> {
+pub(crate) fn near_role(
+    role: &RoleEvidence,
+    frame: FrameSpec,
+    image: &ScanImage,
+) -> Option<RoleEvidence> {
     let rect = role.rect.unwrap_or(frame.rect).intersect(frame.rect)?;
     let scale = image.transform.scale;
     let transform = image.transform;
