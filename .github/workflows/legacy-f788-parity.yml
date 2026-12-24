@@ -29,7 +29,7 @@ jobs:
   original-reader:
     if: github.ref == 'refs/heads/legacy-f788-direct-port'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       PYTHONUTF8: '1'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -180,8 +180,56 @@ jobs:
         id: build-actual-package
         shell: pwsh
         run: |
-          python scripts/compile_desktop.py
+          $stage = Join-Path $env:RUNNER_TEMP 'windy-genuine-desktop-source'
+          @'
+          import hashlib, os, pathlib, subprocess, sys, zipfile
+          root = pathlib.Path.cwd().resolve()
+          stage = pathlib.Path(sys.argv[1]).resolve()
+          archive = stage.with_suffix('.zip')
+          def git(*args):
+              return subprocess.check_output(['git', '-C', str(root), *args])
+          rev = git('rev-parse', 'HEAD').decode().strip()
+          assert rev == os.environ['GITHUB_SHA'], (rev, os.environ['GITHUB_SHA'])
+          tree = git('rev-parse', 'HEAD^{tree}').decode().strip()
+          wanted = ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','native/desktop','native/backend','native/project_index','.cargo/config','.cargo/config.toml','rust-toolchain','rust-toolchain.toml']
+          expected = {}
+          for record in git('ls-tree','-r','-z',rev,'--',*wanted).split(b'\0'):
+              if not record:
+                  continue
+              meta, rawname = record.split(b'\t',1)
+              mode, kind, sha = meta.decode().split()
+              name = rawname.decode('utf-8')
+              p = pathlib.PurePosixPath(name)
+              assert kind == 'blob' and mode in ('100644','100755'), (mode,kind,name)
+              assert not p.is_absolute() and '..' not in p.parts and '\\' not in name and ':' not in name, name
+              assert p.suffix.lower() not in {'.exe','.dll','.mp3','.ogg','.wav','.flac','.mid','.midi','.aac','.m4a','.opus','.wma','.mp4','.avi','.mkv','.webm'}, name
+              expected[name] = sha
+          for required in ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','native/desktop/Cargo.toml','native/desktop/Cargo.lock','native/desktop/build.rs','native/backend/Cargo.toml','native/backend/defaults.json','native/project_index/Cargo.toml']:
+              assert required in expected, required
+          paths = [p for p in wanted if any(n == p or n.startswith(p+'/') for n in expected)]
+          assert not archive.exists() and not stage.exists()
+          subprocess.run(['git','-C',str(root),'archive','--format=zip','--output='+str(archive),rev,'--',*paths],check=True)
+          stage.mkdir()
+          with zipfile.ZipFile(archive) as z:
+              files = [entry for entry in z.infolist() if not entry.is_dir()]
+              assert sorted(e.filename for e in files) == sorted(expected), 'archive member mismatch'
+              for e in files:
+                  b = z.read(e)
+                  assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest() == expected[e.filename], e.filename
+                  target = stage.joinpath(*pathlib.PurePosixPath(e.filename).parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(b)
+          print('Verified genuine source archive', rev, tree, len(expected), hashlib.sha256(archive.read_bytes()).hexdigest())
+          '@ | python - $stage
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned source-only build stage failed.' }
+          $env:RUSTUP_TOOLCHAIN = '1.92.0'
+          python "$stage/scripts/compile_desktop.py"
           if ($LASTEXITCODE -ne 0) { throw 'Actual desktop build failed.' }
+          $exe = Join-Path $stage 'WindyTranslator.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          Copy-Item -LiteralPath $exe -Destination './WindyTranslator.exe' -Force
+          if ((Get-FileHash -LiteralPath './WindyTranslator.exe' -Algorithm SHA256).Hash -ne $hash) { throw 'Genuine built executable copy differs.' }
+          Write-Host "Genuine built desktop EXE SHA256 $hash"
           python scripts/generate_build_info.py
           if ($LASTEXITCODE -ne 0) { throw 'Build identity failed.' }
           python scripts/build_picture_test_package.py "$env:RUNNER_TEMP/legacy-picture-test.zip"
