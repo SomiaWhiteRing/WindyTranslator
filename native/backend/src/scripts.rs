@@ -342,7 +342,9 @@ pub fn create(paths: &Paths) -> Result<usize> {
     save(&paths.source, &docs)?;
     let mut conf = object(&paths.settings())?;
     let record = &mut conf["game_paths"][&paths.key];
-    if record["picture_text_scan_schema"] == 1 && record["picture_catalog_pending"] == true {
+    if record["picture_text_scan_schema"] == crate::picture_migration::pipeline::SCHEMA
+        && record["picture_catalog_pending"] == true
+    {
         record
             .as_object_mut()
             .unwrap()

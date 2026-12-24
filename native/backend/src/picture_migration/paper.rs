@@ -1745,3 +1745,77 @@ pub(crate) fn capacity_proof(
     }
     Some(first.clone())
 }
+
+/// Reconstruct a completely unoccupied extra paragraph row only from an
+/// already measured exact horizontal/vertical phase and actual raw pixels.
+/// Every new pixel is visible and must match the earlier source paper;
+/// neighbouring objects, different pane edges and transparency stop it.
+pub(crate) fn continuation_paper(
+    image: &ScanImage,
+    base: &PaperProof,
+    rect: Rect,
+    roles: &[RoleEvidence],
+    identity: &str,
+) -> Option<PaperProof> {
+    if !rect.within(image.width, image.height) {
+        return None;
+    }
+    let (w, h) = match base.kind {
+        PaperKind::Solid => (1, 1),
+        PaperKind::Periodic { width, height } if width > 0 && height > 0 => (width, height),
+        _ => return None,
+    };
+    if w > base.rect.width() || h > base.rect.height() {
+        return None;
+    }
+    let phase = |x: usize, y: usize| {
+        (
+            base.rect.left + (x % w + w - base.rect.left % w) % w,
+            base.rect.top + (y % h + h - base.rect.top % h) % h,
+        )
+    };
+    if points(base.rect).any(|(x, y)| {
+        let (a, b) = phase(x, y);
+        base.pixels[idx(base.rect, x, y)] != base.pixels[idx(base.rect, a, b)]
+    }) {
+        return None;
+    }
+    let mut pixels = vec![];
+    for (x, y) in points(rect) {
+        if roles.iter().any(|r| {
+            !matches!(
+                r.kind,
+                RoleKind::TranslationCandidate | RoleKind::Unreferenced
+            ) && r.rect.is_none_or(|r| r.contains(x, y))
+                && r.mask.as_ref().is_none_or(|m| m.get(x, y))
+        }) {
+            return None;
+        }
+        let (a, b) = phase(x, y);
+        let p = image.pixel(x, y)?;
+        if p.rgba[3] != 255 || p != base.pixels[idx(base.rect, a, b)] {
+            return None;
+        }
+        pixels.push(p)
+    }
+    let exposed = PixelMask::new(rect, vec![1; rect.area()?]).ok()?;
+    Some(PaperProof {
+        rect,
+        pixels,
+        kind: base.kind,
+        witnesses: vec![
+            Witness {
+                asset: identity.into(),
+                rect: base.rect,
+                purpose: "prior exact paragraph paper phase".into(),
+            },
+            Witness {
+                asset: identity.into(),
+                rect,
+                purpose: "entire extra row independently visible".into(),
+            },
+        ],
+        shared: vec![],
+        exposed,
+    })
+}

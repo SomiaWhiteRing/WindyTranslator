@@ -642,7 +642,8 @@ fn import(
         let mut project = Project::open(p)?;
         project.album.read_scripts(p, &project.catalog)?;
         let mut glyphs = Glyphs::new(p, modules, target, settings::language(cfg));
-        let plan = import_images::Plan::inspect(&project, &mut glyphs, false, true, out)?;
+        let restore = cfg["pro_mode_settings"]["import_pictures"] == false;
+        let plan = import_images::Plan::inspect(&project, &mut glyphs, restore, true, out)?;
         let count = plan
             .outcomes
             .values()

@@ -280,6 +280,8 @@ pub enum VariantKind {
     Cropped,
     Composed,
     DigitCompact,
+    /// User-selected glyph with independently observed subset of its real template.
+    ManualObserved,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GlyphVariant {

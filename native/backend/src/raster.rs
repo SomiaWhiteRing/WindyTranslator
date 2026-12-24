@@ -2,9 +2,7 @@
 use crate::picture_migration::{
     render::{self, FieldRecord, TargetGlyph, TargetGlyphs},
     source::SourceRaster,
-    types::{
-        PeerWitness, PixelEdit, PixelMask, Rect, RoleEvidence, RoleKind, ScanImage, SystemTables,
-    },
+    types::{PeerWitness, PixelEdit, PixelMask, Rect, RoleEvidence, RoleKind, SystemTables},
 };
 use crate::{engine, project::*, storage::*};
 use anyhow::{bail, ensure, Context, Result};
@@ -12,13 +10,12 @@ use blake2::{
     digest::{consts::U32, Digest},
     Blake2b,
 };
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use image::RgbaImage;
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
-    io::{BufRead, BufReader, Cursor, Read, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Stdio},
 };
@@ -39,27 +36,8 @@ pub fn path(p: &Project, name: &str, game: bool) -> Result<PathBuf> {
     }
     graphic(&p.paths, p.album.names[name].as_str().unwrap_or(name))
 }
-fn inflate(raw: &[u8]) -> Result<Vec<u8>> {
-    let mut data = vec![];
-    ZlibDecoder::new(raw)
-        .take(128 * 1024 * 1024)
-        .read_to_end(&mut data)?;
-    Ok(data)
-}
-fn unpack(v: &Value) -> Result<Vec<u8>> {
-    let hex = s(v);
-    ensure!(hex.is_ascii() && hex.len() % 2 == 0, "无效的像素数据");
-    let raw = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-        .collect::<Result<Vec<_>, _>>()?;
-    inflate(&raw)
-}
 pub struct Raster {
     pub image: RgbaImage,
-    palette: Vec<[u8; 3]>,
-    original: Vec<u8>,
-    pub(crate) indices: Vec<u8>,
     migration_source: Option<SourceRaster>,
     migration_edits: std::collections::BTreeMap<(usize, usize), PixelEdit>,
     migration_output: Option<Vec<u8>>,
@@ -67,138 +45,34 @@ pub struct Raster {
 impl Raster {
     pub fn read(file: &Path) -> Result<Self> {
         let raw = fs::read(file)?;
-        if let Ok(source) = SourceRaster::from_bytes(raw.clone()) {
-            let image = RgbaImage::from_raw(
-                source.width as u32,
-                source.height as u32,
-                source.rgba.iter().flatten().copied().collect(),
+        let source = SourceRaster::from_bytes(raw.clone()).ok();
+        let image = if let Some(src) = &source {
+            RgbaImage::from_raw(
+                src.width as u32,
+                src.height as u32,
+                src.rgba.iter().flatten().copied().collect(),
             )
-            .context("源像素尺寸不符")?;
-            return Ok(Self {
-                image,
-                palette: source.palette.iter().map(|c| [c[0], c[1], c[2]]).collect(),
-                indices: source.indices.clone().unwrap_or_default(),
-                original: raw,
-                migration_source: Some(source),
-                migration_edits: Default::default(),
-                migration_output: None,
-            });
-        }
-        let (mut palette, mut indices) = (Vec::<[u8; 3]>::new(), Vec::new());
-        let image = if raw.starts_with(b"XYZ1") && raw.len() >= 8 {
-            let w = u16::from_le_bytes([raw[4], raw[5]]) as u32;
-            let h = u16::from_le_bytes([raw[6], raw[7]]) as u32;
-            let full = inflate(&raw[8..])?;
-            ensure!(
-                full.len() == 768 + w as usize * h as usize,
-                "XYZ 数据不完整"
-            );
-            palette.extend(full[..768].chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
-            indices.extend_from_slice(&full[768..]);
-            RgbaImage::from_fn(w, h, |x, y| {
-                let [r, g, b] = palette[indices[(y * w + x) as usize] as usize];
-                image::Rgba([r, g, b, 255])
-            })
+            .context("源像素尺寸不符")?
         } else {
-            let mut im = image::load_from_memory(&raw)?.into_rgba8();
-            if raw.starts_with(b"BM") && raw.len() > 54 && raw[28] == 8 {
-                let start = u32::from_le_bytes(raw[10..14].try_into()?) as usize;
-                let pal = 14 + u32::from_le_bytes(raw[14..18].try_into()?) as usize;
-                if let Some(data) = raw.get(pal..start) {
-                    palette.extend(data.chunks_exact(4).take(256).map(|p| [p[2], p[1], p[0]]));
-                    let w = im.width() as usize;
-                    let h = im.height() as usize;
-                    let stride = w.next_multiple_of(4);
-                    if raw[30] == 0 && raw.len() >= start + h * stride {
-                        for y in 0..h {
-                            let offset =
-                                start + if raw[25] >= 128 { y } else { h - y - 1 } * stride;
-                            indices.extend_from_slice(&raw[offset..offset + w]);
-                        }
-                    }
-                }
-            } else if raw.starts_with(b"\x89PNG") {
-                let mut reader = png::Decoder::new(Cursor::new(&raw)).read_info()?;
-                if let Some(p) = reader.info().palette.as_ref() {
-                    palette.extend(p.chunks_exact(3).map(|p| [p[0], p[1], p[2]]));
-                    if reader.info().bit_depth == png::BitDepth::Eight {
-                        indices.resize(reader.output_buffer_size().context("PNG 过大")?, 0);
-                        reader.next_frame(&mut indices)?;
-                    }
-                    for p in im.pixels_mut() {
-                        p[3] = 255;
-                    }
-                }
-            }
-            im
+            image::load_from_memory(&raw)?.into_rgba8()
         };
         Ok(Self {
             image,
-            palette,
-            original: raw,
-            indices,
-            migration_source: None,
+            migration_source: source,
             migration_edits: Default::default(),
             migration_output: None,
         })
-    }
-    fn paint(&mut self, x: i32, y: i32, ix: u8) -> Result<()> {
-        let w = self.image.width();
-        let pixel = self
-            .image
-            .get_pixel_mut_checked(x as u32, y as u32)
-            .context("字形超出排版范围")?;
-        let [r, g, b] = *self.palette.get(ix as usize).context("缺少调色板")?;
-        *pixel = image::Rgba([r, g, b, 255]);
-        if let Some(v) = self.indices.get_mut(y as usize * w as usize + x as usize) {
-            *v = ix;
-        }
-        Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         if let Some(b) = &self.migration_output {
             return Ok(b.clone());
         }
-        if let Some(src) = &self.migration_source {
-            return Ok(src.original_bytes().to_vec());
-        }
-        ensure!(
-            self.indices.len() == self.image.width() as usize * self.image.height() as usize,
-            "原图不是受支持的索引图"
-        );
-        let mut data = vec![];
-        if self.original.starts_with(b"XYZ1") {
-            data.extend_from_slice(&self.original[..8]);
-            data[4..6].copy_from_slice(&u16::try_from(self.image.width())?.to_le_bytes());
-            let mut encoder = ZlibEncoder::new(&mut data, Compression::default());
-            encoder.write_all(self.palette.as_flattened())?;
-            encoder.write_all(&self.indices)?;
-            encoder.finish()?;
-        } else if self.original.starts_with(b"BM") {
-            data = self.original.clone();
-            let start = u32::from_le_bytes(data[10..14].try_into()?) as usize;
-            let w = self.image.width() as usize;
-            let h = self.image.height() as usize;
-            if data[18..22] != self.image.width().to_le_bytes() {
-                let size = h * w.next_multiple_of(4);
-                data.resize(start + size, 0);
-                data[2..6].copy_from_slice(&u32::try_from(start + size)?.to_le_bytes());
-                data[18..22].copy_from_slice(&self.image.width().to_le_bytes());
-                data[34..38].copy_from_slice(&u32::try_from(size)?.to_le_bytes());
-            }
-            for (y, row) in self.indices.chunks_exact(w).enumerate() {
-                let pos =
-                    start + if data[25] >= 128 { y } else { h - y - 1 } * w.next_multiple_of(4);
-                data[pos..pos + w].copy_from_slice(row);
-            }
-        } else {
-            let mut encoder = png::Encoder::new(&mut data, self.image.width(), self.image.height());
-            encoder.set_color(png::ColorType::Indexed);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_palette(self.palette.as_flattened());
-            encoder.write_header()?.write_image_data(&self.indices)?;
-        }
-        Ok(data)
+        Ok(self
+            .migration_source
+            .as_ref()
+            .context("不支持无损写回的源格式")?
+            .original_bytes()
+            .to_vec())
     }
     pub fn draw(
         &mut self,
@@ -396,6 +270,23 @@ impl Raster {
                 recognition.as_deref().context("共享原图字模库缺失")?,
             )
         };
+        if fit && !clear && record.banner.is_some() && placement.is_none() {
+            ensure!(
+                self.migration_edits.is_empty() && self.migration_output.is_none(),
+                "改变宽度的横幅必须是独立图像字段"
+            );
+            let bytes =
+                render::paint_banner(source, &view, &record, text, glyphs, &tables, &guards)?;
+            let checked = SourceRaster::from_bytes(bytes.clone())?;
+            self.image = RgbaImage::from_raw(
+                checked.width as u32,
+                checked.height as u32,
+                checked.rgba.iter().flatten().copied().collect(),
+            )
+            .context("横幅重读尺寸不符")?;
+            self.migration_output = Some(bytes);
+            return Ok(());
+        }
         let edits = render::paint_with_options(
             &view,
             &record,
@@ -411,6 +302,10 @@ impl Raster {
                 alignment: align,
             },
         )?;
+        ensure!(
+            self.migration_output.is_none() || !self.migration_edits.is_empty(),
+            "已经改变整图宽度，不能拼接其它字段"
+        );
         let mut combined = self.migration_edits.clone();
         for e in edits {
             ensure!(
@@ -429,16 +324,27 @@ impl Raster {
             checked.rgba.iter().flatten().copied().collect(),
         )
         .context("写回重读尺寸不符")?;
-        self.indices = checked.indices.clone().unwrap_or_default();
         self.migration_edits = combined;
         self.migration_output = Some(bytes);
         Ok(())
     }
 }
 
+pub(crate) fn guard_boxes(p: &Project, name: &str, id: &str) -> Result<Vec<[i32; 4]>> {
+    let mut boxes = list(&p.album.decisions[name]["protected"])
+        .iter()
+        .map(|v| serde_json::from_value(v.clone()))
+        .collect::<Result<Vec<[i32; 4]>, _>>()?;
+    for other in p.album.grouped.get(name).into_iter().flatten() {
+        if other != id {
+            boxes.push(crate::photos::bounds(&p.album.layout["assets"][other]));
+        }
+    }
+    Ok(boxes)
+}
 pub fn strip_colors(v: &str) -> String {
     static COLORS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\\C\[(?:1?[0-9]|#[a-f0-9]{6})\]").unwrap()
+        regex::Regex::new(r"(?i)\\C\[(?:[0-9]{1,5}|#[a-f0-9]{6})\]").unwrap()
     });
     COLORS.replace_all(v, "").replace("\\\\", "\\")
 }

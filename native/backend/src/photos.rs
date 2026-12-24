@@ -628,13 +628,15 @@ impl Editor {
                         continue;
                     }
                     let fit = self.fit(p, &self.name);
-                    if let Err(e) = img.draw(
+                    let guards = raster::guard_boxes(p, &self.name, k)?;
+                    if let Err(e) = img.draw_guarded(
                         r,
                         &value,
                         &self.places[k],
                         &mut self.glyphs,
                         self.mode == 1,
                         fit,
+                        &guards,
                     ) {
                         self.errors.insert(k.clone(), e.to_string());
                     } else if self.mode == 2 {

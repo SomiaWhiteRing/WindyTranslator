@@ -1,7 +1,8 @@
 //! Source corrections are staged until Save. A replaced picture ID is retired
 //! across every script reference. Its old translation is retained as a draft.
 use super::*;
-use crate::raster::{self, Raster};
+use crate::picture_migration::{pipeline, render::FieldRecord};
+use crate::raster;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,7 +33,6 @@ pub fn change(
     modules: &Path,
 ) -> Result<Regions> {
     let mut result = regions.clone();
-    let img = Raster::read(&raster::path(p, file, false)?)?;
     let mut add = vec![];
     let bounds = |key: &String| -> Result<_> {
         Ok(crate::photos::bounds(
@@ -42,39 +42,61 @@ pub fn change(
     match op {
         "add" => {
             let b = area.context("请先框选文字")?;
-            if text.trim().is_empty() {
-                let detected = recognition::recognize(&img, file, modules)?;
-                add.extend(
-                    detected
-                        .into_iter()
-                        .filter(|r| overlap(crate::photos::bounds(r), b)),
-                );
-                ensure!(!add.is_empty(), "请核对原文");
-            } else {
-                add.push(recognition::region(&img, file, b, text)?);
-            }
+            add.extend(pipeline::manual_rows(
+                p,
+                file,
+                modules,
+                Some(b),
+                &raster::strip_colors(text),
+            )?);
         }
         "correct" => {
             let k = keys.first().context("请先选择文字")?;
-            let mut row = result.remove(k).context("请先选择文字")?;
+            let row = result.get(k).context("请先选择文字")?;
             let old = s(&row["text"]);
-            ensure!(
-                !text.trim().is_empty()
-                    && old
-                        .lines()
-                        .map(|l| l.chars().count())
-                        .eq(text.lines().map(|l| l.chars().count())),
-                "请保持字数、行数和图案占位符不变。分组有误可拆分或合并"
-            );
-            ensure!(
-                old == raster::strip_colors(old) && row.get("inline_art").is_none(),
-                "该文字含有颜色或图案标记，请保留原有样式"
-            );
+            ensure!(!text.trim().is_empty(), "请输入已核对的原文");
             if old == text {
                 return Ok(regions.clone());
             }
-            row["text"] = text.into();
-            add.push(row);
+            let b = bounds(k)?;
+            match pipeline::manual_rows(p, file, modules, Some(b), &raster::strip_colors(text)) {
+                Ok(rows) => add.extend(rows),
+                Err(_) => {
+                    // Explicit human reading correction of an existing certified
+                    // source field. Do not fabricate a different glyph mask.
+                    let mut changed = row.clone();
+                    ensure!(
+                        changed["recognition_schema"] == pipeline::SCHEMA,
+                        "旧布局不能人工覆写"
+                    );
+                    let mut proof: FieldRecord =
+                        serde_json::from_value(changed["evidence"].clone())
+                            .context("缺少原位证据")?;
+                    // Validate the pre-existing field against the *actual*
+                    // immutable original, frame, roles and current protection.
+                    let conf = object(&p.paths.settings())?;
+                    let code = s(&conf["game_paths"][&p.paths.key]["source_encoding"]);
+                    ensure!(!code.is_empty() && code != "auto", "缺少源编码");
+                    let mut original = raster::Raster::read(&raster::path(p, file, false)?)?;
+                    let mut glyphs = raster::Glyphs::new(&p.paths, modules, code, "");
+                    let guards = raster::guard_boxes(p, file, k)?;
+                    original.draw_guarded(
+                        row,
+                        old,
+                        &Value::Null,
+                        &mut glyphs,
+                        true,
+                        false,
+                        &guards,
+                    )?;
+                    crate::picture_migration::render::override_source_label(&mut proof, text)?;
+                    changed["evidence"] = serde_json::to_value(proof)?;
+                    changed["text"] = text.into();
+                    changed["recognition_origin"] = "manual-label".into();
+                    add.push(changed);
+                }
+            }
+            result.remove(k);
         }
         "remove" => {
             for k in keys {
@@ -83,43 +105,100 @@ pub fn change(
         }
         "merge" => {
             ensure!(keys.len() >= 2, "请至少选择两项");
-            let mut b = bounds(&keys[0])?;
+            let mut rows = keys
+                .iter()
+                .map(|k| result.get(k).cloned().context("请先选择文字"))
+                .collect::<Result<Vec<_>>>()?;
+            rows.sort_by_key(|r| {
+                let b = crate::photos::bounds(r);
+                (b[1], b[0])
+            });
+            let mut b = crate::photos::bounds(&rows[0]);
             let mut merged = String::new();
-            for k in keys {
-                let c = bounds(k)?;
+            let mut previous = None;
+            for row in rows {
+                let c = crate::photos::bounds(&row);
+                if previous.is_some_and(|y: i32| y.abs_diff(c[1]) > 2) {
+                    merged.push('\n')
+                }
+                merged.push_str(&raster::strip_colors(s(&row["text"])));
+                previous = Some(c[1]);
                 b = [
                     b[0].min(c[0]),
                     b[1].min(c[1]),
                     b[2].max(c[2]),
                     b[3].max(c[3]),
                 ];
-                let r = result.remove(k).unwrap();
-                merged.push_str(&raster::strip_colors(s(&r["text"])));
             }
-            add.push(recognition::region(&img, file, b, &merged)?);
+            add.extend(pipeline::manual_rows(p, file, modules, Some(b), &merged)?);
+            ensure!(add.len() == 1, "两项没有共同的独立文字字段证据");
+            for k in keys {
+                result.remove(k);
+            }
         }
         "split" => {
             let k = keys.first().context("请先选择文字")?;
+            let row = result.get(k).context("请先选择文字")?;
             let [l, t, r, b] = bounds(k)?;
             ensure!(
                 cursor > 0 && cursor < text.len() && text.is_char_boundary(cursor),
                 "请指定拆分位置"
             );
             let (left, right) = text.split_at(cursor);
-            let source = result.remove(k).unwrap();
-            let width: i32 = list(&source["advances"][0])
-                .iter()
-                .take(left.chars().count())
-                .map(raster::num)
-                .sum();
-            let mid = l + width * raster::num(&source["scale"]).max(1);
-            ensure!(mid > l && mid < r, "请核对拆分位置");
-            add.push(recognition::region(&img, file, [l, t, mid, b], left)?);
-            add.push(recognition::region(&img, file, [mid, t, r, b], right)?);
+            let (left, right) = (raster::strip_colors(left), raster::strip_colors(right));
+            let proof: FieldRecord =
+                serde_json::from_value(row["evidence"].clone()).context("缺少原位字格证据")?;
+            let tr = proof.transform;
+            let (a, z) = if proof.lines.len() == 1 {
+                let line = &proof.lines[0];
+                let n = left.chars().count();
+                ensure!(
+                    n > 0 && n < line.advances.len() && !left.contains(['⟦', '⟧']),
+                    "请在完整字格/图案边界拆分"
+                );
+                let x = line.origin
+                    + line
+                        .advances
+                        .iter()
+                        .take(n)
+                        .map(|&v| i32::from(v))
+                        .sum::<i32>();
+                ensure!(x >= 0, "拆分超出原位");
+                let mid = i32::try_from(tr.origin_x + x as usize * tr.scale)?;
+                ensure!(mid > l && mid < r, "请核对拆分处的原字格");
+                ([l, t, mid, b], [mid, t, r, b])
+            } else {
+                let n = left.trim_end_matches('\n').lines().count();
+                ensure!(
+                    n > 0
+                        && n < proof.lines.len()
+                        && (left.ends_with('\n') || right.starts_with('\n')),
+                    "多行字段请在原始行边界拆分"
+                );
+                let mid = i32::try_from(tr.origin_y + proof.lines[n].rect.top * tr.scale)?;
+                ensure!(mid > t && mid < b, "行边界不正确");
+                ([l, t, r, mid], [l, mid, r, b])
+            };
+            add.extend(pipeline::manual_rows(
+                p,
+                file,
+                modules,
+                Some(a),
+                left.trim_end_matches('\n'),
+            )?);
+            add.extend(pipeline::manual_rows(
+                p,
+                file,
+                modules,
+                Some(z),
+                right.trim_start_matches('\n'),
+            )?);
+            ensure!(add.len() == 2, "拆分后必须形成两项各自完整的源字段");
+            result.remove(k);
         }
         "rescan" | "reset" => {
-            add = recognition::recognize(&img, file, modules)?;
-            ensure!(!add.is_empty(), "未识别到文字");
+            add = pipeline::manual_rows(p, file, modules, None, "")?;
+            ensure!(!add.is_empty(), "未识别到完整文字");
             result.clear();
         }
         _ => bail!("无效的校正操作"),

@@ -34,10 +34,14 @@ impl Plan {
             Value::Null
         };
         let a = &p.album;
-        for (i, (name, ids)) in a.grouped.iter().enumerate() {
+        let mut grouped = a.grouped.clone();
+        for (name, _) in map(&rendered) {
+            grouped.entry(name.clone()).or_default();
+        }
+        for (i, (name, ids)) in grouped.iter().enumerate() {
             if i % 100 == 0 {
                 out.running()?;
-                out.status(&format!("检查图片 {i}/{}", a.grouped.len()));
+                out.status(&format!("检查图片 {i}/{}", grouped.len()));
             }
             let choice = a.choice(name);
             let state = a.state(name);
@@ -119,10 +123,7 @@ impl Plan {
                                 }
                             }
                         }
-                        let protected = list(&a.decisions[name]["protected"])
-                            .iter()
-                            .map(|area| serde_json::from_value(area.clone()))
-                            .collect::<Result<Vec<[i32; 4]>, _>>()?;
+                        let protected = raster::guard_boxes(p, name, k)?;
                         canvas.draw_guarded(
                             r,
                             text,

@@ -26,6 +26,7 @@ pub(crate) const SCHEMA: u64 = 2;
 pub(crate) struct AssetResult {
     pub rows: Vec<Value>,
     pub candidates: Vec<Value>,
+    pub roles: Vec<RoleEvidence>,
     pub(crate) shared: Vec<paper::SharedBand>,
 }
 
@@ -160,6 +161,7 @@ fn scan_source_in_context(
         "来源文件身份不一致"
     );
     let mut out = AssetResult::default();
+    out.roles = plan.roles.clone();
     if plan.frames.is_empty() {
         let status = if plan.roles.iter().any(|r| {
             matches!(
@@ -204,7 +206,14 @@ fn scan_source_in_context(
                 })
             })
             .collect();
-        roles.extend(banks.protect_keyboard(source, &cells));
+        for role in banks.protect_keyboard(source, &cells) {
+            if !out.roles.contains(&role) {
+                out.roles.push(role.clone());
+            }
+            if !roles.contains(&role) {
+                roles.push(role);
+            }
+        }
         let local_roles = roles
             .iter()
             .filter_map(|r| near_role(r, frame, &image))
@@ -476,7 +485,7 @@ pub(crate) fn prepare(
             filter_counter(&catalog,&frame_index,r,&raster,&mut result);
     let target=child(&originals,&r.name)?;
             if !target.exists(){atomic(&target,|w|{w.write_all(raster.original_bytes())?;Ok(())})?}
-            Ok((json!({"schema":SCHEMA,"source":plan.identity.fingerprint,"size":[raster.width,raster.height],"roles":plan.roles,"frames":plan.frames,"candidates":result.candidates}),result))
+            Ok((json!({"schema":SCHEMA,"source":plan.identity.fingerprint,"size":[raster.width,raster.height],"roles":result.roles,"frames":plan.frames,"candidates":result.candidates}),result))
         }).collect::<Result<Vec<_>>>()?;
         for (r, (record, mut found)) in batch.iter().zip(scanned) {
             for observation in found.shared.drain(..) {
@@ -537,12 +546,164 @@ pub(crate) fn prepare(
                 .context("无效新布局")?
                 .retain(|_, v| v["file"] != r.name);
             records[&r.name]["candidates"] = result.candidates.into();
+            records[&r.name]["roles"] = serde_json::to_value(result.roles)?;
             for (j, row) in result.rows.into_iter().enumerate() {
                 layout["assets"][format!("{}_{j}", URL_SAFE_NO_PAD.encode(r.name.as_bytes()))] = row
+            }
+        }
+    }
+    // The old format distinguished fitted banners from coincidentally tight
+    // members of fixed-width strip families. Compare actual cap bytes across
+    // each full family before granting width-changing capability.
+    let mut by_name = BTreeMap::<String, Vec<String>>::new();
+    for (id, row) in map(&layout["assets"]) {
+        by_name
+            .entry(s(&row["file"]).to_owned())
+            .or_default()
+            .push(id.clone());
+    }
+    let mut families =
+        BTreeMap::<render::BannerFamily, Vec<(String, bool, render::BannerEvidence)>>::new();
+    for r in &catalog.files {
+        let Some(ids) = by_name.get(&r.name) else {
+            continue;
+        };
+        let [id] = ids.as_slice() else { continue };
+        let record: render::FieldRecord =
+            serde_json::from_value(layout["assets"][id]["evidence"].clone())?;
+        if record.source.height != 32 && record.source.height != 64 {
+            continue;
+        }
+        let source = load(r)?;
+        let view = source.view(record.frame.rect, record.transform.scale == 2)?;
+        if let Some((family, tight, proof)) = render::banner_probe(&view, &record) {
+            families
+                .entry(family)
+                .or_default()
+                .push((id.clone(), tight, proof));
+        }
+    }
+    for members in families.into_values() {
+        if members.iter().all(|(_, tight, _)| *tight) {
+            for (id, _, proof) in members {
+                let row = &mut layout["assets"][&id];
+                row["kind"] = "banner".into();
+                row["evidence"]["kind"] = serde_json::to_value(FieldKind::Banner)?;
+                row["evidence"]["banner"] = serde_json::to_value(proof)?;
+                let name = s(&row["file"]).to_owned();
+                layout["picture_types"][name] = "banner".into();
             }
         }
     }
     save(&folder.join("layout.json"), &layout)?;
     save(&folder.join("blocks.json"), &blocks(&layout))?;
     Ok(records)
+}
+
+/// Source corrections deliberately go through original pixels, explicit
+/// frame ownership, actual glyph variants and the same formal field writer.
+/// Existing layout geometry is not used as a guessed foreground mask.
+pub(crate) fn manual_rows(
+    p: &crate::project::Project,
+    name: &str,
+    modules: &Path,
+    area: Option<[i32; 4]>,
+    text: &str,
+) -> Result<Vec<Value>> {
+    let entry = &p.album.records[name];
+    ensure!(
+        entry["schema"] == SCHEMA,
+        "旧图片布局已弃用；请从原图重新导出"
+    );
+    let catalog = ResourceCatalog::discover(&p.paths.game, &p.album.names)?;
+    let resource = catalog
+        .files
+        .iter()
+        .find(|r| r.name == name)
+        .context("原图片资源身份不存在")?;
+    let source = SourceRaster::read(&raster::path(p, name, false)?)?;
+    let identity = source.identity(name);
+    ensure!(
+        entry["source"] == identity.fingerprint,
+        "源图片与原生扫描记录不同"
+    );
+    let frames: Vec<FrameSpec> = serde_json::from_value(entry["frames"].clone())?;
+    let mut roles: Vec<RoleEvidence> = serde_json::from_value(entry["roles"].clone())?;
+    for guard in list(&p.album.decisions[name]["protected"]) {
+        let [l, t, r, b]: [usize; 4] = serde_json::from_value(guard.clone())?;
+        let rect = Rect::new(l, t, r, b);
+        ensure!(rect.within(source.width, source.height), "无效用户保护域");
+        roles.push(RoleEvidence {
+            kind: RoleKind::UserProtected,
+            rect: Some(rect),
+            mask: None,
+            detail: "用户保护区".into(),
+        });
+    }
+    let settings = object(&p.paths.settings())?;
+    let code = s(&settings["game_paths"][&p.paths.key]["source_encoding"]);
+    ensure!(!code.is_empty() && code != "auto", "缺少实际源编码");
+    let tables = SystemTables::load(&p.paths.game, modules, code)?;
+    let glyphs = GlyphCatalog::build(modules)?;
+    let plan = AssetPlan {
+        identity: identity.clone(),
+        frames: frames.clone(),
+        roles: roles.clone(),
+    };
+    let Some([l, t, r, b]) = area else {
+        ensure!(text.trim().is_empty(), "没有手选区域");
+        let found = scan_source(
+            resource,
+            &source,
+            &plan,
+            &glyphs,
+            &tables,
+            &RuntimeBanks::default(),
+        )?;
+        return Ok(found.rows);
+    };
+    ensure!(l >= 0 && t >= 0 && r > l && b > t, "手选框无效");
+    let raw = Rect::new(l as usize, t as usize, r as usize, b as usize);
+    let mut owners = frames.iter().filter(|frame| frame.rect.contains_rect(raw));
+    let frame = *owners.next().context("手选框不是一个完整可证原帧")?;
+    ensure!(owners.next().is_none(), "手选框有多个原帧所有者");
+    let image = source.view(frame.rect, frame.grid.is_none())?;
+    let tr = image.transform;
+    let deltas = [
+        raw.left - tr.origin_x,
+        raw.top - tr.origin_y,
+        raw.right - tr.origin_x,
+        raw.bottom - tr.origin_y,
+    ];
+    ensure!(
+        deltas.iter().all(|&c| c % tr.scale == 0),
+        "手选框没有对齐原像素"
+    );
+    let requested = Rect::from(deltas.map(|c| c / tr.scale));
+    let local_roles = roles
+        .iter()
+        .filter_map(|r| near_role(r, frame, &image))
+        .collect::<Vec<_>>();
+    let selected = super::manual::select(
+        &image,
+        &glyphs,
+        requested,
+        text,
+        &local_roles,
+        &tables,
+        &identity,
+        frame,
+    )?;
+    let mut rows = Vec::new();
+    for field in selected {
+        if field.status != FieldStatus::Confirmed {
+            continue;
+        }
+        let field = render::certify(&identity, frame, &image, field, &tables)?;
+        let mut row = exchange_row(&field, resource)?;
+        row["recognition_origin"] = "manual".into();
+        rows.push(row);
+    }
+    ensure!(!rows.is_empty(), "手选位置没有完整、独立可证的文字字段");
+    Ok(rows)
 }

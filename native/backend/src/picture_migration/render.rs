@@ -62,6 +62,11 @@ pub(crate) struct LineRecord {
     pub bold: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ContinuationRow {
+    pub baseline: i32,
+    pub paper: PaperProof,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct FieldRecord {
     pub source: SourceIdentity,
     pub frame: FrameSpec,
@@ -69,11 +74,18 @@ pub(crate) struct FieldRecord {
     pub rect: Rect,
     pub kind: FieldKind,
     pub text: String,
+    /// Explicit human reading override; immutable measured source remains in lines.
+    #[serde(default)]
+    pub user_label: Option<String>,
     pub lines: Vec<LineRecord>,
     pub styles: Vec<InkStyle>,
     pub inline_art: Vec<InlineArt>,
     pub protected: Vec<RoleEvidence>,
     pub alignment: Alignment,
+    #[serde(default)]
+    pub banner: Option<BannerEvidence>,
+    #[serde(default)]
+    pub continuation: Vec<ContinuationRow>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum Alignment {
@@ -483,6 +495,39 @@ pub(crate) fn certify_with_peers(
         .map(finish_style)
         .collect::<Result<Vec<_>>>()?;
     let text = semantic_style_text(&lines, &styles);
+    let mut continuation = vec![];
+    if p.kind == FieldKind::Paragraph && lines.len() >= 2 {
+        let pitch = lines[1].baseline - lines[0].baseline;
+        if (8..=32).contains(&pitch)
+            && lines
+                .windows(2)
+                .all(|p| (p[1].baseline - p[0].baseline - pitch).abs() <= 1)
+        {
+            let last = lines.last().unwrap();
+            let span = last.capacity.as_ref().map_or(last.rect, |p| p.rect);
+            for delta in 1..=32usize {
+                let y = last.rect.top + delta * pitch as usize;
+                let bottom = last.rect.bottom + delta * pitch as usize;
+                if bottom > image.height {
+                    break;
+                }
+                let rect = Rect::new(span.left, y, span.right, bottom);
+                let Some(paper) = paper::continuation_paper(
+                    image,
+                    &last.paper,
+                    rect,
+                    &p.protected,
+                    &source.fingerprint,
+                ) else {
+                    break;
+                };
+                continuation.push(ContinuationRow {
+                    baseline: last.baseline + delta as i32 * pitch,
+                    paper,
+                });
+            }
+        }
+    }
     let record = FieldRecord {
         source: source.clone(),
         frame,
@@ -490,11 +535,14 @@ pub(crate) fn certify_with_peers(
         rect: p.rect,
         kind: p.kind,
         text,
+        user_label: None,
         lines,
         styles,
         inline_art,
         protected: p.protected,
         alignment,
+        banner: None,
+        continuation,
     };
     verify_record_with_peers(image, &record, tables, resolver)?;
     Ok(VerifiedField { record })
@@ -641,6 +689,65 @@ fn validate_line_record(
     }
     Ok(())
 }
+fn label_shape(text: &str) -> Result<Vec<Vec<Option<String>>>> {
+    let mut lines = vec![vec![]];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            lines.push(vec![]);
+            continue;
+        }
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => lines.last_mut().unwrap().push(None),
+                Some('C') | Some('c') => {
+                    ensure!(chars.next() == Some('['), "原文颜色标签不完整");
+                    let mut code = String::new();
+                    loop {
+                        match chars.next() {
+                            Some(']') => break,
+                            Some(k) if k.is_ascii_digit() => code.push(k),
+                            _ => bail!("未知原文颜色标签"),
+                        }
+                    }
+                    lines
+                        .last_mut()
+                        .unwrap()
+                        .push(Some(format!("color:{code}")));
+                }
+                _ => bail!("原文反斜线须转义"),
+            }
+        } else if c == '⟦' {
+            let mut code = String::new();
+            loop {
+                match chars.next() {
+                    Some('⟧') => break,
+                    Some(k) if k.is_ascii_digit() => code.push(k),
+                    _ => bail!("图案占位符不完整"),
+                }
+            }
+            lines.last_mut().unwrap().push(Some(format!("art:{code}")));
+        } else {
+            ensure!(!c.is_control() && c != '⟧', "原文含无效字符");
+            lines.last_mut().unwrap().push(None);
+        }
+    }
+    Ok(lines)
+}
+fn validate_user_label(record: &FieldRecord, label: &str) -> Result<()> {
+    let measured = semantic_style_text(&record.lines, &record.styles);
+    ensure!(
+        !label.trim().is_empty() && label_shape(&measured)? == label_shape(label)?,
+        "人工原文更正须保持真实行数、字格数量、颜色及图案占位符"
+    );
+    Ok(())
+}
+pub(crate) fn override_source_label(record: &mut FieldRecord, text: &str) -> Result<()> {
+    validate_user_label(record, text)?;
+    record.user_label = Some(text.to_owned());
+    record.text = text.to_owned();
+    Ok(())
+}
 fn verify_record_with_peers(
     image: &ScanImage,
     r: &FieldRecord,
@@ -654,10 +761,15 @@ fn verify_record_with_peers(
             && !r.styles.is_empty(),
         "字段源范围不符"
     );
-    ensure!(
-        r.text == semantic_style_text(&r.lines, &r.styles),
-        "字段文字或样式标记不一致"
-    );
+    if let Some(label) = &r.user_label {
+        ensure!(r.text == *label, "人工原文标签不一致");
+        validate_user_label(r, label)?;
+    } else {
+        ensure!(
+            r.text == semantic_style_text(&r.lines, &r.styles),
+            "字段文字或样式标记不一致"
+        );
+    }
     let mut all = HashSet::new();
     for line in &r.lines {
         ensure!(r.rect.contains_rect(line.rect), "行超出字段");
@@ -723,6 +835,42 @@ fn verify_record_with_peers(
         .map(|l| l.mask.count())
         .sum::<usize>();
     ensure!(count == art_points.len(), "图案层有未证像素");
+    if !r.continuation.is_empty() {
+        ensure!(
+            r.kind == FieldKind::Paragraph && r.lines.len() >= 2,
+            "额外行不是原段落"
+        );
+        let last = r.lines.last().unwrap();
+        let pitch = r.lines[1].baseline - r.lines[0].baseline;
+        ensure!(
+            (8..=32).contains(&pitch)
+                && r.lines
+                    .windows(2)
+                    .all(|p| (p[1].baseline - p[0].baseline - pitch).abs() <= 1),
+            "段落行距不一致"
+        );
+        for (i, extra) in r.continuation.iter().enumerate() {
+            let delta = (i + 1) * pitch as usize;
+            ensure!(
+                extra.baseline == last.baseline + delta as i32
+                    && extra.paper.rect.top == last.rect.top + delta
+                    && extra.paper.rect.bottom == last.rect.bottom + delta,
+                "新增行位置错误"
+            );
+            let actual = paper::continuation_paper(
+                image,
+                &last.paper,
+                extra.paper.rect,
+                &r.protected,
+                &r.source.fingerprint,
+            )
+            .context("新增行底纸证据失效")?;
+            ensure!(
+                actual.pixels == extra.paper.pixels && actual.exposed == extra.paper.exposed,
+                "新增行纸面不能重新验证"
+            );
+        }
+    }
     for style in &r.styles {
         match style {
             InkStyle::Rows(v) => ensure!(
@@ -1023,6 +1171,29 @@ pub(crate) fn paint_with_options(
                 }
             }
         }
+        let mut target_lines = r
+            .lines
+            .iter()
+            .map(|l| (l, l.baseline, l.origin, l.rect))
+            .collect::<Vec<_>>();
+        if options.fit && options.bounds.is_none() && r.kind == FieldKind::Paragraph {
+            let last = r.lines.last().unwrap();
+            for extra in &r.continuation {
+                let rect = extra.paper.rect;
+                for (x, y) in coords(rect) {
+                    if !role_blocks(&r.protected, x, y) && !role_blocks(external, x, y) {
+                        let c = extra.paper.pixels[pos(rect, x, y)];
+                        if let Some(old) = paper_map.get(&(x, y)) {
+                            ensure!(*old == c, "新增行纸面冲突")
+                        } else {
+                            paper_map.insert((x, y), c);
+                        }
+                    }
+                }
+                source_bounds.push(rect);
+                target_lines.push((last, extra.baseline, last.origin, rect));
+            }
+        }
         let mut y_offset = 0i32;
         if let Some(request) = options.bounds {
             ensure!(
@@ -1123,7 +1294,7 @@ pub(crate) fn paint_with_options(
         let rows = if r.kind == FieldKind::Vertical {
             ensure!(all.len() <= r.lines.len(), "竖排译文超出已验证格数");
             all.into_iter().map(|u| vec![u]).collect()
-        } else if explicit.len() <= r.lines.len()
+        } else if explicit.len() <= source_bounds.len()
             && explicit.iter().zip(&limits).all(|(row, &w)| {
                 let (l, r) = row_span(row);
                 r - l <= w as i32
@@ -1131,7 +1302,14 @@ pub(crate) fn paint_with_options(
         {
             explicit
         } else if matches!(r.kind, FieldKind::Paragraph | FieldKind::Horizontal) {
-            wrap(&all, &limits, &preferred).context("译文按原测量范围不能排入段落")?
+            ensure!(
+                explicit.len() <= limits.len(),
+                "译文显式行数超出独立验证的空白段落"
+            );
+            let minimum = explicit.len().max(1);
+            (minimum..=limits.len())
+                .find_map(|n| wrap(&all, &limits[..n], &preferred))
+                .context("译文按原测量范围不能排入段落")?
         } else {
             bail!("译文超出已证明的原图排版范围")
         };
@@ -1151,21 +1329,23 @@ pub(crate) fn paint_with_options(
         let mut art_target = HashMap::<(usize, usize), PixelColor>::new();
         let mut primary = HashMap::new();
         let mut secondary: HashMap<(usize, usize), PixelColor> = HashMap::new();
-        for ((line, units), cap) in r.lines.iter().zip(rows).zip(source_bounds) {
+        for (((line, nominal_baseline, nominal_origin, nominal_rect), units), cap) in
+            target_lines.into_iter().zip(rows).zip(source_bounds)
+        {
             let (l, h) = row_span(&units);
             let width = h - l;
-            let chosen = if options.bounds.is_some() || width > line.rect.width() as i32 {
+            let chosen = if options.bounds.is_some() || width > nominal_rect.width() as i32 {
                 cap
             } else {
-                line.rect
+                nominal_rect
             };
             let left = chosen.left as i32;
             let base_origin = if options.bounds.is_some() {
                 left
             } else {
-                line.origin
+                nominal_origin
             };
-            let baseline = line.baseline + y_offset;
+            let baseline = nominal_baseline + y_offset;
             let mut pen = match options.alignment.unwrap_or(r.alignment) {
                 Alignment::Left => base_origin.max(left - l).min(chosen.right as i32 - h),
                 Alignment::Center => left + (chosen.width() as i32 - width) / 2 - l,
@@ -1238,7 +1418,7 @@ pub(crate) fn paint_with_options(
                         secondary
                             .keys()
                             .copied()
-                            .filter(|pt| line.rect.contains(pt.0, pt.1)),
+                            .filter(|pt| cap.contains(pt.0, pt.1)),
                     )
                 }
                 for (x, y) in dots {
@@ -1377,4 +1557,245 @@ mod tests {
         assert!(wrap(&u, &[9, 9], &[2, 4]).is_some());
         assert!(wrap(&u, &[8, 8], &[2, 4]).is_none());
     }
+}
+
+/// Tight strip capability is not a naming convention. It is a measured
+/// single-line frame, exact horizontal repeat over the erased whole middle,
+/// and unchanged physical end caps.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct BannerEvidence {
+    pub cap: usize,
+    pub period: usize,
+    pub middle_width: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BannerFamily {
+    pub width: usize,
+    pub caps: Vec<Rgba>,
+}
+fn cleaned_strip(image: &ScanImage, r: &FieldRecord) -> Option<Vec<PixelColor>> {
+    if r.lines.len() != 1 {
+        return None;
+    }
+    let l = &r.lines[0];
+    let mut p = coords(image.bounds())
+        .map(|(x, y)| image.pixel(x, y))
+        .collect::<Option<Vec<_>>>()?;
+    for (x, y) in coords(l.rect) {
+        if !l.paper.exposed.get(x, y) {
+            p[y * image.width + x] = l.paper.pixels[pos(l.rect, x, y)];
+        }
+    }
+    Some(p)
+}
+pub(crate) fn banner_probe(
+    image: &ScanImage,
+    r: &FieldRecord,
+) -> Option<(BannerFamily, bool, BannerEvidence)> {
+    if r.frame.grid.is_some()
+        || r.lines.len() != 1
+        || !r.inline_art.is_empty()
+        || !r.protected.is_empty()
+        || image.height != 32
+        || image.width <= 22
+    {
+        return None;
+    }
+    let line = &r.lines[0];
+    let cap = 8;
+    let middle = image.width - 2 * cap;
+    if line.size != 12
+        || line.baseline != 10
+        || line.origin != cap as i32
+        || line.rect.left < cap
+        || line.rect.right > image.width - cap
+        || line.rect.top < 8
+        || line.rect.bottom > 24
+        || line.layers.iter().any(|l| l.kind == LayerKind::Outline)
+        || line.paper.kind == PaperKind::SharedWitness
+    {
+        return None;
+    }
+    let cleaned = cleaned_strip(image, r)?;
+    // All source rows, borders included, must repeat *exact physical colors*.
+    let period = (1..=32usize.min(middle / 2)).find(|&p| {
+        (0..image.height).all(|y| {
+            (p..middle).all(|x| {
+                cleaned[y * image.width + cap + x] == cleaned[y * image.width + cap + x - p]
+            })
+        })
+    })?;
+    let caps = (0..image.height)
+        .flat_map(|y| {
+            (0..cap)
+                .chain(image.width - cap..image.width)
+                .map(move |x| (x, y))
+        })
+        .map(|(x, y)| image.pixel(x, y).map(|p| p.rgba))
+        .collect::<Option<Vec<_>>>()?;
+    let advances: usize = line
+        .advances
+        .iter()
+        .map(|&x| usize::try_from(x).ok())
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .sum();
+    let last_ink = coords(line.ink.rect)
+        .filter(|&(x, y)| line.ink.get(x, y))
+        .map(|(x, _)| x)
+        .max()?;
+    let cast = usize::from(line.layers.iter().any(|v| v.kind == LayerKind::Shadow));
+    let tight =
+        advances == middle || (advances > middle && last_ink + 1 + cast == image.width - cap);
+    Some((
+        BannerFamily {
+            width: image.width,
+            caps,
+        },
+        tight,
+        BannerEvidence {
+            cap,
+            period,
+            middle_width: middle,
+        },
+    ))
+}
+pub(crate) fn paint_banner(
+    source: &super::source::SourceRaster,
+    image: &ScanImage,
+    r: &FieldRecord,
+    text: &str,
+    glyphs: &mut impl TargetGlyphs,
+    tables: &SystemTables,
+    external: &[RoleEvidence],
+) -> Result<Vec<u8>> {
+    verify_record_with_peers(image, r, tables, None)?;
+    let recorded = r.banner.as_ref().context("无已证可伸缩横幅")?;
+    let (_, tight, proof) = banner_probe(image, r).context("源端帽或精确底纹已改变")?;
+    ensure!(
+        tight && *recorded == proof && r.kind == FieldKind::Banner,
+        "横幅证据不完整"
+    );
+    ensure!(
+        external.iter().all(|x| matches!(
+            x.kind,
+            RoleKind::TranslationCandidate | RoleKind::Unreferenced
+        )),
+        "受保护图案不可改变整图宽度"
+    );
+    let line = &r.lines[0];
+    let rows = styled(text, r.styles.len())?;
+    ensure!(
+        rows.len() == 1 && !rows[0].is_empty(),
+        "单行横幅需要一行译文"
+    );
+    let mut units = vec![];
+    for u in &rows[0] {
+        let glyph = glyphs.measure(line.size, u.ch)?;
+        ensure!(glyph.advance > 0 && glyph.advance <= 64, "目标字宽无效");
+        units.push(Unit {
+            ch: u.ch,
+            style: u.style,
+            glyph,
+        });
+    }
+    let used: BTreeSet<_> = units
+        .iter()
+        .filter(|u| !u.ch.is_whitespace())
+        .map(|u| u.style)
+        .collect();
+    ensure!(
+        r.styles.len() == 1 || used.len() == r.styles.len(),
+        "译文失去源颜色段"
+    );
+    let (left, right) = row_span(&units);
+    let cast = line.layers.iter().find(|x| x.kind == LayerKind::Shadow);
+    let margin = usize::from(cast.is_some()) + usize::from(line.bold);
+    let needed = usize::try_from(right - left)?
+        .checked_add(margin)
+        .context("横幅宽度溢出")?
+        .max(proof.period * 2);
+    // Preserve the source repeat's phase at the right end-cap seam.
+    let new_middle = needed
+        + (proof.middle_width % proof.period + proof.period - needed % proof.period) % proof.period;
+    let new_width = new_middle + 2 * proof.cap;
+    ensure!(new_width <= 320, "横幅译文超出引擎 320 像素限制");
+    let old = cleaned_strip(image, r).context("源中央纸面丢失")?;
+    let mut canvas = Vec::with_capacity(new_width * image.height);
+    for y in 0..image.height {
+        canvas.extend_from_slice(&old[y * image.width..y * image.width + proof.cap]);
+        for x in 0..new_middle {
+            canvas.push(old[y * image.width + proof.cap + x % proof.period]);
+        }
+        canvas.extend_from_slice(
+            &old[y * image.width + image.width - proof.cap..(y + 1) * image.width],
+        );
+    }
+    let mut ink = HashMap::new();
+    let mut pen = proof.cap as i32 - left;
+    for u in units {
+        for (dx, dy) in u.glyph.dots {
+            let color = style_color(&r.styles[u.style], dx, dy)?;
+            for bold in 0..=i32::from(line.bold) {
+                let (x, y) = (pen + dx + bold, line.baseline + dy);
+                ensure!(
+                    x >= proof.cap as i32 && x < (new_width - proof.cap) as i32 && y >= 8 && y < 24,
+                    "目标横幅正文越界"
+                );
+                if let Some(old) = ink.insert((x as usize, y as usize), color) {
+                    ensure!(old == color, "横幅目标墨冲突")
+                }
+            }
+        }
+        pen += u.glyph.advance;
+    }
+    let mut shadows = HashMap::new();
+    if let Some(cast) = cast {
+        let offsets = shape_cast(cast, &line.ink)?;
+        let color = *cast.colors.first().context("空横幅投影")?;
+        ensure!(
+            cast.colors.iter().all(|&v| v == color),
+            "横幅投影颜色不能复现"
+        );
+        for &(x, y) in ink.keys() {
+            for (dx, dy) in &offsets {
+                let (a, b) = (x as i64 + i64::from(*dx), y as i64 + i64::from(*dy));
+                ensure!(
+                    a >= proof.cap as i64 && a < (new_width - proof.cap) as i64 && b >= 8 && b < 24,
+                    "横幅投影触及端帽"
+                );
+                let xy = (a as usize, b as usize);
+                if !ink.contains_key(&xy) {
+                    shadows.insert(xy, color);
+                }
+            }
+        }
+    }
+    for ((x, y), c) in shadows.into_iter().chain(ink.into_iter()) {
+        let i = y * new_width + x;
+        ensure!(
+            canvas[i].rgba != c.rgba && c.rgba[3] == 255,
+            "横幅文字与底色相同"
+        );
+        canvas[i] = c;
+    }
+    let scale = image.transform.scale;
+    ensure!(
+        image.transform.origin_x == 0
+            && image.transform.origin_y == 0
+            && image.width * scale == source.width
+            && image.height * scale == source.height,
+        "横幅不是完整、精确缩放的原图"
+    );
+    let mut plane = Vec::with_capacity(new_width * scale * source.height);
+    for y in 0..source.height {
+        for x in 0..new_width * scale {
+            plane.push(canvas[(y / scale) * new_width + x / scale]);
+        }
+    }
+    let original = coords(source.bounds())
+        .map(|(x, y)| source.pixel(x, y))
+        .collect::<Option<Vec<_>>>()
+        .context("完整原图证据丢失")?;
+    source.encode_resized_strip(new_width * scale, &original, &plane, [proof.cap * scale; 2])
 }
