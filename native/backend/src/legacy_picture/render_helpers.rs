@@ -11,7 +11,7 @@ use super::{
     target_glyph::{Glyph, GlyphKey, GlyphTable},
     types::{Bounds, Matrix, Transparency},
 };
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::Value;
@@ -71,16 +71,16 @@ fn strip_nonempty(s: &str) -> bool {
     s.chars().any(|c| !whitespace(c))
 }
 fn old_error(r: &Value, msg: &str) -> anyhow::Error {
-    let mut detail = msg.to_owned();
-    if truthy(&r["text_space"]) {
-        if let Some(v) = r["text_space"].as_array() {
-            detail.push_str(&format!(
-                "；已核对底纹范围[{}]",
-                v.iter().map(Value::to_string).collect::<Vec<_>>().join(",")
-            ));
-        }
-    }
-    anyhow!("{}：第1行：{}", r["file"].as_str().unwrap_or(""), detail)
+    super::paint_error::PaintError::new(
+        r,
+        1,
+        0,
+        None,
+        "layout",
+        msg.to_owned(),
+        serde_json::json!({}),
+    )
+    .into()
 }
 pub(crate) fn glyph_key(region: &Value, ch: char) -> GlyphKey {
     match region.get("font_size") {
