@@ -1571,6 +1571,15 @@ pub(super) fn fields(
                         && super::joining::numeric_run(&s.line)
                 })
         };
+        let control = members.len() == 1 && super::joining::reserved_control(members[0], &rows);
+        if control {
+            blocked = true;
+            issues.push(why(
+                "ownership",
+                "independently measured control slot",
+                rect,
+            ));
+        }
         if reserve {
             blocked = true;
             issues.push(why(
@@ -1579,7 +1588,9 @@ pub(super) fn fields(
                 rect,
             ));
         }
-        let kind = if reserve {
+        let kind = if control {
+            FieldKind::Input
+        } else if reserve {
             FieldKind::Price
         } else if members.len() > 1 || !missing.is_empty() {
             proposed_kind
@@ -2243,6 +2254,95 @@ mod pipeline_regressions {
             assert_eq!(fields[0].text, "森の街");
             assert!(fields[0].protected.contains(role));
         }
+    }
+    #[test]
+    fn separate_control_slots_preserve_rating_values_framed_names_and_literal_prose() {
+        let cat = inventory("天候：★★★速度重量157MPH■山川森田確認種類合図");
+        let labels = photo(&cat, &[(8, 4, "天候：★★★"), (8, 20, "速度：★★")], 98, 36);
+        let fields = scan(&labels, &cat);
+        let pairs = fields
+            .iter()
+            .map(|p| (p.text.as_str(), p.status))
+            .collect::<Vec<_>>();
+        for text in ["天候：", "速度："] {
+            assert!(pairs.contains(&(text, FieldStatus::Confirmed)), "{pairs:?}");
+        }
+        for text in ["★★★", "★★"] {
+            assert!(pairs.contains(&(text, FieldStatus::Protected)), "{pairs:?}");
+        }
+        // Identical source ink without a style or a second control row does
+        // not prove that literal stars at the end of prose are a rating.
+        let literal = scan(&photo(&cat, &[(8, 4, "天候：★★★")], 98, 20), &cat);
+        assert!(!literal
+            .iter()
+            .any(|q| q.text == "天候：" || q.status == FieldStatus::Protected));
+        let units = scan(
+            &photo(&cat, &[(8, 4, "重：15MP"), (8, 20, "量：57HP")], 100, 38),
+            &cat,
+        );
+        let p = units
+            .iter()
+            .map(|p| (p.text.as_str(), p.status))
+            .collect::<Vec<_>>();
+        for s in ["重：", "量："] {
+            assert!(p.contains(&(s, FieldStatus::Confirmed)), "{p:?}");
+        }
+        for s in ["15MP", "57HP"] {
+            assert!(p.contains(&(s, FieldStatus::Protected)), "{p:?}");
+        }
+        let flags = scan(
+            &photo(
+                &cat,
+                &[(8, 4, "■山川■確認"), (8, 20, "■森田■種類")],
+                100,
+                36,
+            ),
+            &cat,
+        );
+        let ps = flags
+            .iter()
+            .map(|p| (p.text.as_str(), p.status))
+            .collect::<Vec<_>>();
+        for s in ["山川", "確認", "森田", "種類"] {
+            assert!(ps.contains(&(s, FieldStatus::Confirmed)), "{ps:?}");
+        }
+        assert_eq!(
+            ps.iter()
+                .filter(|&&(t, s)| t == "■" && s == FieldStatus::Protected)
+                .count(),
+            4
+        );
+    }
+    #[test]
+    fn paired_source_selectors_leave_both_arrows_outside_three_independent_ready_labels() {
+        let cat = inventory("<先へ[確認]戻る>次合図進む");
+        let im = photo(
+            &cat,
+            &[(8, 4, "<先へ[確認]戻る>"), (8, 20, "<次へ[合図]進む>")],
+            120,
+            40,
+        );
+        let f = scan(&im, &cat);
+        let p = f
+            .iter()
+            .map(|p| (p.text.as_str(), p.status))
+            .collect::<Vec<_>>();
+        for s in ["先へ", "[確認]", "戻る", "次へ", "[合図]", "進む"] {
+            assert!(p.contains(&(s, FieldStatus::Confirmed)), "{p:?}");
+        }
+        for s in ["<", ">"] {
+            assert_eq!(
+                p.iter()
+                    .filter(|&&(q, v)| q == s && v == FieldStatus::Protected)
+                    .count(),
+                2,
+                "{p:?}"
+            );
+        }
+        let literal = scan(&photo(&cat, &[(8, 4, "<先へ[確認]戻る>")], 120, 22), &cat);
+        assert!(!literal
+            .iter()
+            .any(|p| p.text == "先へ" || p.status == FieldStatus::Protected));
     }
     #[test]
     fn real_misaki_spacing_prices_and_independent_labels_scan_without_hand_supplied_lines() {

@@ -1990,6 +1990,242 @@ fn bracket(ch: char) -> Option<char> {
         _ => return None,
     })
 }
+/// Source controls are separate rectangles, not translatable suffixes.
+/// Syntax only proposes a boundary. Require actual glyphs on both sides
+/// without shared strokes and either an independent aligned control row
+/// or a visibly different original accent for the controls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Widget {
+    Rate,
+    Unit,
+    Framed,
+    Selector,
+}
+struct Control {
+    kind: Widget,
+    spans: Vec<(usize, usize, bool)>,
+    anchors: Vec<i32>,
+}
+fn cjk(c: char) -> bool {
+    ('㐀'..='鿿').contains(&c)
+}
+fn ascii_unit(c: char) -> bool {
+    c.is_ascii_alphabetic() || ('Ａ'..='Ｚ').contains(&c) || ('ａ'..='ｚ').contains(&c)
+}
+fn unit_value(cs: &[char]) -> bool {
+    let i = cs
+        .iter()
+        .take_while(|c| c.is_ascii_digit() || ('０'..='９').contains(c))
+        .count();
+    i > 0 && i < cs.len() && cs[i..].iter().all(|&c| ascii_unit(c))
+}
+fn control(l: &Line) -> Option<Control> {
+    if l.strip
+        || !l.unread.is_empty()
+        || l.letters
+            .iter()
+            .any(|q| q.unresolved || q.hit.shape.area == 0)
+    {
+        return None;
+    }
+    let cs = l
+        .letters
+        .iter()
+        .map(|g| g.ch())
+        .collect::<Option<Vec<_>>>()?;
+    let n = cs.len();
+    let ends =
+        |v: &[(usize, usize, bool)]| v.iter().map(|&(a, _, _)| l.letters[a].origin()).collect();
+    let spec = if let Some(i) = cs.iter().rposition(|c| matches!(*c, ':' | '：')) {
+        if i == 0
+            || i + 1 == n
+            || !cs[..i]
+                .iter()
+                .any(|&c| cjk(c) || ('ぁ'..='ヺ').contains(&c))
+        {
+            return None;
+        }
+        let tail = &cs[i + 1..];
+        let stars = tail.iter().all(|&c| c == '★')
+            && l.letters[i + 1..].windows(2).all(|w| {
+                w[0].hit.shape.columns == w[1].hit.shape.columns && w[0].end() == w[1].origin()
+            });
+        if !stars && !unit_value(tail) {
+            return None;
+        }
+        let v = vec![(0, i + 1, false), (i + 1, n, true)];
+        Control {
+            kind: if stars { Widget::Rate } else { Widget::Unit },
+            anchors: ends(&v),
+            spans: v,
+        }
+    } else if n >= 4 && matches!(cs[0], '■' | '●' | '◆') {
+        let j = cs[1..].iter().position(|&c| c == cs[0])? + 1;
+        if j <= 1
+            || j + 1 >= n
+            || !cs[1..j].iter().any(|c| c.is_alphanumeric())
+            || !cs[j + 1..].iter().all(|&c| cjk(c))
+            || l.letters[0].hit.shape.columns != l.letters[j].hit.shape.columns
+        {
+            return None;
+        }
+        let v = vec![
+            (0, 1, true),
+            (1, j, false),
+            (j, j + 1, true),
+            (j + 1, n, false),
+        ];
+        Control {
+            kind: Widget::Framed,
+            anchors: ends(&v),
+            spans: v,
+        }
+    } else if n >= 7 && matches!((cs[0], cs[n - 1]), ('<', '>') | ('＜', '＞')) {
+        let i = cs.iter().position(|&c| matches!(c, '[' | '［'))?;
+        let j = cs.iter().rposition(|&c| matches!(c, ']' | '］'))?;
+        if i <= 1
+            || j <= i + 1
+            || j + 1 >= n - 1
+            || cs
+                .iter()
+                .filter(|&&c| matches!(c, '[' | '［' | ']' | '］'))
+                .count()
+                != 2
+            || !cs[1..i].iter().any(|c| c.is_alphanumeric())
+            || !cs[i + 1..j].iter().all(|c| c.is_alphanumeric())
+            || !cs[j + 1..n - 1].iter().any(|c| c.is_alphanumeric())
+        {
+            return None;
+        }
+        let v = vec![
+            (0, 1, true),
+            (1, i, false),
+            (i, j + 1, false),
+            (j + 1, n - 1, false),
+            (n - 1, n, true),
+        ];
+        Control {
+            kind: Widget::Selector,
+            anchors: ends(&v),
+            spans: v,
+        }
+    } else {
+        return None;
+    };
+    for &(_, b, _) in &spec.spans[..spec.spans.len() - 1] {
+        let (a, next) = (&l.letters[b - 1], &l.letters[b]);
+        if a.end() > next.origin()
+            || a.hit.right as i32 > next.origin()
+            || (next.hit.left as i32) < a.end()
+        {
+            return None;
+        }
+    }
+    Some(spec)
+}
+fn original_hues(im: &ScanImage, g: &Letter) -> BTreeSet<u64> {
+    let mut v = BTreeSet::new();
+    for (dx, &col) in g.hit.shape.columns.iter().enumerate() {
+        for dy in 0..usize::from(g.hit.shape.height) {
+            if col & (1 << dy) != 0 {
+                let y = g.hit.top + dy as i32;
+                if y >= 0 && im.pixel(g.hit.left + dx, y as usize).is_some() {
+                    v.insert(index_or_rgba(im, g.hit.left + dx, y as usize));
+                }
+            }
+        }
+    }
+    v
+}
+fn control_slots(im: &ScanImage, ls: Vec<Line>) -> Vec<Line> {
+    let specs = ls.iter().map(control).collect::<Vec<_>>();
+    let mut out = vec![];
+    for (i, line) in ls.iter().enumerate() {
+        let Some(s) = &specs[i] else {
+            out.push(line.clone());
+            continue;
+        };
+        let sibling = specs.iter().enumerate().any(|(j, v)| {
+            i != j
+                && ls[j].top != line.top
+                && ls[j].size == line.size
+                && v.as_ref().is_some_and(|o| {
+                    s.kind == o.kind
+                        && s.anchors.len() == o.anchors.len()
+                        && s.anchors
+                            .iter()
+                            .zip(&o.anchors)
+                            .all(|(a, b)| a.abs_diff(*b) <= 1)
+                })
+        });
+        let mut mark = BTreeSet::new();
+        let mut type_ = BTreeSet::new();
+        for &(a, b, protected) in &s.spans {
+            for g in &line.letters[a..b] {
+                let q = if protected { &mut mark } else { &mut type_ };
+                q.extend(original_hues(im, g));
+            }
+        }
+        if !sibling && (mark.is_empty() || type_.is_empty() || !mark.is_disjoint(&type_)) {
+            out.push(line.clone());
+            continue;
+        }
+        for &(a, b, _) in &s.spans {
+            let mut l = line.clone();
+            l.letters = l.letters[a..b].to_vec();
+            let left = l.letters[0].origin().max(0) as usize;
+            let right = l.letters.last().unwrap().end().max(0) as usize;
+            if left >= right || right > im.width {
+                continue;
+            }
+            l.column_start = left;
+            l.column_end = Some(right);
+            out.push(l);
+        }
+    }
+    out
+}
+/// For diagnostics, a proven numeric-unit/rating slot and measured arrow /
+/// paired bullets remain visible as protected records instead of disappearing.
+pub(crate) fn reserved_control(i: usize, rows: &[super::types::ProvedLine]) -> bool {
+    let p = &rows[i];
+    let l = &p.line;
+    if l.column_end.is_none() || l.letters.is_empty() || l.unread.len() > 0 {
+        return false;
+    }
+    let chars = l.text().chars().collect::<Vec<_>>();
+    let before = rows.iter().filter(|q| {
+        q.line.top == l.top
+            && q.line.column_end.is_some()
+            && q.rect.right <= p.rect.left
+            && q.rect.right.abs_diff(p.rect.left) <= usize::from(l.size) / 2
+    });
+    if chars.iter().all(|&c| c == '★') || unit_value(&chars) {
+        return before.clone().any(|q| q.line.text().ends_with([':', '：']));
+    }
+    if chars.len() != 1 || !matches!(chars[0], '■' | '●' | '◆' | '<' | '>' | '＜' | '＞') {
+        return false;
+    }
+    let paired = |c| match c {
+        '<' => '>',
+        '>' => '<',
+        '＜' => '＞',
+        '＞' => '＜',
+        x => x,
+    };
+    rows.iter().any(|q| {
+        q.rect != p.rect
+            && q.line.top == l.top
+            && q.line.size == l.size
+            && q.line.column_end.is_some()
+            && q.line.letters.len() == 1
+            && q.line.letters[0].ch() == Some(paired(chars[0]))
+    }) && rows.iter().any(|q| {
+        q.line.top == l.top
+            && q.line.column_end.is_some()
+            && q.line.text().chars().any(char::is_alphanumeric)
+    })
+}
 fn closed_buttons(line: &Line) -> Option<Vec<Line>> {
     let mut i = 0;
     let mut parts = Vec::new();
@@ -2280,7 +2516,7 @@ pub(super) fn join(
         .into_iter()
         .map(|l| metric_marks(im, gap_marks(im, l, catalog)))
         .collect();
-    let mut lines: Vec<_> = fixed_strip(repeated_art(im, joined, catalog), im)
+    let mut lines: Vec<_> = control_slots(im, fixed_strip(repeated_art(im, joined, catalog), im))
         .into_iter()
         .flat_map(|l| closed_buttons(&l).unwrap_or_else(|| vec![l]))
         .collect();
