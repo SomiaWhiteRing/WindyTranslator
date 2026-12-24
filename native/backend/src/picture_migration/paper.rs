@@ -599,26 +599,9 @@ pub(crate) fn validate_line(image: &ScanImage, p: &ProvedLine) -> Result<()> {
     Ok(())
 }
 
-fn possible_paper(
-    image: &ScanImage,
-    paint: &PixelMask,
-    tables: &SystemTables,
-    identity: &str,
-) -> Vec<PaperProof> {
-    // Simpler, stronger families take precedence over arbitrary repeated textures.
-    for phase in [Phase::Flat, Phase::Rows] {
-        if let Some(p) = phase_proof(image, paint, phase, identity) {
-            return vec![p];
-        }
-    }
-    let mut found = system_proofs(image, paint, tables, identity);
-    if let Some(p) = xor_proof(image, paint, identity) {
-        found.push(p)
-    }
+fn repeating_proofs(image: &ScanImage, paint: &PixelMask, identity: &str) -> Vec<PaperProof> {
     let r = paint.rect;
-    // A real repeated surface contains at least two observed periods and every
-    // hidden phase is separately observed. Larger periods are not fitted to
-    // single-pixel noise. Prefer minimal periods once a complete proof exists.
+    let mut found = vec![];
     for period in 2..=64usize.min(image.width / 2) {
         let pairs = (r.top..r.bottom)
             .flat_map(|y| (r.left..r.right.saturating_sub(period)).map(move |x| (x, y)));
@@ -644,16 +627,187 @@ fn possible_paper(
             Phase::Diagonal(period, true),
         ];
         if period <= r.height().max(2) {
-            models.push(Phase::Tile(period, 1));
+            models.push(Phase::Tile(period, 1))
         }
         for model in models {
             if let Some(p) = phase_proof(image, paint, model, identity) {
                 found.push(p)
             }
         }
-        // Check all minimal competing models. Higher harmonics add no evidence.
         if !found.is_empty() {
             break;
+        }
+    }
+    found
+}
+fn submask(mask: &PixelMask, r: Rect) -> Option<PixelMask> {
+    PixelMask::new(
+        r,
+        points(r).map(|(x, y)| u8::from(mask.get(x, y))).collect(),
+    )
+    .ok()
+}
+fn layered_proofs(image: &ScanImage, paint: &PixelMask, identity: &str) -> Vec<PaperProof> {
+    let r = paint.rect;
+    let mut found = vec![];
+    // A whole observed exterior edge must independently establish the
+    // physical seam. Never find a split merely by fitting available specks.
+    for vertical in [true, false] {
+        let (start, end) = if vertical {
+            (r.left, r.right)
+        } else {
+            (r.top, r.bottom)
+        };
+        if end - start < 6 {
+            continue;
+        }
+        for cut in start + 3..=end - 3 {
+            let first = if vertical {
+                Rect::new(r.left, r.top, cut, r.bottom)
+            } else {
+                Rect::new(r.left, r.top, r.right, cut)
+            };
+            let second = if vertical {
+                Rect::new(cut, r.top, r.right, r.bottom)
+            } else {
+                Rect::new(r.left, cut, r.right, r.bottom)
+            };
+            for (flat, texture) in [(first, second), (second, first)] {
+                let Some(fmask) = submask(paint, flat) else {
+                    continue;
+                };
+                let Some(tmask) = submask(paint, texture) else {
+                    continue;
+                };
+                let Some(fp) = phase_proof(image, &fmask, Phase::Flat, identity) else {
+                    continue;
+                };
+                if fp.exposed.count() < 4 {
+                    continue;
+                }
+                let solid = fp.pixels[0];
+                let opposite = points(texture)
+                    .filter(|&(x, y)| !paint.get(x, y))
+                    .filter_map(|(x, y)| image.pixel(x, y))
+                    .collect::<HashSet<_>>();
+                if opposite.len() < 2 || opposite.contains(&solid) {
+                    continue;
+                }
+                let edge_ok = if vertical {
+                    [
+                        r.top.checked_sub(1),
+                        (r.bottom < image.height).then_some(r.bottom),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|y| {
+                        (flat.left..flat.right).all(|x| image.pixel(x, y) == Some(solid))
+                            && (texture.left..texture.right).all(|x| {
+                                image
+                                    .pixel(x, y)
+                                    .is_some_and(|c| c != solid && c.rgba[3] == 255)
+                            })
+                    })
+                } else {
+                    [
+                        r.left.checked_sub(1),
+                        (r.right < image.width).then_some(r.right),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|x| {
+                        (flat.top..flat.bottom).all(|y| image.pixel(x, y) == Some(solid))
+                            && (texture.top..texture.bottom).all(|y| {
+                                image
+                                    .pixel(x, y)
+                                    .is_some_and(|c| c != solid && c.rgba[3] == 255)
+                            })
+                    })
+                };
+                if !edge_ok {
+                    continue;
+                }
+                let mut tp = repeating_proofs(image, &tmask, identity);
+                if let Some(p) = xor_proof(image, &tmask, identity) {
+                    tp.push(p)
+                }
+                if let Some(p) = phase_proof(image, &tmask, Phase::Rows, identity) {
+                    tp.push(p)
+                }
+                for texture_p in tp {
+                    let mut exposed = match PixelMask::zeros(r) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    let mut pixels = vec![];
+                    for (x, y) in points(r) {
+                        let proof = if flat.contains(x, y) { &fp } else { &texture_p };
+                        pixels.push(proof.pixels[idx(proof.rect, x, y)]);
+                        exposed.bits[idx(r, x, y)] = u8::from(proof.exposed.get(x, y));
+                    }
+                    let mut witnesses = fp.witnesses.clone();
+                    witnesses.extend(texture_p.witnesses.clone());
+                    witnesses.push(Witness {
+                        asset: identity.into(),
+                        rect: r,
+                        purpose:
+                            "independent source edge establishes a physical flat/textured seam"
+                                .into(),
+                    });
+                    found.push(PaperProof {
+                        rect: r,
+                        pixels,
+                        kind: PaperKind::Layered,
+                        witnesses,
+                        shared: vec![],
+                        exposed,
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+fn possible_paper(
+    image: &ScanImage,
+    paint: &PixelMask,
+    tables: &SystemTables,
+    identity: &str,
+) -> Vec<PaperProof> {
+    let mut found = vec![];
+    for phase in [Phase::Flat, Phase::Rows] {
+        if let Some(p) = phase_proof(image, paint, phase, identity) {
+            // Uniform physically observed paper also satisfies the row model.
+            // A competing System or patterned model below must have independently
+            // exposed non-uniform samples, not just an unobserved hidden motif.
+            if !found.iter().any(|q: &PaperProof| q.pixels == p.pixels) {
+                found.push(p)
+            }
+        }
+    }
+    let exposed = points(paint.rect)
+        .filter(|&(x, y)| !paint.get(x, y))
+        .filter_map(|(x, y)| image.pixel(x, y))
+        .collect::<HashSet<_>>();
+    if exposed.len() > 1 {
+        found.extend(system_proofs(image, paint, tables, identity));
+        if let Some(p) = xor_proof(image, paint, identity) {
+            found.push(p)
+        }
+        // A complete row gradient need not be refitted to a high-dimensional
+        // periodic model unless at least one observed row is genuinely textured.
+        let textured = (paint.rect.top..paint.rect.bottom).any(|y| {
+            let c = (paint.rect.left..paint.rect.right)
+                .filter(|&x| !paint.get(x, y))
+                .filter_map(|x| image.pixel(x, y))
+                .collect::<HashSet<_>>();
+            c.len() > 1
+        });
+        if textured || found.is_empty() {
+            found.extend(repeating_proofs(image, paint, identity));
+            if found.is_empty() {
+                found.extend(layered_proofs(image, paint, identity));
+            }
         }
     }
     found
