@@ -421,11 +421,39 @@ fn base_at(p: &ProvedLine, x: usize, y: usize) -> Option<PixelColor> {
         .get((y - q.rect.top) * q.rect.width() + x - q.rect.left)
         .copied()
 }
-fn projected(p: &ProvedLine, x: usize, y: usize) -> Option<PixelColor> {
+fn projected(im: &ScanImage, p: &ProvedLine, x: usize, y: usize) -> Option<PixelColor> {
     let r = p.rect;
     let q = p.paper.as_ref()?;
     match q.kind {
         PaperKind::Solid => q.pixels.first().copied(),
+        PaperKind::SharedWitness => {
+            if r.contains(x, y) {
+                return base_at(p, x, y);
+            }
+            // finish_shared has already agreed on every mutually visible
+            // original sample; writeback reopens the independently identified
+            // sources. A local edge colour must never substitute for a peer.
+            let band = Rect::new(0, r.top, im.width, r.bottom);
+            if q.shared.len() < 2
+                || !band.contains(x, y)
+                || q.shared.iter().any(|p| {
+                    p.band != band || p.visible.rect != band || p.source.fingerprint.is_empty()
+                })
+            {
+                return None;
+            }
+            let mut first = None;
+            for p in &q.shared {
+                if !p.visible.get(x, y) {
+                    continue;
+                }
+                if first.is_some_and(|s| s != p.source.fingerprint.as_str()) {
+                    return im.pixel(x, y);
+                }
+                first = Some(p.source.fingerprint.as_str());
+            }
+            None
+        }
         PaperKind::RowGradient if (r.top..r.bottom).contains(&y) => base_at(p, r.left, y),
         // height=0 means independent exact x-periods, one table per
         // measured source scanline. Do not project it in the y dimension.
@@ -470,8 +498,8 @@ fn same_surface(im: &ScanImage, a: &ProvedLine, b: &ProvedLine) -> bool {
     for y in a.rect.bottom..b.rect.top {
         for x in union.left..union.right {
             let c = im.pixel(x, y);
-            let ca = projected(a, x, y);
-            let cb = projected(b, x, y);
+            let ca = projected(im, a, x, y);
+            let cb = projected(im, b, x, y);
             if ca.is_some() && cb.is_some() {
                 if ca != cb || c != ca {
                     return false;
@@ -622,7 +650,8 @@ fn complete_side(im: &ScanImage, p: &ProvedLine, roles: &[RoleEvidence], left: b
             return false;
         };
         let wall = (r.top..r.bottom).all(|y| {
-            im.pixel(x, y) == Some(first) && projected(p, x, y).is_some_and(|base| first != base)
+            im.pixel(x, y) == Some(first)
+                && projected(im, p, x, y).is_some_and(|base| first != base)
         }) && ((r.top == 0 || im.pixel(x, r.top - 1) == Some(first))
             && (r.bottom == im.height || im.pixel(x, r.bottom) == Some(first)));
         if wall {
@@ -636,9 +665,11 @@ fn complete_side(im: &ScanImage, p: &ProvedLine, roles: &[RoleEvidence], left: b
             {
                 continue;
             }
-            let Some(bg) = projected(p, x, y)
-                .or_else(|| base_at(p, if left { r.left } else { r.right - 1 }, y))
-            else {
+            let Some(bg) = projected(im, p, x, y).or_else(|| {
+                (p.paper.as_ref()?.kind != PaperKind::SharedWitness)
+                    .then(|| base_at(p, if left { r.left } else { r.right - 1 }, y))
+                    .flatten()
+            }) else {
                 return false;
             };
             if im.pixel(x, y) == Some(bg) {
@@ -1020,6 +1051,222 @@ fn field_groups(
     out.sort_by_key(|(g, _)| g[0]);
     out
 }
+/// A caption is measured from the actual occupied scanlines *before* deciding
+/// if all of those rows have a reading. In particular an entire missing row
+/// is not represented by a locator hit; absence of hits is not blank paper.
+struct MeasuredBlock {
+    members: Vec<usize>,
+    missing_rows: Vec<Rect>,
+    extra_ink: Vec<Rect>,
+}
+fn observed_bands(im: &ScanImage, region: Rect, bg: PixelColor, size: usize) -> Option<Vec<Rect>> {
+    let mut bands: Vec<(Rect, usize)> = Vec::new();
+    for y in region.top..region.bottom {
+        let mut first = region.right;
+        let mut right = region.left;
+        for x in region.left..region.right {
+            if im.pixel(x, y) != Some(bg) {
+                first = first.min(x);
+                right = x + 1;
+            }
+        }
+        if first >= right {
+            continue;
+        }
+        // A physical wall, window border, mixed paper or attached artwork is
+        // not an unread text row. Require exposed original paper at both ends.
+        if first == region.left || right == region.right {
+            return None;
+        }
+        let r = Rect::new(first, y, right, y + 1);
+        if let Some((prev, ink_rows)) = bands.last_mut() {
+            if y - prev.bottom <= 1 {
+                *prev = prev.union(r);
+                *ink_rows += 1;
+                continue;
+            }
+        }
+        bands.push((r, 1));
+    }
+    if bands
+        .iter()
+        .any(|(r, n)| *n < size / 2 || r.height() > size + 1 || r.width() <= size)
+    {
+        return None;
+    }
+    Some(bands.into_iter().map(|(r, _)| r).collect())
+}
+fn measurable_text(p: &ProvedLine, text: &str) -> bool {
+    !p.line.strip
+        && !text.contains([
+            INLINE, ':', '：', '◆', '★', '※', '［', '］', '[', ']', '→', '←', '↑', '↓',
+        ])
+        && !(text.contains('【') && text.contains('】'))
+        && !bullet(text)
+}
+/// All numbers here are in the observed glyph grid, not in filenames,
+/// fixed window coordinates, or a dictionary of captions.
+fn raster_blocks(im: &ScanImage, rows: &[ProvedLine], words: &[String]) -> Vec<MeasuredBlock> {
+    let mut by_lane = BTreeMap::<(usize, usize, u8), Vec<usize>>::new();
+    for (i, p) in rows.iter().enumerate() {
+        by_lane.entry(lane(im, p)).or_default().push(i);
+    }
+    let mut blocks = vec![];
+    for ((l, r, sz), ids) in by_lane {
+        let s = usize::from(sz);
+        let w = r - l;
+        let h = im.height;
+        if s == 0
+            || w < 3 * s
+            || h <= 2 * s
+            || h > w
+            || ids.is_empty()
+            || !ids
+                .iter()
+                .all(|&i| measurable_text(&rows[i], &words[i]) && rows[i].line.top >= 0)
+            || !ids.iter().any(|&i| {
+                rows[i].line.letters.iter().any(|v| v.hit.shape.anchor) && n(&words[i]) >= 3
+            })
+        {
+            continue;
+        }
+        // One independently witnessed solid surface; non-solid proofs use
+        // the ordinary graph, not an invented flat border.
+        let mut sols = ids.iter().filter_map(|&i| rows[i].paper.as_ref());
+        let Some(first) = sols.next() else {
+            continue;
+        };
+        let Some(&bg) = first.pixels.first() else {
+            continue;
+        };
+        if first.kind != PaperKind::Solid
+            || sols.any(|p| p.kind != PaperKind::Solid || p.pixels.first() != Some(&bg))
+        {
+            continue;
+        }
+        let framed = l > 0 || r < im.width;
+        let outer_uniform = (l..r)
+            .all(|x| im.pixel(x, 0) == Some(bg) && im.pixel(x, h - 1) == Some(bg))
+            && (0..h).all(|y| im.pixel(l, y) == Some(bg) && im.pixel(r - 1, y) == Some(bg));
+        let compact = h <= 3 * s && (l + 1..r).all(|x| im.pixel(x, 0) == im.pixel(l, 0));
+        let crop = if compact && !outer_uniform { s / 2 } else { 0 };
+        let Some(bands) = observed_bands(im, Rect::new(l + crop, 0, r - crop, h), bg, s) else {
+            continue;
+        };
+        if bands.len() < 2 || !(h > 3 * s && outer_uniform || compact || framed) {
+            continue;
+        }
+        let gaps: Vec<_> = bands.windows(2).map(|rs| rs[1].top - rs[0].top).collect();
+        if gaps.iter().any(|&d| d < s || d > 2 * s + 2)
+            || gaps.iter().max().unwrap() - gaps.iter().min().unwrap() > 3
+        {
+            continue;
+        }
+        let center_x = bands
+            .iter()
+            .all(|b| (b.left + b.right).abs_diff(l + r) <= s);
+        let center_y = (bands[0].top + bands.last().unwrap().bottom).abs_diff(h) <= s / 2 + 1;
+        let left_x = bands.iter().map(|b| b.left).max().unwrap()
+            - bands.iter().map(|b| b.left).min().unwrap()
+            <= 2;
+        let kana = ids
+            .iter()
+            .filter(|&&i| words[i].chars().any(|c| ('ぁ'..='ゖ').contains(&c)))
+            .count();
+        let centered = outer_uniform && center_x && center_y && kana * 2 >= ids.len();
+        let tight = compact
+            && bands.len() == 2
+            && left_x
+            && bands[0].left <= l + crop + 3
+            && center_y
+            && gaps[0] < 2 * s;
+        // The old text-grid pass was limited to a standalone centred/compact
+        // bitmap. An independently walled lane can supply the same scope,
+        // but generic equally spaced menu words alone still do not.
+        let panel = framed
+            && left_x
+            && bands.len() >= 3
+            && ids.len() >= 2
+            && kana * 2 >= ids.len()
+            && ids
+                .iter()
+                .any(|&i| n(&words[i]) >= 6 && words[i].contains(['。', '、', '！', '？']));
+        if !centered && !tight && !panel {
+            continue;
+        }
+        let mut matches = vec![Vec::new(); bands.len()];
+        let mut valid = true;
+        for &i in &ids {
+            let p = &rows[i];
+            let top = p.line.top as usize;
+            let which = bands.iter().position(|b| {
+                b.top.abs_diff(top) <= 2
+                    && b.top < top + s
+                    && b.bottom <= top + s + 1
+                    && b.left < p.rect.right
+                    && p.rect.left < b.right
+            });
+            if let Some(j) = which {
+                matches[j].push(i);
+            } else {
+                valid = false;
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+        // Independently complete same-y slots are not one caption solely
+        // because they are centred in combination (e.g. buttons in a row).
+        if matches.iter().any(|g| {
+            g.len() > 1
+                && g.iter()
+                    .all(|&i| rows[i].issue.is_none() && rows[i].line.confirmed_text().is_some())
+        }) {
+            continue;
+        }
+        let mut missing = Vec::new();
+        let mut extra = Vec::new();
+        for (b, g) in bands.iter().zip(&matches) {
+            if g.is_empty() {
+                missing.push(*b);
+                continue;
+            }
+            // Every nonpaper sample must have a source owner. A stray stroke
+            // beside a plausible surviving suffix must stay pending.
+            let mut excess: Option<Rect> = None;
+            for y in b.top..b.bottom {
+                for x in b.left..b.right {
+                    if im.pixel(x, y) != Some(bg)
+                        && !g.iter().any(|&i| {
+                            let p = &rows[i];
+                            p.ink.get(x, y) || p.layers.iter().any(|q| q.mask.get(x, y))
+                        })
+                    {
+                        let pt = Rect::new(x, y, x + 1, y + 1);
+                        excess = Some(excess.map_or(pt, |e| e.union(pt)));
+                    }
+                }
+            }
+            if let Some(region) = excess {
+                extra.push(region);
+            }
+        }
+        // A walled pane with independently complete aligned labels is not
+        // promoted into a single paragraph without prose/continuation
+        // structure. The existing word graph already covers the clear case.
+        if panel && !centered && !tight && missing.is_empty() && extra.is_empty() {
+            continue;
+        }
+        blocks.push(MeasuredBlock {
+            members: ids,
+            missing_rows: missing,
+            extra_ink: extra,
+        });
+    }
+    blocks.sort_by_key(|b| std::cmp::Reverse(b.members.len()));
+    blocks
+}
 /// Derive explicit paper-backed or pending fields from row proposals. A
 /// single bad observation may block its own full group, never erase all
 /// other proven owners in the frame.
@@ -1034,18 +1281,59 @@ pub(super) fn fields(
         "field proof outside scan frame"
     );
     let words: Vec<String> = rows.iter().map(|r| r.line.text()).collect();
-    let groups = field_groups(im, &rows, &words);
+    let mut used = BTreeSet::new();
+    let mut groups: Vec<(Vec<usize>, FieldKind, Vec<Rect>, Vec<Rect>)> = Vec::new();
+    for b in raster_blocks(im, &rows, &words) {
+        if b.members.iter().any(|i| used.contains(i)) {
+            continue;
+        }
+        used.extend(b.members.iter().copied());
+        groups.push((b.members, FieldKind::Paragraph, b.missing_rows, b.extra_ink));
+    }
+    for (members, kind) in field_groups(im, &rows, &words) {
+        if members.iter().all(|i| !used.contains(i)) {
+            groups.push((members, kind, vec![], vec![]));
+        } else {
+            for i in members {
+                if !used.contains(&i) {
+                    groups.push((vec![i], FieldKind::Fixed, vec![], vec![]));
+                }
+            }
+        }
+    }
+    groups.sort_by_key(|(ids, _, _, _)| ids[0]);
     let mut result = Vec::new();
-    for (members, proposed_kind) in groups {
+    for (members, proposed_kind, missing, extra) in groups {
         let rect = members
             .iter()
             .map(|&i| rows[i].rect)
+            .chain(missing.iter().chain(&extra).copied())
             .reduce(Rect::union)
             .unwrap();
         let mut issues = Vec::new();
-        let text = members
+        let mut order = members
             .iter()
-            .map(|&i| words[i].as_str())
+            .map(|&i| (rows[i].line.top, rows[i].rect.left, words[i].clone()))
+            .collect::<Vec<_>>();
+        for &r in &missing {
+            issues.push(why(
+                "reading",
+                "an entire observed source row has no reliable reading",
+                r,
+            ));
+            order.push((r.top as i32, r.left, UNKNOWN.to_string()));
+        }
+        for &r in &extra {
+            issues.push(why(
+                "boundary",
+                "visible source ink outside the complete caption proof",
+                r,
+            ));
+        }
+        order.sort_by_key(|(y, x, _)| (*y, *x));
+        let text = order
+            .into_iter()
+            .map(|(_, _, t)| t)
             .collect::<Vec<_>>()
             .join("\n");
         let mut protected = Vec::new();
@@ -1124,7 +1412,7 @@ pub(super) fn fields(
         }
         let kind = if reserve {
             FieldKind::Price
-        } else if members.len() > 1 {
+        } else if members.len() > 1 || !missing.is_empty() {
             proposed_kind
         } else if rows[members[0]].line.strip {
             FieldKind::Label
@@ -1261,6 +1549,48 @@ mod field_evidence_tests {
             protected: vec![],
             issue: None,
         }
+    }
+    #[test]
+    fn shared_paper_side_requires_two_distinct_matching_visible_originals_at_that_pixel() {
+        let mut im = image(36, 18);
+        let mut p = add(&mut im, 12, 4, "原文");
+        let r = p.rect;
+        let b = Rect::new(0, r.top, im.width, r.bottom);
+        let mk = |id: &str| PeerWitness {
+            source: SourceIdentity {
+                relative_path: format!("{id}.png"),
+                fingerprint: id.to_owned(),
+                format: SourceFormat::Png {
+                    color_type: 3,
+                    depth: 8,
+                },
+                width: im.width,
+                height: im.height,
+            },
+            frame: FrameSpec {
+                rect: im.bounds(),
+                grid: None,
+                number: None,
+            },
+            transform: im.transform,
+            band: b,
+            visible: PixelMask::new(b, vec![1; b.area().unwrap()]).unwrap(),
+        };
+        p.paper.as_mut().unwrap().kind = PaperKind::SharedWitness;
+        p.paper.as_mut().unwrap().shared = vec![mk("a"), mk("b")];
+        let (x, y) = (r.left - 1, r.top + 2);
+        assert_eq!(projected(&im, &p, x, y), im.pixel(x, y));
+        assert!(complete_side(&im, &p, &[], true));
+        p.paper.as_mut().unwrap().shared[1].source.fingerprint = "a".into();
+        assert_eq!(projected(&im, &p, x, y), None);
+        assert!(!complete_side(&im, &p, &[], true));
+        p.paper.as_mut().unwrap().shared[1] = mk("b");
+        p.paper.as_mut().unwrap().shared[1].visible.bits[(y - b.top) * b.width() + x] = 0;
+        assert_eq!(projected(&im, &p, x, y), None);
+        let peer = &mut p.paper.as_mut().unwrap().shared[1];
+        peer.visible.bits.fill(1);
+        peer.band.top += 1;
+        assert_eq!(projected(&im, &p, x, y), None);
     }
     #[test]
     fn field_graph_uses_paper_and_outside_ink_not_just_transcription_or_pitch() {
@@ -1437,6 +1767,65 @@ mod pipeline_regressions {
             .map(|l| paper::prove_line(im, l, &SystemTables::default(), "synthetic"))
             .collect();
         super::fields(im, rows, &[]).unwrap()
+    }
+    #[test]
+    fn a_whole_unlocated_bitmap_row_belongs_to_its_original_caption_not_the_two_survivors() {
+        let a = "遠い町が見えた。";
+        let b = "冬の雲が流れる。";
+        let cat = inventory(&(a.to_owned() + b));
+        let (w, h) = (104, 42);
+        let mut im = photo(&cat, &[(20, 3, a), (20, 31, b)], w, h);
+        let paint = |im: &mut ScanImage, x, y: usize, k: usize| {
+            im.rgba[y * w + x] = im.palette[k];
+            im.indices.as_mut().unwrap()[y * w + x] = k as u8;
+        };
+        let mut split = im.clone();
+        // A fully unknown custom face supplies original raster bands but
+        // none of the inventory's letters; no synthetic Line is fed in.
+        for c in 0..7 {
+            for dy in 0..7 {
+                for dx in 0..6 {
+                    if (dx + 2 * dy + c) % 4 < 2 {
+                        paint(&mut im, 24 + c * 8 + dx, 17 + dy, 1);
+                    }
+                }
+            }
+        }
+        let hits = locator::locate(&im, &cat).unwrap();
+        let joined = joining::join(&im, &hits, &cat).unwrap();
+        assert!(!joined.iter().any(|l| (15..26).contains(&l.top)));
+        let f = scan(&im, &cat);
+        assert_eq!(
+            f.len(),
+            1,
+            "{:?}",
+            f.iter().map(|p| (&p.status, &p.text)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            (f[0].status, f[0].kind),
+            (FieldStatus::Pending, FieldKind::Paragraph)
+        );
+        assert_eq!(f[0].text, format!("{a}\n�\n{b}"));
+        assert!(f[0]
+            .issues
+            .iter()
+            .any(|i| i.reason.contains("entire observed")
+                && i.rect.is_some_and(|r| r.top == 17 && r.left == 24)));
+        // An actual continuous wall at the same y leaves the two rows
+        // independent instead of silently turning that wall into a text row.
+        for x in 0..w {
+            for y in 18..20 {
+                paint(&mut split, x, y, 2);
+            }
+        }
+        let f = scan(&split, &cat);
+        assert_eq!(
+            f.iter()
+                .filter(|r| r.status == FieldStatus::Confirmed)
+                .count(),
+            2
+        );
+        assert!(!f.iter().any(|r| r.text.contains('�')));
     }
     #[test]
     fn real_misaki_spacing_prices_and_independent_labels_scan_without_hand_supplied_lines() {
