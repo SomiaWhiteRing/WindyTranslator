@@ -1978,6 +1978,217 @@ pub(crate) fn edge_guards(
     };
     verified().into_iter().collect()
 }
+/// A centred, multi-row caption can finish with a *single* graphic rather
+/// than a repeated graphic or a bracketed slot. The entire original frame
+/// supplies its separate geometric corroboration. Do not guess an isolated
+/// icon, a damaged glyph, an off-centre element or a missing cast.
+fn centered_terminal_art(
+    im: &ScanImage,
+    mut lines: Vec<Line>,
+    cat: &super::glyph::GlyphCatalog,
+) -> Vec<Line> {
+    use unicode_general_category::{get_general_category, GeneralCategory::OtherSymbol};
+    const N: usize = 12;
+    if lines.len() < 2
+        || lines.iter().any(|l| {
+            l.size != N as u8
+                || l.top < 0
+                || l.strip
+                || l.column_start != 0
+                || l.column_end.is_some()
+                || !l.unread.is_empty()
+                || l.letters.iter().any(|g| g.unresolved)
+                || l.text().contains(['←', '↑', '→', '↓'])
+        })
+    {
+        return lines;
+    }
+    lines.sort_by_key(|l| l.top);
+    if lines
+        .windows(2)
+        .any(|v| !(13..=17).contains(&(v[1].top - v[0].top)))
+        || lines
+            .iter()
+            .filter(|l| l.text().chars().any(|c| ('ぁ'..='ゖ').contains(&c)))
+            .count()
+            * 2
+            < lines.len()
+    {
+        return lines;
+    }
+    let Some(paper) = im.pixel(0, 0) else {
+        return lines;
+    };
+    if paper.rgba[3] != 255 {
+        return lines;
+    }
+    let bg = index_or_rgba(im, 0, 0);
+    let mut band = vec![false; im.height];
+    let mut lefts = vec![];
+    for l in &lines {
+        let top = l.top as usize;
+        let Some(b) = top.checked_add(N).filter(|&b| b <= im.height) else {
+            return lines;
+        };
+        band[top..(b + 1).min(im.height)].fill(true);
+        let marks = (0..im.width)
+            .filter(|&x| (top..(b + 1).min(im.height)).any(|y| im.pixel(x, y) != Some(paper)));
+        let mut pos = marks;
+        let Some(left) = pos.next() else { return lines };
+        let right = pos.last().unwrap_or(left) + 1;
+        if right - left <= N || (left + right).abs_diff(im.width) > N {
+            return lines;
+        }
+        lefts.push(left);
+    }
+    if band
+        .iter()
+        .enumerate()
+        .any(|(y, &covered)| !covered && (0..im.width).any(|x| im.pixel(x, y) != Some(paper)))
+    {
+        return lines;
+    }
+    for (l, &first) in lines.iter_mut().zip(&lefts) {
+        let n = l.letters.len();
+        let Some(last) = l.letters.last() else {
+            continue;
+        };
+        let Some(v) = &last.variant else { continue };
+        let known = get_general_category(v.ch) == OtherSymbol && v.ch != super::fields::INLINE;
+        if n <= usize::from(known) + 1 || last.dy != 0 || (known && v.advance != N as i16) {
+            continue;
+        }
+        let Some(left) = usize::try_from(if known { last.origin() } else { last.end() }).ok()
+        else {
+            continue;
+        };
+        let Some(right) = left.checked_add(N).filter(|&x| x <= im.width) else {
+            continue;
+        };
+        if (first + right).abs_diff(im.width) > 2 {
+            continue;
+        }
+        let top = l.top as usize;
+        let r = Rect::new(left, top, right, top + N);
+        if (right..im.width)
+            .any(|x| (top..(top + N + 1).min(im.height)).any(|y| im.pixel(x, y) != Some(paper)))
+        {
+            continue;
+        }
+        let mut typed = l.clone();
+        if known {
+            typed.letters.pop();
+        }
+        let Some((p, pen, shade)) = row_paints(im, std::slice::from_ref(&typed), &[r]) else {
+            continue;
+        };
+        if p != bg {
+            continue;
+        }
+        let mut body = [0u16; N];
+        let mut all = [0u16; N];
+        let mut valid = true;
+        for y in 0..N {
+            for x in 0..N {
+                let actual = index_or_rgba(im, left + x, top + y);
+                let is_pen = actual == pen;
+                if is_pen {
+                    body[x] |= 1 << y;
+                }
+                let cast = x > 0 && y > 0 && body[x - 1] & (1 << (y - 1)) != 0 && !is_pen;
+                if is_pen && (x + 1 == N || y + 1 == N)
+                    || (!is_pen && !cast && actual != bg)
+                    || (cast && actual != shade)
+                {
+                    valid = false;
+                }
+                if known && is_pen != glyph_ink_at(&last.hit, left + x, top + y) {
+                    valid = false;
+                }
+                if is_pen || cast {
+                    all[x] |= 1 << y;
+                }
+            }
+        }
+        if !valid || body.iter().all(|&c| c == 0) {
+            continue;
+        }
+        let lo = body.iter().position(|&c| c != 0).unwrap();
+        let hi = body.iter().rposition(|&c| c != 0).unwrap() + 1;
+        let mask = &body[lo..hi];
+        if !known {
+            let area = body.iter().map(|c| c.count_ones() as usize).sum::<usize>();
+            if 2 * area < N * (N - 1)
+                || !body[..N - 1].iter().eq(body[..N - 1].iter().rev())
+                || !cat.exact_shapes(N as u8, mask).is_empty()
+                || cat.measured_cell(N as u8, mask, N as u8).is_some()
+            {
+                continue;
+            }
+            // A submask of any plausible full text glyph is a damaged
+            // reading, not art. Check its original advance and bearing too.
+            if cat.shapes.get(&(N as u8)).is_some_and(|set| {
+                set.iter().any(|s| {
+                    !s.clipped
+                        && s.area >= area
+                        && s.variants.iter().any(|q| {
+                            if !q.ch.is_alphanumeric() || q.advance != N as i16 || q.bearing < 0 {
+                                return false;
+                            }
+                            let a = q.bearing as usize;
+                            a + s.columns.len() <= N
+                                && (0..N).all(|x| {
+                                    body[x]
+                                        & !x.checked_sub(a)
+                                            .and_then(|i| s.columns.get(i))
+                                            .copied()
+                                            .unwrap_or(0)
+                                        == 0
+                                })
+                        })
+                })
+            }) {
+                continue;
+            }
+        }
+        let art = GlyphVariant {
+            face: v.face,
+            ch: super::fields::INLINE,
+            bearing: 0,
+            advance: N as i16,
+            bold: false,
+            cropped_bottom: vec![],
+            missing_column: 0,
+            kind: VariantKind::Exact,
+        };
+        let letter = Letter {
+            hit: GlyphHit {
+                top: l.top,
+                baseline: l.top,
+                line_size: N as u8,
+                left,
+                right,
+                planes: vec![],
+                shape: Arc::new(GlyphShape {
+                    height: N as u8,
+                    columns: all.to_vec(),
+                    variants: vec![art.clone()],
+                    area: all.iter().map(|c| c.count_ones() as usize).sum(),
+                    anchor: false,
+                    clipped: false,
+                }),
+            },
+            variant: Some(art),
+            dy: 0,
+            unresolved: false,
+        };
+        if known {
+            l.letters.pop();
+        }
+        l.letters.push(letter);
+    }
+    lines
+}
 fn bracket(ch: char) -> Option<char> {
     Some(match ch {
         '[' => ']',
@@ -2567,10 +2778,16 @@ pub(super) fn join(
         .into_iter()
         .map(|l| metric_marks(im, gap_marks(im, l, catalog)))
         .collect();
-    let mut lines: Vec<_> = control_slots(im, fixed_strip(repeated_art(im, joined, catalog), im))
-        .into_iter()
-        .flat_map(|l| closed_buttons(&l).unwrap_or_else(|| vec![l]))
-        .collect();
+    let mut lines: Vec<_> = control_slots(
+        im,
+        fixed_strip(
+            centered_terminal_art(im, repeated_art(im, joined, catalog), catalog),
+            im,
+        ),
+    )
+    .into_iter()
+    .flat_map(|l| closed_buttons(&l).unwrap_or_else(|| vec![l]))
+    .collect();
     if lines.len() == 1 && !lines[0].strip && lines[0].column_end.is_none() {
         let source = &lines[0];
         let mut initial = None;
@@ -2632,6 +2849,135 @@ mod initial_tests {
             ch,
             height: 12,
             columns: cols,
+        }
+    }
+    #[test]
+    fn a_centered_terminal_ornament_stays_one_original_inside_the_whole_caption() {
+        use super::super::{fields, paper};
+        let glyphs = "森あ道雨ゆ庭♪"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| test_cell(c, i + 2))
+            .collect::<Vec<_>>();
+        let cat = GlyphCatalog::from_cells(glyphs.clone(), vec![]);
+        let (w, h) = (96, 36);
+        for (kind, shift, damaged, expected) in [
+            ("unknown", 0, false, Some("森あ道\n雨ゆ庭￼")),
+            ("known", 0, false, Some("森あ道\n雨ゆ庭￼")),
+            ("font", 0, false, Some("森あ道\n雨ゆ庭森")),
+            ("unknown", 4, false, None),
+            ("unknown", 0, true, None),
+        ] {
+            let mut pen = vec![false; w * h];
+            let ax = 60 + shift;
+            let sy = 18;
+            for (x, y, text) in [
+                (30, 2, "森あ道"),
+                (24 + shift, sy, "雨ゆ庭"),
+                (
+                    ax,
+                    sy,
+                    if kind == "known" {
+                        "♪"
+                    } else if kind == "font" {
+                        "森"
+                    } else {
+                        ""
+                    },
+                ),
+            ] {
+                for (i, ch) in text.chars().enumerate() {
+                    let shape = glyphs.iter().find(|g| g.ch == ch).unwrap();
+                    for (dx, &col) in shape.columns.iter().enumerate() {
+                        for dy in 0..12 {
+                            if col & (1 << dy) != 0 {
+                                pen[(y + dy) * w + x + i * 12 + dx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if kind == "unknown" {
+                for dy in 0usize..11 {
+                    for dx in 0usize..11 {
+                        if dy.abs_diff(5) + dx.abs_diff(5) <= 7 {
+                            pen[(sy + dy) * w + ax + dx] = true;
+                        }
+                    }
+                }
+            }
+            let mut ix = vec![0u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = y * w + x;
+                    ix[i] = if pen[i] {
+                        1
+                    } else if x > 0 && y > 0 && pen[i - w - 1] {
+                        2
+                    } else {
+                        0
+                    };
+                }
+            }
+            if damaged {
+                let (x, y) = (sy..sy + 12)
+                    .flat_map(|y| (ax..ax + 12).map(move |x| (x, y)))
+                    .find(|(x, y)| ix[y * w + x] == 2)
+                    .unwrap();
+                ix[y * w + x] = 0;
+            }
+            let pal = vec![[18, 24, 30, 255], [242, 230, 215, 255], [66, 70, 79, 255]];
+            let im = ScanImage::new(
+                w,
+                h,
+                ix.iter().map(|&v| pal[usize::from(v)]).collect(),
+                Some(ix.clone()),
+                pal,
+                true,
+                FrameTransform {
+                    origin_x: 0,
+                    origin_y: 0,
+                    scale: 1,
+                },
+            )
+            .unwrap();
+            let hits = locator::locate(&im, &cat).unwrap();
+            let lines = join(&im, &hits, &cat).unwrap();
+            let proofs = lines
+                .iter()
+                .map(|l| paper::prove_line(&im, l, &SystemTables::default(), "full caption"))
+                .collect();
+            let f = fields::fields(&im, proofs, &[]).unwrap();
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].kind, FieldKind::Paragraph);
+            assert_eq!(
+                f[0].status == FieldStatus::Confirmed,
+                expected.is_some(),
+                "{kind} {:?}",
+                f[0].issues
+            );
+            if let Some(s) = expected {
+                assert_eq!(f[0].text, s);
+                if kind != "font" {
+                    let layer = f[0].lines[1]
+                        .layers
+                        .iter()
+                        .find(|l| l.kind == LayerKind::InlineArt)
+                        .unwrap();
+                    for y in 0..h {
+                        for x in 0..w {
+                            assert_eq!(
+                                layer.mask.get(x, y),
+                                x >= ax
+                                    && x < ax + 12
+                                    && y >= sy
+                                    && y < sy + 12
+                                    && ix[y * w + x] != 0
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
     #[test]

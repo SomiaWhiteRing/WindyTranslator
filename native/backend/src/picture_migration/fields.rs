@@ -1332,6 +1332,23 @@ fn observed_bands(im: &ScanImage, region: Rect, bg: PixelColor, size: usize) -> 
     Some(bands.into_iter().map(|(r, _)| r).collect())
 }
 fn measurable_text(p: &ProvedLine, text: &str) -> bool {
+    // The independently measured centred terminal graphic belongs *inside*
+    // this paragraph. Do not restore the old split into separate source lines
+    // merely because its captured original is a placeholder rather than text.
+    let text = text
+        .strip_suffix(INLINE)
+        .filter(|prefix| {
+            p.line.size == 12
+                && p.line.column_end.is_none()
+                && !prefix.contains(INLINE)
+                && prefix.chars().any(|c| ('ぁ'..='ゖ').contains(&c))
+                && p.line
+                    .letters
+                    .last()
+                    .is_some_and(|g| g.ch() == Some(INLINE) && g.hit.shape.area > 0)
+                && p.layers.iter().any(|q| q.kind == LayerKind::InlineArt)
+        })
+        .unwrap_or(text);
     !p.line.strip
         && !text.contains([
             INLINE, ':', '：', '◆', '★', '※', '［', '］', '[', ']', '→', '←', '↑', '↓',
