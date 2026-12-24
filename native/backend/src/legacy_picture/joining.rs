@@ -14,6 +14,81 @@ static BUTTON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\[［][^\[\]［�
 static ENUMERATOR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-ZＡ-Ｚ0-9０-９][.．、)）]").unwrap());
 
+// Only record actual discarded cells from the original accepted column
+// selection. No new candidate, marker classification, or score is added.
+// The opt-in collector is scoped to the outer natural recognition call;
+// later inner grid ROIs have their own coordinate systems and never enter.
+#[derive(Default)]
+struct OriginalExclusions {
+    active: bool,
+    scale: i32,
+    boxes: Vec<super::types::Bounds>,
+}
+thread_local! {
+    static SOURCE_EXCLUSIONS:std::cell::RefCell<Option<OriginalExclusions>>=const{std::cell::RefCell::new(None)};
+}
+pub(crate) fn capture_original_exclusions<T>(
+    f: impl FnOnce() -> T,
+) -> (T, Vec<super::types::Bounds>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SOURCE_EXCLUSIONS.with(|s| {
+                s.borrow_mut().take();
+            });
+        }
+    }
+    SOURCE_EXCLUSIONS.with(|s| {
+        assert!(s.borrow().is_none());
+        *s.borrow_mut() = Some(OriginalExclusions::default());
+    });
+    let _reset = Reset;
+    let result = f();
+    let boxes = SOURCE_EXCLUSIONS.with(|s| s.borrow_mut().take().unwrap().boxes);
+    (result, boxes)
+}
+fn observing_source_exclusions() -> bool {
+    SOURCE_EXCLUSIONS.with(|s| s.borrow().as_ref().is_some_and(|v| v.active))
+}
+fn observe_removed_cell(l: &Line, letter: &Letter, pixels: &Matrix<u8>) {
+    SOURCE_EXCLUSIONS.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(v) = s.as_mut().filter(|x| x.active) else {
+            return;
+        };
+        let left = letter.origin().min(letter.hit.left).max(0);
+        let right = letter.end().max(letter.hit.right).min(pixels.width as i32);
+        let top = l.top.min(l.top + letter.dy).max(0);
+        let bottom = (l.top + l.size as i32)
+            .max(l.top + letter.dy + letter.hit.shape.height as i32)
+            .min(pixels.height as i32);
+        if letter.hit.shape.area > 0 && left < right && top < bottom {
+            v.boxes
+                .push([left, top, right, bottom].map(|x| x * v.scale));
+        }
+    });
+}
+pub(crate) fn natural_candidates(
+    rows: &Rows,
+    pixels: &Matrix<u8>,
+    index: &super::font::LegacyFontIndex,
+    scale: u8,
+) -> Vec<Line> {
+    SOURCE_EXCLUSIONS.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.active = true;
+            v.scale = i32::from(scale);
+        }
+    });
+    let result = candidates(rows, pixels, index);
+    SOURCE_EXCLUSIONS.with(|s| {
+        if let Some(v) = s.borrow_mut().as_mut() {
+            v.active = false;
+        }
+    });
+    result
+}
+
 type Marks = IndexMap<(usize, bool), Vec<(i32, i32)>>;
 type Values = IndexMap<(usize, i32, Vec<u8>), Vec<(i32, i32)>>;
 
@@ -1304,6 +1379,7 @@ pub(crate) fn lines(rows: &Rows, pixels: &Matrix<u8>, index: &LegacyFontIndex) -
         {
             l = _slot(top, l.size, l.letters);
         }
+        let before = observing_source_exclusions().then(|| l.clone());
         l = _column_label(l, &values, &marks);
         let anchors: Vec<_> = l
             .letters
@@ -1319,6 +1395,13 @@ pub(crate) fn lines(rows: &Rows, pixels: &Matrix<u8>, index: &LegacyFontIndex) -
             2 * (end.min(r) - start.max(x)) >= (end - start).min(r - x)
                 && 2 * (bottom.min(b) - top.max(y)) >= (bottom - top).min(b - y)
         }) {
+            if let Some(before) = before {
+                for letter in &before.letters {
+                    if !l.letters.contains(letter) {
+                        observe_removed_cell(&before, letter, pixels);
+                    }
+                }
+            }
             selected.push(l.bounds().unwrap());
             ordered.push(l);
         }
@@ -1494,6 +1577,9 @@ pub(crate) fn candidates(rows: &Rows, pixels: &Matrix<u8>, index: &LegacyFontInd
                 &last.hit.shape.mask(),
             );
             if !body.is_empty() && !sign.is_empty() && sign.iter().all(|v| !body.contains(v)) {
+                // Original multicolor repeated sign was actually removed.
+                // Record its full original slot, not a new recognition rule.
+                observe_removed_cell(&l, last, pixels);
                 l.column_end = Some(last.origin());
                 l.letters.pop();
             }

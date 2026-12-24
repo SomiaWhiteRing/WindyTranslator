@@ -41,6 +41,7 @@ pub fn reuse(row: &mut Value, meta: &Value, text: &str, manual: bool) {
         "speaker_id",
         "picture_type",
         "picture_id",
+        "picture_source_receipt",
         "wolf_codes",
         "wolf_export_schema",
     ] {
@@ -73,6 +74,7 @@ pub fn document(cat: &Catalog, results: bool, file: &str) -> Result<Value> {
     }
 }
 pub struct Album {
+    pub stale: bool,
     pub layout: Value,
     pub records: Value,
     pub decisions: Value,
@@ -90,13 +92,31 @@ pub struct Album {
 impl Album {
     fn load(p: &Paths) -> Result<Self> {
         let folder = p.scripts.join("PictureText");
-        let (layout, records) = rayon::join(
-            || object(&folder.join("layout.json")),
-            || object(&p.pictures.join("inventory.json")),
-        );
-        let layout = layout?;
-        let records = records?;
-        let editor = object(&folder.join("editor.json"))?;
+        let layout_path = folder.join("layout.json");
+        let layout = object(&layout_path)?;
+        let active = crate::legacy_picture::runtime::active_layout(&layout);
+        let stale = layout_path.is_file() && !active;
+        // A previous schema has no current field/write authority. Do not
+        // consume its assets, decisions, placements or old inventory.
+        let (layout, records, editor, decisions, placements, names) = if active {
+            (
+                layout,
+                object(&p.pictures.join("inventory.json"))?,
+                object(&folder.join("editor.json"))?,
+                object(&p.pictures.join("decisions_v3.json"))?,
+                object(&folder.join("placements.json"))?,
+                object(&p.pictures.join("filenames_v3.json"))?,
+            )
+        } else {
+            (
+                json!({}),
+                json!({}),
+                json!({}),
+                json!({}),
+                json!({}),
+                json!({}),
+            )
+        };
         let fit = list(&editor["fit_width"])
             .iter()
             .map(|v| s(v).to_owned())
@@ -108,11 +128,12 @@ impl Album {
             grouped.entry(file.into()).or_default().push(id.clone());
         }
         Ok(Self {
+            stale,
             layout,
             records,
-            decisions: object(&p.pictures.join("decisions.json"))?,
-            placements: object(&folder.join("placements.json"))?,
-            names: object(&p.pictures.join("filenames.json"))?,
+            decisions,
+            placements,
+            names,
             editor,
             grouped,
             fit,
@@ -193,6 +214,12 @@ impl Album {
         let mut states = HashMap::new();
         let mut doc = (String::new(), Value::Null);
         for (id, text, fit, layout, completed, original) in c.pictures() {
+            if self.layout["assets"].get(id).is_none() {
+                // Old picture blocks remain inert drafts in the ordinary
+                // catalog, not live translation or write authority.
+                excluded.insert(id.to_owned());
+                continue;
+            }
             let region = &self.layout["assets"][id];
             let file = s(&region["file"]);
             if matches!(

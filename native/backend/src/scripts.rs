@@ -263,9 +263,29 @@ pub(crate) fn catalog_rows(
     let indexed = blocks.iter().any(|b| b.picture.is_some());
     let mut rows = serde_json::Map::new();
     for (i, b) in blocks.into_iter().enumerate() {
+        if let Some(id) = b.picture {
+            if !crate::legacy_picture::runtime::active_layout(layout) {
+                // Retired picture layout cannot produce current translation
+                // work. Ordinary non-picture script blocks remain intact.
+                continue;
+            }
+            let measured = layout["assets"]
+                .get(id)
+                .context("图片脚本ID不属于新实际原图布局")?;
+            ensure!(
+                measured["text"].as_str() == Some(b.text.as_str()),
+                "图片脚本原文不符完整实际字段：{name}"
+            );
+        }
         let row=rows.entry(&b.key).or_insert_with(||json!({"text_to_translate":b.text,"original_marker":b.marker,"speaker_id":b.speaker}));
         if let Some(id) = b.picture {
             row["picture_id"] = id.into();
+            let receipt = &layout["source_proofs"][id]["field_identity_sha256"];
+            ensure!(
+                receipt.as_str().is_some_and(|v| v.len() == 64),
+                "新图片完整原像owner凭据缺失"
+            );
+            row["picture_source_receipt"] = receipt.clone();
             if let Some(file) = layout["assets"][id]["file"].as_str() {
                 if let Some(kind) = layout["picture_types"][file].as_str() {
                     row["picture_type"] = kind.into();
@@ -342,7 +362,15 @@ pub fn create(paths: &Paths) -> Result<usize> {
     save(&paths.source, &docs)?;
     let mut conf = object(&paths.settings())?;
     let record = &mut conf["game_paths"][&paths.key];
-    if record["picture_text_scan_schema"] == 1 && record["picture_catalog_pending"] == true {
+    if record["picture_catalog_pending"] == true {
+        if record["picture_text_scan_schema"].as_i64()
+            == Some(crate::legacy_picture::runtime::SCHEMA)
+        {
+            ensure!(
+                crate::legacy_picture::runtime::active_layout(&layout),
+                "新识别图片布局未完成"
+            );
+        }
         record
             .as_object_mut()
             .unwrap()
@@ -437,6 +465,8 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
     let stage = folder.path().join("scripts");
     copy_tree(&origin, &stage)?;
     let layout = object(&stage.join("PictureText/layout.json"))?;
+    let fresh_picture_layout = crate::legacy_picture::runtime::active_layout(&layout);
+    let original_catalog = object(&paths.source)?;
     let editor = object(&paths.scripts.join("PictureText/editor.json"))?;
     let mut fit: BTreeSet<String> =
         serde_json::from_value(editor["fit_width"].clone()).unwrap_or_default();
@@ -448,6 +478,32 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
         for b in parse(&src, false)? {
             let entry = &values[name.as_ref()][&b.key];
             if let Some(id) = b.picture {
+                if !fresh_picture_layout {
+                    continue;
+                }
+                let row = layout["assets"].get(id).context("原图片脚本不属于新布局")?;
+                ensure!(
+                    row["text"].as_str() == Some(b.text.as_str()),
+                    "图片原文/owner与原始布局不符：{name}"
+                );
+                let source = &original_catalog[name.as_ref()][&b.key];
+                ensure!(
+                    source["picture_id"].as_str() == Some(id)
+                        && source["text_to_translate"].as_str() == Some(b.text.as_str()),
+                    "图片译文源目录owner/原文不符：{name}"
+                );
+                if let Some(provided) = entry["picture_id"].as_str() {
+                    ensure!(provided == id, "图片译文ID不符实际原始owner");
+                }
+                let receipt = &layout["source_proofs"][id]["field_identity_sha256"];
+                ensure!(
+                    receipt.as_str().is_some_and(|v| v.len() == 64)
+                        && source["picture_source_receipt"] == *receipt,
+                    "图片源目录不符真实原像owner凭据"
+                );
+                if let Some(provided) = entry["picture_source_receipt"].as_str() {
+                    ensure!(receipt.as_str() == Some(provided), "图片译文原像凭据不符");
+                }
                 if let Some(v) = entry["text"].as_str().filter(|s| *s != b.text) {
                     if let Some(prev) = pics.insert(id.into(), v.to_owned()) {
                         ensure!(prev == v, "{name}: conflicting PictureText translations");

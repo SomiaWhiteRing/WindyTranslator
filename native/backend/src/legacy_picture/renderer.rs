@@ -49,9 +49,17 @@ pub(crate) enum RenderPlan {
         pixels: Matrix<Rgba>,
         expanded: IndexMap<String, Bounds>,
         art_checks: Vec<ArtPoint<Rgba>>,
+        painted_owners: BTreeSet<String>,
     },
 }
 impl RenderPlan {
+    pub(crate) fn painted(&self, id: &str) -> bool {
+        match self {
+            Self::Unchanged => false,
+            Self::Indexed(p) => p.painted_owners.contains(id),
+            Self::Direct { painted_owners, .. } => painted_owners.contains(id),
+        }
+    }
     /// Separate source-art integrity gate, never a change to the old plan.
     /// Compare all measured nonpaper sprite points at the original painter's
     /// destination coordinates, including raw native palette identities.
@@ -344,6 +352,9 @@ fn paint_region(
         &l,
         &mut colors,
     )?;
+    surface
+        .painted_owners
+        .insert(string(&region["picture_id"]).to_owned());
     Ok(false)
 }
 // Original render_asset retries only the explicit _PicturePaletteCapacityError.
@@ -464,6 +475,7 @@ fn render_asset_inner(
             pixels: indexed_rgba(&plan, &indexed.transparency, original.mode),
             art_checks: direct_art_checks(&plan, &indexed.transparency, original.mode),
             expanded: plan.expanded,
+            painted_owners: plan.painted_owners,
         })
     }
 }
@@ -547,6 +559,7 @@ fn render_local_palettes(
     let mut composed = original.rgba.clone();
     let mut expanded = IndexMap::new();
     let mut art_checks = vec![];
+    let mut painted_owners = BTreeSet::new();
     let mut coverage = (!sheet).then(|| Matrix::filled(original_size.0, original_size.1, 0u8));
     let raster = (!placements.is_empty() && !sheet).then(|| Matrix {
         width: original_size.0,
@@ -724,19 +737,27 @@ fn render_local_palettes(
             }
             r => r?,
         };
-        let (patch, local_expanded, local_art) = match plan {
-            RenderPlan::Unchanged => (source.rgba.clone(), IndexMap::new(), vec![]),
+        let (patch, local_expanded, local_art, local_painted) = match plan {
+            RenderPlan::Unchanged => (
+                source.rgba.clone(),
+                IndexMap::new(),
+                vec![],
+                BTreeSet::new(),
+            ),
             RenderPlan::Direct {
                 pixels,
                 expanded,
                 art_checks,
-            } => (pixels, expanded, art_checks),
+                painted_owners,
+            } => (pixels, expanded, art_checks, painted_owners),
             RenderPlan::Indexed(p) => (
                 indexed_rgba(&p, &source.transparency, source.mode),
                 p.expanded.clone(),
                 direct_art_checks(&p, &source.transparency, source.mode),
+                p.painted_owners,
             ),
         };
+        painted_owners.extend(local_painted);
         let b = phys(box0)?;
         for p in local_art {
             art_checks.push(ArtPoint {
@@ -804,6 +825,7 @@ fn render_local_palettes(
         pixels: composed,
         expanded,
         art_checks,
+        painted_owners,
     })
 }
 

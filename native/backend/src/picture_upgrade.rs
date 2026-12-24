@@ -13,7 +13,8 @@ impl Session {
         let record = &self.settings["game_paths"][&p.key];
         let origin = p.game.join("StringScripts_Origin");
         if !record["source_encoding"].is_string()
-            || record["picture_text_scan_schema"] == 1
+            || record["picture_text_scan_schema"].as_i64()
+                == Some(crate::legacy_picture::runtime::SCHEMA)
             || record["picture_catalog_pending"] == true
             || !origin.is_dir()
             || [&p.work, &origin, &p.scripts]
@@ -74,7 +75,8 @@ fn upgrade(
         !cache.exists()
             && !origin.join("PictureText").exists()
             && !p.scripts.join("PictureText").exists()
-            && record["picture_text_scan_schema"] != 1
+            && record["picture_text_scan_schema"].as_i64()
+                != Some(crate::legacy_picture::runtime::SCHEMA)
             && record["picture_catalog_pending"] != true,
         "工程图片数据已变化"
     );
@@ -85,7 +87,19 @@ fn upgrade(
         ..p.clone()
     };
     let package = temp.path().join("package");
-    let inventory = recognition::prepare(&scan, modules, &package, out)?;
+    let code = match s(&record["source_encoding"]) {
+        "" | "auto" => engine::detect_encoding(p, modules)?,
+        v => v.to_owned(),
+    };
+    let japanese = crate::legacy_picture::runtime::japanese_source(
+        cfg["translate_config"]["source_language"]
+            .as_str()
+            .unwrap_or("日语"),
+    );
+    let frames = crate::legacy_picture::runtime::actual_frame_usages(p, modules, &code)?;
+    let (inventory, picture_snapshot) = crate::legacy_picture::runtime::prepare(
+        &scan, modules, &package, &code, japanese, frames, out,
+    )?;
     save(&scan.pictures.join("inventory.json"), &inventory)?;
     out.running()?;
     out.status("正在更新工程…");
@@ -129,7 +143,7 @@ fn upgrade(
             }
         }
         for target in [origin, p.scripts.as_path()] {
-            for name in ["layout.json", "blocks.json"] {
+            for name in ["layout.json", "blocks.json", "pending.json"] {
                 changes.insert(
                     target.join("PictureText").join(name),
                     fs::read(package.join(name))?,
@@ -167,10 +181,12 @@ fn upgrade(
         }
     }
     out.running()?;
-    record["picture_text_scan_schema"] = 1.into();
+    record["picture_text_scan_schema"] = crate::legacy_picture::runtime::SCHEMA.into();
+    record["picture_source_japanese"] = japanese.into();
     changes.insert(p.settings(), serde_json::to_vec_pretty(&settings)?);
     // Original bitmaps may be large. Move their staged directory on the same
     // volume instead of buffering the entire collection for the text commit.
+    picture_snapshot.verify(&scan, modules, &code)?;
     fs::rename(&staged, &cache)?;
     if let Err(e) = commit(changes) {
         fs::rename(&cache, &staged)?;

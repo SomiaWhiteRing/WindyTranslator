@@ -2327,7 +2327,7 @@ pub(crate) fn recognize(
     let hits = super::locator::locate(&r.pixels, &r.palette, index)?;
     #[cfg(test)]
     super::stage_oracle::located(&hits);
-    let candidates = joining::candidates(&hits, &r.pixels, index);
+    let candidates = joining::natural_candidates(&hits, &r.pixels, index, r.scale);
     #[cfg(test)]
     super::stage_oracle::candidates(&candidates);
     let share = pending.is_some()

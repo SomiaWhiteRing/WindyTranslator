@@ -1,11 +1,16 @@
-name: Original f788 reader parity (development branch only)
+name: Original f788 direct migration acceptance (development branch only)
 
 on:
   push:
     branches: [legacy-f788-direct-port]
     paths:
       - '.github/workflows/legacy-f788-parity.yml'
-      - 'native/backend/src/legacy_picture/**'
+      - 'native/backend/src/**'
+      - 'native/desktop/**'
+      - 'scripts/build_picture_test_package.py'
+      - 'scripts/test_picture_migration_package.py'
+      - 'scripts/compile_desktop.py'
+      - 'scripts/generate_build_info.py'
       - 'native/backend/tests/**'
       - 'native/backend/Cargo.toml'
       - 'native/desktop/Cargo.lock'
@@ -24,7 +29,7 @@ jobs:
   original-reader:
     if: github.ref == 'refs/heads/legacy-f788-direct-port'
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     env:
       PYTHONUTF8: '1'
       PYTHONDONTWRITEBYTECODE: '1'
@@ -41,6 +46,14 @@ jobs:
             /scripts/test_legacy_picture*_oracle.py
             /scripts/native_build_environment.py
             /modules/PictureFonts/
+            /modules/EasyRPG/Player.exe
+            /modules/RPGRewriter/RPGRewriter.exe
+            /modules/RPGRewriter/Newtonsoft.Json.dll
+            /assets/icon.ico
+            /scripts/compile_desktop.py
+            /scripts/generate_build_info.py
+            /scripts/build_picture_test_package.py
+            /scripts/test_picture_migration_package.py
       - uses: actions/checkout@v4
         with:
           ref: f788f226632c3a51559a296a7ea30961b134e8eb
@@ -53,6 +66,7 @@ jobs:
             /core/
             /modules/PictureFonts/
             /modules/PictureScan/picture_scan.dll
+            /modules/EasyRPG/Player.exe
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11.6'
@@ -115,7 +129,54 @@ jobs:
           $env:WINDY_LEGACY_LAYOUT_ORACLE = Join-Path $out 'layout.json'
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_f788_layout_metadata_oracle -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Original fresh layout metadata differs.' }
-      # Deliberately no package, publish, deployment, or system-font upload.
+      - name: Original complete numeric writer and independent native write authority
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          python scripts/test_legacy_picture_render_oracle.py --legacy-root $root --output (Join-Path $out 'render.json') --font-mode all
+          if ($LASTEXITCODE -ne 0) { throw 'Actual original full numeric rendering oracle unavailable.' }
+          $render = Get-Content (Join-Path $out 'render.json') -Raw | ConvertFrom-Json
+          if ($render.missing.Count -ne 0) { throw 'Original Windows source controls missing.' }
+          $env:WINDY_F788_RENDER_ORACLE = Join-Path $out 'render.json'
+          $env:WINDY_LEGACY_WRITE_PROOF_ORACLE = $env:WINDY_F788_RENDER_ORACLE
+          foreach ($test in @('original_full_numeric_renderer_oracle','original_f788_fresh_source_write_proofs','original_numeric_successes_through_independent_native_write_gate')) {
+            cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib $test -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "Actual original writer / independent source authority differs: $test" }
+          }
+      - name: Actual measured Kai glyph tuples for historical target encodings
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          $player = Join-Path (Resolve-Path .).Path 'modules/EasyRPG/Player.exe'
+          python scripts/test_legacy_picture_kai_oracle.py --legacy-root $root --player $player --output (Join-Path $out 'kai.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Original real Kai target glyph measurement failed.' }
+          $env:WINDY_LEGACY_KAI_ORACLE = Join-Path $out 'kai.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib actual_windows_original_kai_six_tuple_parity -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual real Kai target tuples differ.' }
+      - name: Build genuine desktop package for silent synthetic acceptance
+        shell: pwsh
+        run: |
+          python scripts/compile_desktop.py
+          if ($LASTEXITCODE -ne 0) { throw 'Actual desktop build failed.' }
+          python scripts/generate_build_info.py
+          if ($LASTEXITCODE -ne 0) { throw 'Build identity failed.' }
+          python scripts/build_picture_test_package.py "$env:RUNNER_TEMP/legacy-picture-test.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Isolated actual package assembly failed.' }
+      - name: Actual complete packaged original export, translate release, writeback and restore
+        shell: pwsh
+        run: |
+          python scripts/test_picture_migration_package.py "$env:RUNNER_TEMP/legacy-picture-test.zip" --expect-commit $env:GITHUB_SHA --output "$env:RUNNER_TEMP/legacy-picture-acceptance.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Actual packaged native schema3 picture workflow failed.' }
+      - name: Upload only the privately generated synthetic acceptance summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-picture-acceptance
+          path: ${{ runner.temp }}/legacy-picture-acceptance.json
+          if-no-files-found: ignore
+      # No release distribution, publishing, deployment, user data or system-font upload.
 
   isolated-scan-build:
     if: github.ref == 'refs/heads/legacy-f788-direct-port'

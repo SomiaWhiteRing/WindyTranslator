@@ -381,7 +381,7 @@ impl SourceRaster {
             },
         })
     }
-    fn verify_integrity(&self) -> Result<()> {
+    pub(crate) fn verify_integrity(&self) -> Result<()> {
         ensure!(
             self.decoded_seal
                 == seal(

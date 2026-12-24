@@ -47,7 +47,7 @@ fn relative_name(path: &Path, base: &Path) -> Result<String> {
         .collect::<Result<Vec<_>>>()
         .map(|v| v.join("/"))
 }
-fn graphic_files(game: &Path) -> Result<Vec<(String, PathBuf)>> {
+pub(crate) fn graphic_files(game: &Path) -> Result<Vec<(String, PathBuf)>> {
     fn walk(game: &Path, root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
         for e in fs::read_dir(dir)? {
             let e = e?;
@@ -79,7 +79,7 @@ fn graphic_files(game: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(files)
 }
 pub(crate) type FrameUse = (i64, i64, i64);
-type Usages = BTreeMap<String, BTreeSet<FrameUse>>;
+pub(crate) type Usages = BTreeMap<String, BTreeSet<FrameUse>>;
 #[derive(Deserialize)]
 struct RawFrame {
     #[serde(rename = "Item1")]
@@ -121,10 +121,28 @@ impl ProjectInputs {
             .iter()
             .map(|(old, cur)| (cur.clone(), old.clone()))
             .collect::<BTreeMap<_, _>>();
-        let files = graphic_files(game)?
-            .into_iter()
-            .map(|(name, p)| (stable_names.get(&name).cloned().unwrap_or(name), p))
-            .collect::<BTreeMap<_, _>>();
+        let physical = graphic_files(game)?;
+        let actual_names = physical
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<BTreeSet<_>>();
+        let mut files = BTreeMap::new();
+        for (actual, path) in physical {
+            // Product rename keeps an unchanged physical original alias in
+            // place. The explicit, independently authenticated actual name
+            // must win regardless of directory traversal order.
+            if file_names
+                .get(&actual)
+                .is_some_and(|mapped| mapped != &actual && actual_names.contains(mapped))
+            {
+                continue;
+            }
+            let stable = stable_names.get(&actual).cloned().unwrap_or(actual);
+            ensure!(
+                files.insert(stable, path).is_none(),
+                "Ambiguous mapped original picture identity"
+            );
+        }
         let mut preferred = BTreeMap::new();
         let mut ordered = files.iter().collect::<Vec<_>>();
         ordered.sort_by_key(|(name, path)| (format_rank(path).unwrap(), (*name).clone()));

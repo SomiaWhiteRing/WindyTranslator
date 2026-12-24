@@ -52,6 +52,9 @@ pub(crate) struct FreshCatalog {
     pub inventory: IndexMap<String, Value>,
     pub pending: IndexMap<String, Vec<Value>>,
     pub backup_sources: Vec<BackupSource>,
+    /// Derived once from complete actual source order, not from script/UI
+    /// selection. All original accepted siblings remain in the batch.
+    pub assets_by_resource: IndexMap<String, Vec<String>>,
     game_root: PathBuf,
     originals_root: PathBuf,
 }
@@ -65,11 +68,20 @@ fn row_sha(v: &Value) -> Result<String> {
 fn fingerprint(v: &[u8]) -> String {
     crate::raster::fingerprint(v)
 }
-fn resource_id(name: &str, ordinal: usize) -> String {
+fn resource_id(name: &str, ordinal: usize, identity: &str) -> String {
     format!(
-        "{ID_PREFIX}{}_{ordinal}",
+        "{ID_PREFIX}{}_{identity}_{ordinal}",
         URL_SAFE_NO_PAD.encode(name.as_bytes())
     )
+}
+fn field_identity(p: &FieldNativeProof, frame: FieldFrame) -> Result<String> {
+    // Do not reuse a translated ID because text and ordinal happen to be
+    // the same in a re-export of changed physical source/region. Alias
+    // rebinding retains this ID only if the complete original proof stays.
+    Ok(sha(&serde_json::to_vec(
+        &json!({"source":p.source,"reader_region_sha256":p.region_sha256,
+        "actual_frame":frame_value(frame),"bounds_px":p.bounds.xyxy(),"frame_px":p.frame.xyxy()}),
+    )?))
 }
 fn ordinary_id(name: &str, ordinal: usize) -> String {
     format!("{}_{ordinal}", URL_SAFE_NO_PAD.encode(name.as_bytes()))
@@ -569,12 +581,15 @@ pub(crate) fn build_catalog(
                     &e.to_string(),
                 )?),
                 Ok((proof, frame, protected)) => {
-                    let id = resource_id(name, ordinal);
+                    let identity = field_identity(&proof, frame)?;
+                    let id = resource_id(name, ordinal, &identity);
                     ensure!(
                         id != ordinary_id(name, ordinal) && !assets.contains_key(&id),
                         "fresh namespace/field identity collision"
                     );
-                    proofs.insert(id.clone(), receipt(&proof, frame, ordinal, &protected));
+                    let mut rec = receipt(&proof, frame, ordinal, &protected);
+                    rec["field_identity_sha256"] = identity.into();
+                    proofs.insert(id.clone(), rec);
                     assets.insert(id.clone(), row.clone());
                     ids.push(id);
                 }
@@ -634,6 +649,7 @@ pub(crate) fn build_catalog(
         inventory,
         pending,
         backup_sources,
+        assets_by_resource: accepted,
         game_root: inputs.game.canonicalize()?,
         originals_root: if originals.exists() {
             originals.canonicalize()?
@@ -856,8 +872,30 @@ mod tests {
             "pending: {:?}",
             cat.pending
         );
-        let a = resource_id("fresh.png", 0);
-        let b = resource_id("sheet.png", 0);
+        let a = cat.assets_by_resource["fresh.png"][0].clone();
+        let b = cat.assets_by_resource["sheet.png"][0].clone();
+        assert!(a.ends_with("_0") && b.ends_with("_0"));
+        let id_proof = cat.layout["source_proofs"][&a]["field_identity_sha256"]
+            .as_str()
+            .unwrap();
+        assert_eq!(a, resource_id("fresh.png", 0, id_proof));
+        let mut independent = verify_field_native(
+            &SourceRaster::from_bytes(raw.clone())?,
+            &SourceRaster::from_bytes(raw.clone())?.identity("fresh.png"),
+            &fresh.regions["fresh.png"][0],
+            FieldFrame::Whole,
+            &[],
+        )?;
+        independent.source.fingerprint = "different-actual-original-identity".to_owned();
+        assert_ne!(
+            resource_id(
+                "fresh.png",
+                0,
+                &field_identity(&independent, FieldFrame::Whole)?
+            ),
+            a
+        );
+
         assert!(a.starts_with("lp3_") && b.starts_with("lp3_"));
         assert_eq!(cat.layout["assets"][&a]["text"], r"\C[#F0F0F0]文字確認");
         assert_eq!(
@@ -883,6 +921,72 @@ mod tests {
             cat.layout["source_proofs"][&a]["render_region_sha256"],
             row_sha(&cat.layout["assets"][&a])?
         );
+        // Exercise the actual product resource writer, not a second
+        // hand-built field: the original whole and real second frame have
+        // now both flown through the direct reader and new catalog proof.
+        use super::super::{
+            runtime,
+            target_glyph::{Glyph, GlyphKey, GlyphTable},
+        };
+        let mut glyphs = GlyphTable::new();
+        glyphs.insert(
+            GlyphKey::Sized(8, 'A'),
+            Glyph {
+                advance: 6,
+                dx: 1,
+                dy: 0,
+                width: 4,
+                height: 7,
+                bits: b"0110100110011111100110011001".to_vec(),
+            },
+        );
+        for (name, key, bytes) in [("fresh.png", &a, &raw), ("sheet.png", &b, &framed)] {
+            let src = SourceRaster::from_bytes(bytes.clone())?;
+            let target = BTreeMap::from([(key.clone(), "A".to_owned())]);
+            let do_write = || {
+                runtime::write_resource(
+                    &cat,
+                    name,
+                    &src,
+                    &target,
+                    &IndexMap::new(),
+                    &glyphs,
+                    false,
+                    &[],
+                )
+            };
+            let got = do_write()?;
+            assert!(got.errors.is_empty(), "{name}: {:?}", got.errors);
+            let saved = got.bytes.context("Actual product writer did not draw")?;
+            assert_eq!(do_write()?.bytes, Some(saved.clone()));
+            let out = SourceRaster::from_bytes(saved)?;
+            let bounds: [usize; 4] =
+                serde_json::from_value(cat.layout["source_proofs"][key]["bounds_px"].clone())?;
+            let r = Rect::new(bounds[0], bounds[1], bounds[2], bounds[3]);
+            let mut changed = 0;
+            for y in 0..src.height {
+                for x in 0..src.width {
+                    if src.pixel(x, y) != out.pixel(x, y) {
+                        assert!(r.contains(x, y));
+                        changed += 1;
+                    }
+                }
+            }
+            assert!(changed > 0);
+            assert_eq!(fs::read(&inputs.files[name])?, *bytes);
+            let wrong = BTreeMap::from([("old_layout_field".to_owned(), "A".to_owned())]);
+            assert!(runtime::write_resource(
+                &cat,
+                name,
+                &src,
+                &wrong,
+                &IndexMap::new(),
+                &glyphs,
+                false,
+                &[]
+            )
+            .is_err());
+        }
         let protected = physical_rect(&fresh.regions["fresh.png"][0])?;
         let blocked = export(&BTreeMap::from([("fresh.png".into(), vec![protected])]))?;
         assert!(blocked.layout["assets"].get(&a).is_none());
@@ -952,9 +1056,9 @@ mod tests {
         // start of an old valid filename's URL-safe Base64 identifier.
         assert!(String::from_utf8(URL_SAFE_NO_PAD.decode("lp3_")?).is_err());
         assert_eq!(ordinary_id("メニュー.png", 2), "44Oh44OL44Ol44O8LnBuZw_2");
-        let a = resource_id("メニュー.png", 2);
-        let b = resource_id("メニュー.png", 5);
-        let c = resource_id("メニュー.png", 6);
+        let a = resource_id("メニュー.png", 2, "proof_a");
+        let b = resource_id("メニュー.png", 5, "proof_b");
+        let c = resource_id("メニュー.png", 6, "proof_c");
         let mut assets = IndexMap::from([
             (a.clone(), json!({"x":10,"y":4,"text":"先\n行","atlas":3})),
             (b.clone(), json!({"x":2,"y":4,"text":"後","atlas":1})),

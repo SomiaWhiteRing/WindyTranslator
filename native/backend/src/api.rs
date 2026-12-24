@@ -354,6 +354,34 @@ pub fn translate(
     let cfg = &config["translate_config"];
     let mut seen = HashSet::new();
     keys.retain(|k| seen.insert(k.clone()));
+    // Old-layout IDs remain inactive, including explicit selection in the
+    // text editor. Do not send obsolete picture text to a paid translator.
+    let mut eligible = Vec::with_capacity(keys.len());
+    let mut source = (String::new(), Value::Null);
+    for (f, k) in keys {
+        if f != source.0 {
+            source = (f.clone(), document(&project.catalog, false, &f)?);
+        }
+        let m = &source.1[&k];
+        ensure!(m.is_object(), "缺少原文");
+        if let Some(id) = m["picture_id"].as_str() {
+            let Some(row) = project.album.layout["assets"].get(id) else {
+                continue;
+            };
+            if row["text"] != m["text_to_translate"]
+                || m["picture_ref"].is_array()
+                || m["picture_source_receipt"]
+                    != project.album.layout["source_proofs"][id]["field_identity_sha256"]
+            {
+                continue;
+            }
+        }
+        eligible.push((f, k));
+    }
+    let keys = eligible;
+    if keys.is_empty() {
+        return Ok(0);
+    }
     let mut results = object(&p.output)?;
     let size = cfg["batch_size"].as_u64().unwrap_or(32).clamp(1, 100) as usize;
     let concurrency = cfg["concurrency"].as_u64().unwrap_or(4).clamp(1, 256) as usize;

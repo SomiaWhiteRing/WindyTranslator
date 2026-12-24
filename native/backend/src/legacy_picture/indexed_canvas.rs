@@ -24,6 +24,7 @@ pub(crate) struct IndexedPlan {
     pub expanded: IndexMap<String, Bounds>,
     /// Audit sidecar: original measured sprite colors at the old plan positions.
     pub art_checks: Vec<ArtPoint<u8>>,
+    pub painted_owners: BTreeSet<String>,
 }
 #[derive(Debug)]
 pub(crate) struct IndexedCanvas {
@@ -40,6 +41,7 @@ pub(crate) struct IndexedCanvas {
     pub painted: Option<Matrix<u8>>,
     pub expanded: IndexMap<String, Bounds>,
     pub art_checks: Vec<ArtPoint<u8>>, // logical old renderer positions
+    pub painted_owners: BTreeSet<String>,
     ink_indices: Option<BTreeSet<u8>>,
 }
 impl IndexedCanvas {
@@ -123,6 +125,7 @@ impl IndexedCanvas {
             expanded: IndexMap::new(),
             ink_indices: None,
             art_checks: vec![],
+            painted_owners: BTreeSet::new(),
         })
     }
     // render.py:721. Lowest genuinely unused index, preserving Python's
@@ -261,6 +264,7 @@ impl IndexedCanvas {
             colors: self.colors,
             expanded: self.expanded,
             art_checks,
+            painted_owners: self.painted_owners,
         })
     }
 }

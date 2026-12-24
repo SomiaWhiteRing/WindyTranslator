@@ -349,6 +349,9 @@ impl Session {
                             continue;
                         }
                         let id = s(&meta["picture_id"]);
+                        if !id.is_empty() && p.album.layout["assets"].get(id).is_none() {
+                            continue;
+                        }
                         let f = s(&p.album.layout["assets"][id]["file"]);
                         if !id.is_empty()
                             && matches!(
@@ -387,8 +390,8 @@ impl Session {
             "easy_flow" => {
                 let steps = [
                     ("initialize", "初始化"),
-                    ("export", "导出文本"),
                     ("rename", "重写文件名"),
+                    ("export", "导出文本"),
                     ("create_json", "制作JSON文件"),
                     ("generate_dictionary", "生成世界观字典"),
                     ("translate", "翻译JSON文件"),

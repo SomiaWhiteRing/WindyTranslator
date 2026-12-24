@@ -31,6 +31,10 @@ pub fn change(
     cursor: usize,
     modules: &Path,
 ) -> Result<Regions> {
+    ensure!(
+        !crate::legacy_picture::runtime::active_layout(&p.album.layout),
+        "新图片布局的手工原文校正必须经过原图真实证件，不能使用旧简化校正；请使用保护/手动修图标记"
+    );
     let mut result = regions.clone();
     let img = Raster::read(&raster::path(p, file, false)?)?;
     let mut add = vec![];
@@ -155,6 +159,10 @@ pub fn change(
     Ok(result)
 }
 pub fn publish(p: &Project, name: &str, regions: &Regions) -> Result<()> {
+    ensure!(
+        !crate::legacy_picture::runtime::active_layout(&p.album.layout),
+        "禁止旧校正入口修改新原图证件布局"
+    );
     let _lock = p.paths.lock()?;
     let old = original(p, name);
     let retired: BTreeSet<_> = old
@@ -346,7 +354,7 @@ pub fn publish(p: &Project, name: &str, regions: &Regions) -> Result<()> {
         );
     }
     changes.insert(
-        p.paths.pictures.join("decisions.json"),
+        p.paths.pictures.join("decisions_v3.json"),
         serde_json::to_vec(&decisions)?,
     );
     changes.insert(p.paths.source.clone(), serde_json::to_vec_pretty(&source)?);

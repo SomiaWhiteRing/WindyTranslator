@@ -9,7 +9,7 @@ use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use image::RgbaImage;
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{BufRead, BufReader, Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -351,6 +351,9 @@ pub struct Glyphs {
     lang: String,
     stream: Option<(Child, BufReader<ChildStdout>)>,
     items: HashMap<(i64, char), Glyph>,
+    legacy_items: crate::legacy_picture::target_glyph::GlyphTable,
+    legacy_asked: BTreeSet<crate::legacy_picture::target_glyph::GlyphKey>,
+    legacy_context: BTreeMap<PathBuf, Option<String>>,
 }
 impl Drop for Glyphs {
     fn drop(&mut self) {
@@ -368,8 +371,85 @@ impl Glyphs {
             encoding: encoding.into(),
             lang: lang.into(),
             items: HashMap::new(),
+            legacy_items: Default::default(),
+            legacy_asked: BTreeSet::new(),
+            legacy_context: BTreeMap::new(),
             stream: None,
         }
+    }
+    pub(crate) fn modules(&self) -> Result<&Path> {
+        self.player
+            .parent()
+            .and_then(Path::parent)
+            .context("Missing target Kai modules")
+    }
+    pub(crate) fn legacy_provider_context(&self) -> Result<BTreeMap<PathBuf, Option<String>>> {
+        let mut result = BTreeMap::new();
+        ensure!(
+            self.player
+                .canonicalize()?
+                .starts_with(self.modules()?.canonicalize()?),
+            "Target Kai provider outside actual modules"
+        );
+        for path in [
+            self.player.clone(),
+            self.game.join("RPG_RT.ldb"),
+            self.game.join("RPG_RT.ini"),
+            self.game.join("language/default/meta.ini"),
+        ] {
+            let hash = if path.try_exists()? {
+                if path != self.player {
+                    ensure!(
+                        path.canonicalize()?.starts_with(self.game.canonicalize()?),
+                        "Actual target font configuration outside project"
+                    );
+                }
+                Some(fingerprint(&fs::read(&path)?))
+            } else {
+                None
+            };
+            result.insert(path, hash);
+        }
+        Ok(result)
+    }
+    pub(crate) fn invalidate_legacy(&mut self) {
+        self.legacy_items.clear();
+        self.legacy_asked.clear();
+        self.legacy_context.clear();
+    }
+    pub(crate) fn legacy_table<'a>(
+        &mut self,
+        regions: impl IntoIterator<Item = (&'a Value, &'a str)>,
+    ) -> Result<&crate::legacy_picture::target_glyph::GlyphTable> {
+        let keys = crate::legacy_picture::render_helpers::render_characters(regions)?;
+        if keys.is_empty() {
+            return Ok(&self.legacy_items);
+        }
+        let before = self.legacy_provider_context()?;
+        if before != self.legacy_context {
+            self.invalidate_legacy();
+            self.legacy_context = before.clone();
+        }
+        let missing = keys
+            .difference(&self.legacy_asked)
+            .copied()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            let got = crate::legacy_picture::target_glyph::query_picture_glyphs(
+                &self.player,
+                &self.game,
+                &self.encoding,
+                Some(&self.lang),
+                missing.iter().copied(),
+            )?;
+            ensure!(
+                self.legacy_provider_context()? == before,
+                "Actual target Kai provider changed during glyph measurement"
+            );
+            self.legacy_items.extend(got);
+            self.legacy_asked.extend(missing);
+        }
+        Ok(&self.legacy_items)
     }
     fn prepare(&mut self, size: i64, text: &str) -> Result<()> {
         let mut chars: BTreeSet<_> = text

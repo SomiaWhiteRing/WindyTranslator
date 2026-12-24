@@ -216,8 +216,10 @@ fn art_payload(
     plan: &RenderPlan,
     source: &SourceRaster,
     fields: &[(FreshWriteField, FieldNativeProof)],
+    placements: &IndexMap<String, Value>,
 ) -> Result<()> {
     plan.verify_original_art()?;
+    let mut all_destinations = BTreeSet::new();
     // Each source sprite has an independent actual nonpaper physical map.
     // A complete destination witness must map each original mask position
     // exactly once, not simply match a count of similarly colored pixels.
@@ -226,6 +228,15 @@ fn art_payload(
         for art in &proof.inline_art {
             let mut found = BTreeSet::<(usize, usize)>::new();
             let mut destinations = BTreeSet::<(i32, i32)>::new();
+            let mut shift = None;
+            let mut position = |a_x: i32, a_y: i32, q: (usize, usize)| -> bool {
+                let offset = (a_x - q.1 as i32, a_y - q.0 as i32);
+                if shift.is_some_and(|v| v != offset) {
+                    return false;
+                }
+                shift = Some(offset);
+                all_destinations.insert((a_y, a_x))
+            };
             match plan {
                 RenderPlan::Indexed(p) => {
                     for a in p
@@ -240,7 +251,8 @@ fn art_payload(
                                 && art.nonpaper[q]
                                 && art.actual[q].index == Some(a.value)
                                 && found.insert(q)
-                                && destinations.insert((a.y, a.x)),
+                                && destinations.insert((a.y, a.x))
+                                && position(a.x, a.y, q),
                             "Original inline art native payload identity differs"
                         );
                     }
@@ -257,7 +269,8 @@ fn art_payload(
                                 && art.nonpaper[q]
                                 && art.actual[q].rgba == a.value
                                 && found.insert(q)
-                                && destinations.insert((a.y, a.x)),
+                                && destinations.insert((a.y, a.x))
+                                && position(a.x, a.y, q),
                             "Original inline art RGBA payload identity differs"
                         );
                     }
@@ -265,10 +278,28 @@ fn art_payload(
                 RenderPlan::Unchanged => {}
             }
             if found.is_empty() {
-                // An old unchanged field need not redraw its sprite. It must
-                // nevertheless remain byte-identical at every actual point.
+                // Only the old unchanged-letter path, without relocation,
+                // may keep a sprite in place without a new placement witness.
+                ensure!(
+                    !placements.contains_key(owner)
+                        && super::layout::plain_lines(&super::render_helpers::inline_styled_lines(
+                            &entry.region,
+                            &entry.text
+                        )?) == super::layout::plain_lines(
+                            &super::render_helpers::inline_styled_lines(
+                                &entry.region,
+                                entry.region["text"].as_str().unwrap_or("")
+                            )?
+                        ),
+                    "Changed source sprite has no complete placement witness"
+                );
+                // The original must remain byte-identical at every actual point.
                 for q in art.nonpaper.coords().filter(|&q| art.nonpaper[q]) {
                     let (y, x) = (art.bounds.top + q.0, art.bounds.left + q.1);
+                    ensure!(
+                        all_destinations.insert((y as i32, x as i32)),
+                        "Independent source sprite destinations overlap"
+                    );
                     let old = source.pixel(x, y).unwrap();
                     let unchanged = match plan {
                         RenderPlan::Unchanged => true,
@@ -309,6 +340,40 @@ fn margin_allowed(source: &SourceRaster, p: &FieldNativeProof, x: usize, y: usiz
     // RGBA of the independently observed paper, never merely similar RGB.
     actual == p.paper[(yy, xx)] && p.actual[(yy, xx)] == p.paper[(yy, xx)]
 }
+/// A matched cap family alone proves nothing about non-text decorations in
+/// the center outside the vertically measured field. Resizing is safe only
+/// where every such entire source row is one actual native color and the
+/// target repeats that exact color. No arbitrary texture reconstruction.
+fn outside_strip_rows(
+    source: &SourceRaster,
+    proof: &FieldNativeProof,
+    new_width: usize,
+    target: impl Fn(usize, usize) -> Result<PixelColor>,
+) -> Result<()> {
+    let l = proof.bounds.left;
+    let right_cap = source.width - proof.bounds.right;
+    ensure!(
+        l < proof.bounds.right && new_width > l + right_cap,
+        "Empty center strip"
+    );
+    for y in 0..source.height {
+        if proof.bounds.top <= y && y < proof.bounds.bottom {
+            continue;
+        }
+        let c = source.pixel(l, y).context("Original strip row missing")?;
+        for x in l..proof.bounds.right {
+            ensure!(source.pixel(x,y)==Some(c),"Legacy strip resize would consume non-text decoration outside certified text height");
+        }
+        for x in l..new_width - right_cap {
+            ensure!(
+                target(x, y)? == c,
+                "Legacy strip resize changes independently retained outside-height paper"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn writable_mask(
     source: &SourceRaster,
     plan: &RenderPlan,
@@ -319,9 +384,7 @@ fn writable_mask(
     let mut allowed = vec![false; source.width * source.height];
     let mut protected = protected_roles.to_vec();
     for (f, p) in fields {
-        if f.text == f.region["text"].as_str().unwrap_or("")
-            && !placements.contains_key(id(&f.region)?)
-        {
+        if !plan.painted(id(&f.region)?) {
             protected.push(p.bounds);
         }
     }
@@ -332,9 +395,19 @@ fn writable_mask(
     };
     for (f, p) in fields {
         let owner = id(&f.region)?;
-        if f.text == f.region["text"].as_str().unwrap_or("") && !placements.contains_key(owner) {
+        if !plan.painted(owner) {
             continue;
         }
+        ensure!(
+            !fields
+                .iter()
+                .any(|(other, other_proof)| id(&other.region).ok() != Some(owner)
+                    && p.bounds.left < other_proof.bounds.right
+                    && other_proof.bounds.left < p.bounds.right
+                    && p.bounds.top < other_proof.bounds.bottom
+                    && other_proof.bounds.top < p.bounds.bottom),
+            "Overlapping independently owned original fields cannot share writable authority"
+        );
         for q in p.allowed.coords().filter(|&q| p.allowed[q]) {
             let (y, x) = (p.bounds.top + q.0, p.bounds.left + q.1);
             allowed[y * source.width + x] = true;
@@ -360,6 +433,10 @@ fn writable_mask(
             );
             for y in a.top..a.bottom {
                 for x in a.left..a.right {
+                    // f788 limits is the physical source text box, not a
+                    // separately measured left/right ownership rail. The
+                    // original verified text_space, source paper, peer
+                    // boundaries, and role masks authorize safe overflow.
                     if fields.iter().any(|(other, other_proof)| {
                         id(&other.region).ok() != Some(owner) && other_proof.bounds.contains(x, y)
                     }) {
@@ -430,7 +507,7 @@ fn encode_verified(
     protected: &[Rect],
     allow_resize: bool,
 ) -> Result<Vec<u8>> {
-    art_payload(&plan, source, fields)?;
+    art_payload(&plan, source, fields, placements)?;
     let old_pixels = || {
         (0..source.height)
             .flat_map(|y| (0..source.width).map(move |x| source.pixel(x, y).unwrap()))
@@ -454,6 +531,18 @@ fn encode_verified(
                 proof.inline_art.is_empty() && !proof.protected.data.contains(&true),
                 "Protected original inline art or source in legacy fitted strip"
             );
+            outside_strip_rows(source, proof, p.pixels.width, |x, y| {
+                let i = p.pixels[(y, x)];
+                let rgb = p
+                    .colors
+                    .get(i as usize)
+                    .context("Indexed target strip row color missing")?;
+                let alpha = source.palette.get(i as usize).map_or(255, |v| v[3]);
+                Ok(PixelColor {
+                    index: Some(i),
+                    rgba: [rgb[0], rgb[1], rgb[2], alpha],
+                })
+            })?;
             source.encode_indexed_resize_plan(
                 p.pixels.width,
                 &p.pixels.data,
@@ -478,6 +567,12 @@ fn encode_verified(
                 p.inline_art.is_empty() && !p.protected.data.contains(&true),
                 "Protected original inline art or source in legacy fitted strip"
             );
+            outside_strip_rows(source, p, pixels.width, |x, y| {
+                Ok(PixelColor {
+                    index: None,
+                    rgba: direct_color(src, pixels[(y, x)]),
+                })
+            })?;
             let colors = pixels
                 .data
                 .iter()
@@ -543,6 +638,33 @@ pub(crate) fn guarded_render_asset(
     protected_roles: &[Rect],
     verified_banner_family: bool,
 ) -> Result<GuardedWrite> {
+    guarded_render_asset_options(
+        source,
+        expected,
+        fresh_fields,
+        atlases,
+        glyphs,
+        fit_width,
+        placements,
+        protected_roles,
+        verified_banner_family,
+        false,
+    )
+}
+/// The original-text redraw preview uses the same native authorization,
+/// but is never emitted into the import transaction.
+pub(crate) fn guarded_render_asset_options(
+    source: &SourceRaster,
+    expected: &SourceIdentity,
+    fresh_fields: &[FreshWriteField],
+    atlases: &[Vec<Matrix<Rgb>>],
+    glyphs: &GlyphTable,
+    fit_width: bool,
+    placements: &IndexMap<String, Value>,
+    protected_roles: &[Rect],
+    verified_banner_family: bool,
+    redraw_source: bool,
+) -> Result<GuardedWrite> {
     ensure!(
         &source.identity(&expected.relative_path) == expected,
         "Fresh source identity changed"
@@ -568,7 +690,10 @@ pub(crate) fn guarded_render_asset(
                 "Fresh native proof row identity differs"
             );
             verify_source_effect_closure(source, &p, &f.region)?;
-            if f.text != f.region["text"].as_str().unwrap_or("") || placements.contains_key(&key) {
+            if redraw_source
+                || f.text != f.region["text"].as_str().unwrap_or("")
+                || placements.contains_key(&key)
+            {
                 ensure!(
                     p.primary
                         .coords()
@@ -592,7 +717,8 @@ pub(crate) fn guarded_render_asset(
     }
     loop {
         if !active.iter().any(|(f, _)| {
-            f.text != f.region["text"].as_str().unwrap_or("")
+            redraw_source
+                || f.text != f.region["text"].as_str().unwrap_or("")
                 || placements.contains_key(f.region["picture_id"].as_str().unwrap_or(""))
         }) {
             return Ok(GuardedWrite {
@@ -619,7 +745,7 @@ pub(crate) fn guarded_render_asset(
             atlases,
             glyphs,
             fit_width,
-            false,
+            redraw_source,
             &active_places,
             None,
         ) {
@@ -760,6 +886,113 @@ mod oracle_tests {
             {
                 continue;
             }
+            if name == "banner_shrink" {
+                let r = row_box(
+                    &fields[0].region,
+                    fields[0].region["scale"].as_u64().unwrap_or(1) as usize,
+                )
+                .unwrap();
+                assert!(r.top > 0);
+                let x = r.left + r.width() / 2;
+                let original = src.pixel(x, 0).unwrap();
+                let (i, &color) = src
+                    .palette
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| **p != original.rgba && p[3] == 255)
+                    .unwrap();
+                let altered = SourceRaster::from_bytes(
+                    src.encode_patch(&[PixelEdit {
+                        x,
+                        y: 0,
+                        color: PixelColor {
+                            rgba: color,
+                            index: Some(i as u8),
+                        },
+                    }])
+                    .unwrap(),
+                )
+                .unwrap();
+                let id = altered.identity(rows[0]["file"].as_str().unwrap());
+                let decorated = guarded_render_asset(
+                    &altered,
+                    &id,
+                    &fields,
+                    &atlases,
+                    &glyphs,
+                    fit,
+                    &placements,
+                    &[],
+                    fit,
+                );
+                assert!(
+                    decorated.is_err(),
+                    "A real non-text center decoration was authorized to resize"
+                );
+                assert!(decorated
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-text decoration"));
+            }
+            if name == "controlled_region_4" {
+                let decoded = decode::load_image(src.original_bytes()).unwrap();
+                let entries = fields
+                    .iter()
+                    .map(|f| (f.region.clone(), f.text.clone()))
+                    .collect::<Vec<_>>();
+                let mut numeric = renderer::render_asset(
+                    &decoded,
+                    &entries,
+                    &atlases,
+                    &glyphs,
+                    fit,
+                    false,
+                    &placements,
+                    None,
+                )
+                .unwrap();
+                let proof = write_proof::verify_field_native(
+                    &src,
+                    &identity,
+                    &fields[0].region,
+                    fields[0].frame,
+                    &[],
+                )
+                .unwrap();
+                let owned = vec![(fields[0].clone(), proof)];
+                if let RenderPlan::Indexed(plan) = &mut numeric {
+                    let pair = (0..plan.art_checks.len())
+                        .find_map(|i| {
+                            (i + 1..plan.art_checks.len())
+                                .find(|&j| {
+                                    plan.art_checks[i].owner == plan.art_checks[j].owner
+                                        && plan.art_checks[i].number == plan.art_checks[j].number
+                                        && plan.art_checks[i].value == plan.art_checks[j].value
+                                        && (plan.art_checks[i].x, plan.art_checks[i].y)
+                                            != (plan.art_checks[j].x, plan.art_checks[j].y)
+                                })
+                                .map(|j| (i, j))
+                        })
+                        .unwrap();
+                    let (a, b) = pair;
+                    let (ax, ay) = (plan.art_checks[a].x, plan.art_checks[a].y);
+                    let (bx, by) = (plan.art_checks[b].x, plan.art_checks[b].y);
+                    plan.art_checks[a].x = bx;
+                    plan.art_checks[a].y = by;
+                    plan.art_checks[b].x = ax;
+                    plan.art_checks[b].y = ay;
+                } else {
+                    panic!("Actual original inline art fixture was not indexed");
+                }
+                assert!(
+                    numeric.verify_original_art().is_ok(),
+                    "Swapping equal-color sites must not change the old numeric canvas"
+                );
+                assert!(
+                    art_payload(&numeric, &src, &owned, &placements).is_err(),
+                    "Equal colors did not preserve a whole rigid source-art pattern"
+                );
+            }
             let result = guarded_render_asset(
                 &src,
                 &identity,
@@ -834,11 +1067,29 @@ mod oracle_tests {
         }
         eprintln!("GATE actual old positive native output {:?}; unchanged {no_change}, safety refused {:?}, old errors {old_errors}",actual_positive,rejected);
         for name in [
-            "short_translation",
+            "banner_expand",
+            "banner_shrink",
+            "controlled_paragraph_reflow",
+            "controlled_region_0",
+            "controlled_region_1",
+            "controlled_region_11",
+            "controlled_region_17",
+            "controlled_region_2",
+            "controlled_region_3",
+            "controlled_region_4",
+            "controlled_region_7",
+            "controlled_region_9",
+            "controlled_vertical_run",
             "explicit_recolor_same_letters",
-            "scaled_native",
-            "siblings_two_changed",
             "local_truecolor_frame",
+            "natural_vertical",
+            "opaque_index_zero_translation",
+            "palette_capacity_retry_actual_style",
+            "scaled_native",
+            "short_translation",
+            "siblings_two_changed",
+            "truecolor_RGB",
+            "truecolor_RGBA",
         ] {
             assert!(
                 actual_positive.contains(name),
