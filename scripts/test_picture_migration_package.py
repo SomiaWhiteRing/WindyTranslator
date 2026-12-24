@@ -571,10 +571,15 @@ def validate_scan(game,work,before,fixture,selected_frame,receipt):
     require(layout.get("schema")==3 and layout.get("reader")=="f788-direct-fresh" and layout.get("id_namespace")=="lp3_" and isinstance(layout.get("assets"),dict),"official package did not emit fresh direct schema3 layout")
     assets=layout["assets"];proofs=layout["source_proofs"]
     require(set(assets)==set(proofs) and all(k.startswith("lp3_") for k in assets),"fresh fields lack independent native proof or new identity namespace")
-    receipt["synthetic_source_glyph_family"]="Misaki 8px. Runtime direct Windows reader enforces all five actual source font profiles; separate provider oracle verifies their identities."
-    active=scripts/"font-sources.json"
-    if active.is_file():
-        active_fonts=read_json(active);receipt["actual_runtime_font_sources"]=active_fonts
+    environment=layout.get("source_environment",{});profiles=environment.get("measured_fonts",[])
+    expected_profiles={(0,8):14047,(1,10):7482,(2,12):7482,(3,12):7482,(4,12):7482}
+    actual_profiles={(v.get("face"),v.get("height")):v.get("cells") for v in profiles if re.fullmatch(r"[0-9a-f]{64}",v.get("measured_sha256",""))}
+    require(len(profiles)==5 and actual_profiles==expected_profiles,"actual production direct reader did not measure all five complete old source font profiles")
+    providers=environment.get("font_source_fingerprints",{})
+    require(set(providers)=={"misaki-gothic.zip","msgothic.ttc","msmincho.ttc"} and all(re.fullmatch(r"[0-9a-f]{64}",x) for x in providers.values()),"actual original source font file receipts missing")
+    require(re.fullmatch(r"[0-9a-f]{64}",environment.get("ordered_system_sha256","")),"actual ordered System matrices fingerprint missing")
+    receipt["synthetic_source_glyph_family"]="Misaki 8px; all five actual Windows reader profiles verified separately in this live production catalog"
+    receipt["actual_runtime_font_sources"]=environment
     require(len(assets)==2,f"expected two complete original f788 ordinary/frame fields; found {[(image_name(v['file']),v['text']) for v in assets.values()]}")
     ordinary_name=fixture["ordinary_file"]
     ordinary=[(k,v) for k,v in assets.items() if image_name(v["file"])==ordinary_name]
@@ -619,12 +624,15 @@ def validate_scan(game,work,before,fixture,selected_frame,receipt):
 
 def verify_owners(game,work,targets,source_code="932"):
     source=read_json(work/"untranslated"/"translation.json")
+    proof=read_json(game/"StringScripts"/"PictureText"/"layout.json")["source_proofs"]
     found={k:[] for k in targets}
     refs=[]
     for file,rows in source.items():
         for key,meta in rows.items():
             pid=meta.get("picture_id")
             if pid not in targets:continue
+            identity=proof[pid]["field_identity_sha256"]
+            require(re.fullmatch(r"[0-9a-f]{64}",identity) and meta.get("picture_source_receipt")==identity,"actual translation owner/ref lacks exact fresh raw source/frame/field identity")
             if meta.get("picture_ref") is not None:
                 refs.append((pid,meta["picture_ref"]))
             else:
@@ -743,6 +751,13 @@ def check_actual_import(game,work,backend,targets,owners,inventory_path,before,f
 def check_negative_imports(game,work,backend,targets,owners,before,fixture,values,receipt):
     path=work/"translated"/"translation_translated.json"
     layout_path=game/"StringScripts"/"PictureText"/"layout.json"
+    # Wrong source receipt with a still authentic owner ID/raw text must not
+    # make an unrelated original image identity eligible for old translations.
+    false_values=copy.deepcopy(values);fake_pid=next(iter(targets));file,key=owners[fake_pid]
+    require(re.fullmatch(r"[0-9a-f]{64}",false_values[file][key].get("picture_source_receipt","")),"actual output original source proof missing")
+    false_values[file][key]["picture_source_receipt"]="0"*64
+    write_json(path,false_values);backend.request("action",expect_ok=False,name="release_json")
+    require(image_hashes(game)==before,"result belonging to wrong original source receipt mutated a picture");receipt["wrong_result_source_receipt_rejected"]=True
     write_json(path,values);backend.request("action",name="release_json")
     actual=read_json(layout_path)
     stale=copy.deepcopy(actual);stale["schema"]=2;stale["reader"]="obsolete"
