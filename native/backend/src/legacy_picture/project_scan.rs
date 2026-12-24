@@ -1,0 +1,721 @@
+//! f788 _ProjectScan scan_file/scan/post-filter order on original sources.
+//! All region dictionaries here are freshly computed by the direct reader.
+//! No old layout, placement/decision caches, script output, or backup writes
+//! belong to this read-only stage.
+use super::{
+    decode,
+    project::{self, FrameRead, ProjectInputs},
+    roles,
+    types::DecodedBitmap,
+};
+use anyhow::{ensure, Context, Result};
+use indexmap::IndexMap;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    hash::Hash,
+    path::{Component, Path, PathBuf},
+};
+
+#[derive(Debug)]
+pub(crate) struct FreshRecognition<P> {
+    pub scale: u8,
+    pub regions: Vec<Value>,
+    pub review: Vec<Value>,
+    pub pending: Option<P>,
+}
+impl<P> Default for FreshRecognition<P> {
+    fn default() -> Self {
+        Self {
+            scale: 1,
+            regions: vec![],
+            review: vec![],
+            pending: None,
+        }
+    }
+}
+#[derive(Debug, Default)]
+pub(crate) struct FreshProject {
+    pub regions: IndexMap<String, Vec<Value>>,
+    pub inventory: IndexMap<String, Value>,
+    /// Original file actually used for each successfully decoded asset.
+    /// Later formal proof/writer must recheck the raw source fingerprint.
+    pub source_paths: IndexMap<String, PathBuf>,
+    pub diagnostics: Vec<Value>,
+}
+struct PendingSource<P> {
+    name: String,
+    raw: Vec<u8>,
+    field: P,
+}
+fn backup_path(originals: &Path, name: &str) -> Result<PathBuf> {
+    let name = Path::new(name);
+    ensure!(
+        name.components().all(|c| matches!(c, Component::Normal(_))),
+        "unsafe original picture backup path"
+    );
+    Ok(originals.join(name))
+}
+fn actual_source(inputs: &ProjectInputs, name: &str, originals: &Path) -> Result<PathBuf> {
+    let saved = backup_path(originals, name)?;
+    if saved.is_file() {
+        Ok(saved)
+    } else {
+        Ok(inputs
+            .files
+            .get(name)
+            .context("unknown picture source")?
+            .clone())
+    }
+}
+/// Old startup explicitly refused a previously rendered picture with its
+/// original missing. This is original source ownership, not legacy layout
+/// compatibility. Caller supplies rendered filenames from the current
+/// project state, never old layout records.
+pub(crate) fn verify_originals(originals: &Path, rendered: &BTreeSet<String>) -> Result<()> {
+    for name in rendered {
+        ensure!(
+            backup_path(originals, name)?.is_file(),
+            "rendered picture missing original source: {name}"
+        );
+    }
+    Ok(())
+}
+fn diagnostic(out: &mut FreshProject, file: &str, reason: &str, geometry: Value) {
+    out.diagnostics
+        .push(json!({"file":file,"reason":reason,"geometry":geometry}));
+}
+fn record_regions(out: &mut FreshProject, name: &str, mut regions: Vec<Value>, scale: u8) {
+    for region in &mut regions {
+        region["file"] = name.into();
+        region["scale"] = scale.into();
+    }
+    out.regions.entry(name.into()).or_default().extend(regions);
+}
+fn remove_candidates(info: &mut Value) {
+    if let Some(m) = info.as_object_mut() {
+        m.remove("candidates");
+    }
+}
+fn fresh_probe<P>(found: FreshRecognition<P>) -> Result<FrameRead> {
+    ensure!(
+        found.pending.is_none(),
+        "sheet/conflict probe must not collect pending cross-image evidence"
+    );
+    Ok(FrameRead {
+        scale: found.scale,
+        regions: found.regions,
+        review: found.review,
+    })
+}
+
+/// Direct old serial commit order; concurrency is an independent optimization
+/// to add only after equal stage receipts. `read` receives the original
+/// decoded image, the exact old sheet/whole flag and whether the old caller
+/// supplied a pending list. The reader itself enforces its single-whole-P
+/// eligibility. `combine` and `finish` execute the original exposed-band
+/// algorithm on original witnesses, never feed synthesized fields back into
+/// reading or choose a new background because a source changed.
+pub(crate) fn scan_project<P, K, Paper>(
+    inputs: &ProjectInputs,
+    originals: &Path,
+    code: &str,
+    japanese_source: bool,
+    report_issues: bool,
+    mut running: impl FnMut() -> Result<()>,
+    mut read: impl FnMut(&DecodedBitmap, bool, bool) -> Result<FreshRecognition<P>>,
+    key: impl Fn(&P) -> K,
+    mut combine: impl FnMut(&[&P]) -> Option<Paper>,
+    mut finish: impl FnMut(&DecodedBitmap, &P, &Paper) -> Result<Option<Value>>,
+) -> Result<FreshProject>
+where
+    K: Hash + Eq,
+{
+    let mut out = FreshProject::default();
+    let mut pending = IndexMap::<K, Vec<PendingSource<P>>>::new();
+    let vertical = project::vertical_picture_banks(&inputs.game, code);
+    let ldb = inputs.game.join("RPG_RT.ldb");
+    let single = if japanese_source {
+        roles::programmed_single_cell_banks(&ldb, false)
+    } else {
+        BTreeSet::new()
+    };
+    let padded = if japanese_source {
+        roles::programmed_single_cell_banks(&ldb, true)
+    } else {
+        BTreeSet::new()
+    };
+    let (bank_images, bank_shapes) = if japanese_source {
+        project::runtime_character_images(inputs, &single, code)?
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
+    for name in inputs.files.keys() {
+        running()?;
+        let physical = inputs.files.get(name).unwrap();
+        let source = actual_source(inputs, name, originals)?;
+        let uses = inputs.uses(name)?;
+        let mut info = json!({"used":!uses.is_empty()});
+        // f788 validates conflicting/negative layouts before ordinary source
+        // decode. Optional conflict probes only change diagnostic messages,
+        // never grant a write-capable inferred frame.
+        if !project::valid_grid(&uses) {
+            info["issue"] = "invalid-grid".into();
+            if report_issues {
+                let grids = uses
+                    .iter()
+                    .map(|&(c, r, _)| (c, r))
+                    .collect::<BTreeSet<_>>();
+                let mut report = true;
+                if grids.iter().all(|&(c, r)| c >= 0 && r >= 0) {
+                    match fs::read(&source)
+                        .ok()
+                        .context("read source")
+                        .and_then(|raw| decode::load_image(&raw))
+                    {
+                        Ok(image) => {
+                            report =
+                                project::grid_conflict_has_text(&image, &uses, |crop, sheet| {
+                                    fresh_probe(read(crop, sheet, false)?)
+                                })?;
+                        }
+                        Err(_) => {
+                            info["issue"] = "decode".into();
+                            diagnostic(&mut out, name, "decode", json!({}));
+                            out.inventory.insert(name.clone(), info);
+                            continue;
+                        }
+                    }
+                }
+                if report {
+                    diagnostic(
+                        &mut out,
+                        name,
+                        "invalid-grid",
+                        json!({"grid_count":grids.len(),"grids":grids.iter().take(4).copied().collect::<Vec<_>>()}),
+                    );
+                }
+            }
+            out.inventory.insert(name.clone(), info);
+            continue;
+        }
+        let raw = match fs::read(&source) {
+            Ok(v) => v,
+            Err(_) => {
+                info["issue"] = "decode".into();
+                if report_issues {
+                    diagnostic(&mut out, name, "decode", json!({}));
+                }
+                out.inventory.insert(name.clone(), info);
+                continue;
+            }
+        };
+        let image = match decode::load_image(&raw) {
+            Ok(v) => v,
+            Err(_) => {
+                info["issue"] = "decode".into();
+                if report_issues {
+                    diagnostic(&mut out, name, "decode", json!({}));
+                }
+                out.inventory.insert(name.clone(), info);
+                continue;
+            }
+        };
+        info["source"] = crate::raster::fingerprint(&raw).into();
+        let (w, h) = (image.rgba.width, image.rgba.height);
+        info["size"] = json!([w, h]);
+        out.source_paths.insert(name.clone(), source);
+        let effective = project::effective_uses(inputs, name, &image, &vertical)?;
+        let (c, r) = effective.iter().next().map_or((0, 0), |&(c, r, _)| (c, r));
+        let (scale, regions) = if c != 0 && r != 0 {
+            let result = project::read_frames(
+                &image,
+                c as usize,
+                r as usize,
+                &effective,
+                japanese_source,
+                |crop, sheet| {
+                    running()?;
+                    fresh_probe(read(crop, sheet, false)?)
+                },
+            )?;
+            info["grid"] = json!(result.grid);
+            if let Some(frames) = result.frames {
+                info["frames"] = json!(frames);
+            }
+            if result.numbers > 0 {
+                info["numbers"] = result.numbers.into();
+            }
+            if let Some(issue) = result.issue {
+                info["issue"] = issue.into();
+                if report_issues {
+                    diagnostic(
+                        &mut out,
+                        name,
+                        issue,
+                        json!({"width":w,"height":h,"columns":c,"rows":r}),
+                    );
+                }
+            }
+            if !result.review.is_empty() {
+                info["candidates"] = json!(result.review);
+            }
+            (1, result.regions)
+        } else {
+            if japanese_source && w.max(h) <= 16 && bank_images.contains(name) {
+                info["issue"] = "runtime".into();
+                out.inventory.insert(name.clone(), info);
+                continue;
+            }
+            let found = read(&image, false, true)?;
+            if !found.review.is_empty() {
+                info["candidates"] = json!(found.review);
+            }
+            // Old _unframed returns the accepted complete regions if any;
+            // only otherwise does its first PendingField become a witness.
+            if found.regions.is_empty() {
+                if let Some(field) = found.pending {
+                    // Preserve original pending collection and do not decode
+                    // again from a potentially changed current image.
+                    pending.entry(key(&field)).or_default().push(PendingSource {
+                        name: name.clone(),
+                        raw,
+                        field,
+                    });
+                } else if japanese_source
+                    && w.max(h) <= 13
+                    && found.review.len() == 1
+                    && found.review[0]["text"]
+                        .as_str()
+                        .is_some_and(|s| s.chars().count() == 1)
+                {
+                    info["issue"] = "single-cell".into();
+                }
+                out.inventory.insert(name.clone(), info);
+                continue;
+            }
+            (found.scale, found.regions)
+        };
+        if regions.is_empty() {
+            out.inventory.insert(name.clone(), info);
+            continue;
+        }
+        if japanese_source && !(c != 0 || r != 0) && scale == 1 && regions.len() == 1 {
+            let stem = project::fold(
+                inputs
+                    .actual(name)
+                    .rsplit_once('.')
+                    .map_or(inputs.actual(name), |(s, _)| s),
+            );
+            if project::is_program_cell(inputs, physical, &stem, &image, &regions[0], code, &padded)
+            {
+                info["issue"] = "runtime".into();
+                out.inventory.insert(name.clone(), info);
+                continue;
+            }
+        }
+        record_regions(&mut out, name, regions, scale);
+        out.inventory.insert(name.clone(), info);
+    }
+    // Old scan() finishes only pending background proofs, never reruns
+    // locator, joining or full recognition on any reconstructed asset.
+    for records in pending.into_values() {
+        if records.len() < 2 {
+            continue;
+        }
+        running()?;
+        let witnesses = records.iter().map(|v| &v.field).collect::<Vec<_>>();
+        if let Some(paper) = combine(&witnesses) {
+            for item in records {
+                let original = decode::load_image(&item.raw)?;
+                if let Some(row) = finish(&original, &item.field, &paper)? {
+                    if let Some(info) = out.inventory.get_mut(&item.name) {
+                        remove_candidates(info);
+                    }
+                    record_regions(&mut out, &item.name, vec![row], 1);
+                }
+            }
+        }
+    }
+    // Old _ProjectScan.write invokes filter_cells on the completed fields of
+    // this source (fresh regions only here; no historical edited-field cache).
+    if japanese_source && bank_shapes.len() >= 48 {
+        let names = out.regions.keys().cloned().collect::<Vec<_>>();
+        for name in names {
+            running()?;
+            let Some(regions) = out.regions.get_mut(&name) else {
+                continue;
+            };
+            if regions
+                .iter()
+                .map(|r| r["advances"].as_array().map_or(0, Vec::len))
+                .sum::<usize>()
+                < 48
+            {
+                continue;
+            }
+            let source = actual_source(inputs, &name, originals)?;
+            let image = decode::load_image(&fs::read(source)?)?;
+            let entries = regions
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (i.to_string(), r.clone()))
+                .collect::<IndexMap<_, _>>();
+            let removed = project::keyboard_cells(&entries, &image, &bank_shapes)?
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            if removed.is_empty() {
+                continue;
+            }
+            let retained = entries
+                .into_iter()
+                .filter_map(|(k, v)| (!removed.contains(&k)).then_some(v))
+                .collect::<Vec<_>>();
+            let info = out
+                .inventory
+                .get_mut(&name)
+                .context("missing fresh picture inventory")?;
+            remove_candidates(info);
+            if retained.is_empty() {
+                info["issue"] = "runtime".into();
+            } else {
+                info["controls"] = json!(retained
+                    .iter()
+                    .map(|r| r["limits"].clone())
+                    .collect::<Vec<_>>());
+            }
+            *regions = retained;
+        }
+        out.regions.retain(|_, rows| !rows.is_empty());
+    }
+    Ok(out)
+}
+
+/// Old load_references command orchestration. The caller owns an actual
+/// temporary output directory and the Rewriter runner; tests may inject
+/// command receipts, never invent successful frame metadata.
+#[derive(Debug, Clone)]
+pub(crate) struct FrameReferenceResult {
+    pub usages: BTreeMap<String, BTreeSet<project::FrameUse>>,
+    pub map_index: Option<Value>,
+}
+pub(crate) fn load_references(
+    frame_file: &Path,
+    code: &str,
+    inventory: Option<(&Path, Vec<String>)>,
+    map_index: Option<&Path>,
+    mut invoke: impl FnMut(&[String]) -> Result<()>,
+) -> Result<FrameReferenceResult> {
+    let frame = frame_file
+        .to_str()
+        .context("frame output path not Unicode")?;
+    let base = [
+        "-export",
+        "-pictureframes",
+        frame,
+        "-readcode",
+        code,
+        "-filereadcode",
+        code,
+        "-miscreadcode",
+        code,
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let mut map = None;
+    if let Some((inventory, scope)) = inventory {
+        let mut args = base.clone();
+        args.extend([
+            "-inventoryscripts".to_owned(),
+            inventory
+                .to_str()
+                .context("inventory output path not Unicode")?
+                .to_owned(),
+        ]);
+        args.extend(scope);
+        if invoke(&args).is_err() || !frame_file.is_file() {
+            // Original explicitly deletes a broken optional inventory, not
+            // the actual project or valid frame, and retries frame-only.
+            match fs::remove_file(inventory.join("inventory.json")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            invoke(&base)?;
+        }
+    } else if let Some(index) = map_index {
+        let mut args = base.clone();
+        args.extend([
+            "-picturemapindex".to_owned(),
+            index
+                .to_str()
+                .context("map output path not Unicode")?
+                .to_owned(),
+        ]);
+        if invoke(&args).is_ok() && frame_file.is_file() && index.is_file() {
+            let raw = fs::read(index)?;
+            map = Some(serde_json::from_slice(
+                raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw),
+            )?);
+        } else {
+            invoke(&base)?;
+        }
+    } else {
+        invoke(&base)?;
+    }
+    ensure!(
+        frame_file.is_file(),
+        "RPGRewriter did not produce actual picture frame index"
+    );
+    Ok(FrameReferenceResult {
+        usages: project::frame_usages(&fs::read(frame_file)?)?,
+        map_index: map,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Two real original indexed PNGs with different visible dots. Stub
+    /// recognition supplies only test Pending tokens; this proves the exact
+    /// orchestration (not glyph correctness or a writable field).
+    fn png(raw: &[u8]) -> Vec<u8> {
+        let mut b = vec![];
+        {
+            let mut e = png::Encoder::new(&mut b, 8, 4);
+            e.set_color(png::ColorType::Indexed);
+            e.set_depth(png::BitDepth::Eight);
+            e.set_palette(vec![0, 0, 0, 255, 255, 255]);
+            e.write_header().unwrap().write_image_data(raw).unwrap();
+        }
+        b
+    }
+    #[test]
+    fn scan_order_pending_only_finishes_original_witnesses_no_legacy_layout_read() {
+        let d = tempfile::tempdir().unwrap();
+        let g = d.path().join("game");
+        let pics = g.join("Picture");
+        fs::create_dir_all(&pics).unwrap();
+        let mut a = vec![0; 32];
+        a[9] = 1;
+        let mut b = vec![0; 32];
+        b[10] = 1;
+        let mut c = vec![0; 32];
+        c[11] = 1;
+        fs::write(pics.join("a.png"), png(&a)).unwrap();
+        fs::write(pics.join("b.png"), png(&b)).unwrap();
+        fs::write(pics.join("c.png"), png(&c)).unwrap();
+        // An actual legacy layout belonging to the test must not be loaded,
+        // nor should this read-only stage create output or backups.
+        fs::create_dir_all(g.join("StringScripts_Origin/PictureText")).unwrap();
+        fs::write(
+            g.join("StringScripts_Origin/PictureText/layout.json"),
+            b"this is not a new layout",
+        )
+        .unwrap();
+        let inputs =
+            ProjectInputs::discover(&g, IndexMap::new(), std::collections::BTreeMap::new())
+                .unwrap();
+        let mut calls = 0;
+        let mut finished = 0;
+        let originals = d.path().join("originals");
+        let out=scan_project(&inputs,&originals,"932",true,false,||Ok(()),|image,sheet,pending|{
+            assert!(!sheet&&pending);calls+=1;
+            let index=image.indices.as_ref().unwrap().data.iter().position(|&v|v!=0).unwrap();
+            if index==11{return Ok(FreshRecognition{scale:1,regions:vec![json!({"text":"確定","x":1,"y":1,"width":2,"height":2,"advances":[[2]]})],review:vec![],pending:Some(index)});}
+            Ok(FreshRecognition::<usize>{scale:1,regions:vec![],review:vec![json!({"text":"読","box":[1,1,2,2]})],pending:Some(index)})
+        },|_:&usize|0usize,|pending|{assert_eq!(pending,vec![&9,&10]);Some(99usize)},|original,index,paper|{
+            assert_eq!(*paper,99);assert_eq!(original.indices.as_ref().unwrap().data.iter().position(|&v|v!=0),Some(*index));
+            finished+=1;Ok(Some(json!({"text":"復原","x":1,"y":1,"width":2,"height":2,"advances":[[2]]})))
+        }).unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(finished, 2);
+        assert_eq!(
+            out.regions.keys().cloned().collect::<Vec<_>>(),
+            vec!["c.png", "a.png", "b.png"]
+        );
+        assert_eq!(out.regions["a.png"][0]["file"], "a.png");
+        assert!(out.inventory["a.png"].get("candidates").is_none());
+        assert!(!originals.exists());
+        assert_eq!(
+            fs::read(g.join("StringScripts_Origin/PictureText/layout.json")).unwrap(),
+            b"this is not a new layout"
+        );
+        assert_eq!(fs::read(pics.join("a.png")).unwrap(), png(&a));
+    }
+    fn ber(mut n: u32) -> Vec<u8> {
+        let mut v = vec![(n & 127) as u8];
+        n >>= 7;
+        while n > 0 {
+            v.push(((n & 127) as u8) | 128);
+            n >>= 7;
+        }
+        v.reverse();
+        v
+    }
+    fn blob(out: &mut Vec<u8>, b: &[u8]) {
+        out.extend(ber(b.len() as u32));
+        out.extend(b);
+    }
+    fn chunk(out: &mut Vec<u8>, tag: u32, b: &[u8]) {
+        out.extend(ber(tag));
+        blob(out, b);
+    }
+    fn real_event_bank(events: usize) -> Vec<u8> {
+        let mut bank = ber(events as u32);
+        for event in 1..=events {
+            bank.extend(ber(event as u32));
+            let mut script = vec![];
+            for i in 0..48 {
+                script.extend(ber(11110));
+                script.push(0);
+                blob(&mut script, format!("glyph{i}").as_bytes());
+                script.extend(ber(14));
+                let mut params = [0u32; 14];
+                params[0] = event as u32;
+                params[1] = 1;
+                for v in params {
+                    script.extend(ber(v));
+                }
+            }
+            script.push(0);
+            chunk(&mut bank, 0x16, &script);
+            bank.push(0);
+        }
+        let mut db = b"\x0bLcfDataBase".to_vec();
+        chunk(&mut db, 0x19, &bank);
+        db.push(0);
+        db
+    }
+    fn indexed(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
+        let mut b = vec![];
+        {
+            let mut e = png::Encoder::new(&mut b, w, h);
+            e.set_color(png::ColorType::Indexed);
+            e.set_depth(png::BitDepth::Eight);
+            e.set_palette(vec![20, 25, 30, 230, 240, 250]);
+            e.write_header().unwrap().write_image_data(raw).unwrap();
+        }
+        b
+    }
+    #[test]
+    fn real_padded_event_bank_gate_is_wired_to_fresh_whole_recognition() {
+        let d = tempfile::tempdir().unwrap();
+        let g = d.path().join("game");
+        let pics = g.join("Picture");
+        fs::create_dir_all(&pics).unwrap();
+        fs::write(g.join("RPG_RT.ldb"), real_event_bank(8)).unwrap();
+        let mut raw = vec![0; 24 * 32];
+        raw[9 * 24 + 8] = 1;
+        fs::write(pics.join("glyph0.png"), indexed(24, 32, &raw)).unwrap();
+        fs::write(pics.join("ordinary.png"), indexed(24, 32, &raw)).unwrap();
+        raw[31 * 24] = 1;
+        fs::write(pics.join("glyph1.png"), indexed(24, 32, &raw)).unwrap();
+        let p = ProjectInputs::discover(&g, IndexMap::new(), BTreeMap::new()).unwrap();
+        let out = scan_project::<(), (), ()>(
+            &p,
+            &d.path().join("originals"),
+            "932",
+            true,
+            false,
+            || Ok(()),
+            |image, sheet, _| {
+                assert!(!sheet && image.rgba.width == 24);
+                // Fresh mechanical proof of the region's actual source
+                // coordinates; text reader itself is tested separately.
+                assert_eq!(image.indices.as_ref().unwrap()[(9, 8)], 1);
+                Ok(FreshRecognition {
+                    scale: 1,
+                    regions: vec![
+                        json!({"text":"字","x":8,"y":9,"width":8,"height":12,"advances":[[8]]}),
+                    ],
+                    review: vec![],
+                    pending: None,
+                })
+            },
+            |_| (),
+            |_| None,
+            |_, _, _| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(out.inventory["glyph0.png"]["issue"], "runtime");
+        assert!(!out.regions.contains_key("glyph0.png"));
+        assert_eq!(
+            out.regions.keys().cloned().collect::<Vec<_>>(),
+            vec!["glyph1.png", "ordinary.png"]
+        );
+    }
+    #[test]
+    fn actual_small_bank_event_images_skip_reader_before_postfilter() {
+        let d = tempfile::tempdir().unwrap();
+        let g = d.path().join("game");
+        let pics = g.join("Picture");
+        fs::create_dir_all(&pics).unwrap();
+        fs::write(g.join("RPG_RT.ldb"), real_event_bank(4)).unwrap();
+        for i in 0..48 {
+            let mut raw = vec![0; 144];
+            raw[13] = 1;
+            raw[14] = 1;
+            raw[25] = 1;
+            fs::write(pics.join(format!("glyph{i}.png")), indexed(12, 12, &raw)).unwrap();
+        }
+        fs::write(pics.join("ordinary.png"), indexed(12, 12, &[0; 144])).unwrap();
+        let p = ProjectInputs::discover(&g, IndexMap::new(), BTreeMap::new()).unwrap();
+        let mut calls = 0;
+        let out = scan_project::<(), (), ()>(
+            &p,
+            &d.path().join("originals"),
+            "932",
+            true,
+            false,
+            || Ok(()),
+            |image, _, _| {
+                calls += 1;
+                assert_eq!(image.indices.as_ref().unwrap().data, vec![0; 144]);
+                Ok(FreshRecognition::default())
+            },
+            |_| (),
+            |_| None,
+            |_, _, _| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(
+            out.inventory
+                .values()
+                .filter(|v| v["issue"] == "runtime")
+                .count(),
+            48
+        );
+        assert!(out.regions.is_empty());
+    }
+    #[test]
+    fn optional_inventory_failure_retries_actual_frame_only() {
+        let d = tempfile::tempdir().unwrap();
+        let frame = d.path().join("frames.json");
+        let inventory = d.path().join("inv");
+        fs::create_dir_all(&inventory).unwrap();
+        let mut calls = vec![];
+        let result = load_references(
+            &frame,
+            "932",
+            Some((&inventory, vec!["-mapnames".into(), "Y".into()])),
+            None,
+            |args| {
+                calls.push(args.to_vec());
+                if args.iter().any(|a| a == "-inventoryscripts") {
+                    fs::write(inventory.join("inventory.json"), b"partial")?;
+                    anyhow::bail!("optional failure")
+                }
+                assert!(!inventory.join("inventory.json").exists());
+                fs::write(&frame, br#"{"picture":[{"Item1":2,"Item2":1,"Item3":1}]}"#)?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(result.usages["picture"], BTreeSet::from([(2, 1, 1)]));
+        assert!(calls[1].iter().all(|x| x != "-inventoryscripts"));
+    }
+}
