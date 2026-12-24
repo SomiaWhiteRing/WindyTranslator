@@ -346,8 +346,8 @@ mod tests {
 }
 
 use super::types::{
-    FieldKind, FieldProposal, FieldStatus, Issue, LayerKind, PaperKind, PixelColor, ProvedLine,
-    Rect, RoleEvidence, RoleKind, ScanImage,
+    FieldKind, FieldProposal, FieldStatus, Issue, PaperKind, PixelColor, ProvedLine, Rect,
+    RoleEvidence, RoleKind, ScanImage,
 };
 use anyhow::{ensure, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -385,61 +385,16 @@ fn role_hits_source(role: &RoleEvidence, q: &ProvedLine) -> bool {
     let Some(r) = r.intersect(q.rect) else {
         return false;
     };
-    (r.top..r.bottom).any(|y| (r.left..r.right).any(|x| effect_at(role, x, y) && q.ink.get(x, y)))
+    (r.top..r.bottom).any(|y| {
+        (r.left..r.right).any(|x| {
+            effect_at(role, x, y) && (q.ink.get(x, y) || q.layers.iter().any(|l| l.mask.get(x, y)))
+        })
+    })
 }
 fn proof_ok(im: &ScanImage, p: &ProvedLine) -> bool {
-    let r = p.rect;
-    if !r.within(im.width, im.height)
-        || p.ink.rect != r
-        || p.ink.bits.len() != r.area().unwrap_or(0)
-        || p.ink.count() == 0
-    {
+    // Rendering, correction, export and this graph share the same proof gate.
+    if super::paper::validate_line(im, p).is_err() {
         return false;
-    }
-    let Some(paper) = &p.paper else { return false };
-    if paper.rect != r
-        || paper.exposed.rect != r
-        || paper.pixels.len() != r.area().unwrap_or(0)
-        || paper.exposed.bits.len() != paper.pixels.len()
-        || (paper.exposed.count() == 0 && paper.witnesses.is_empty())
-    {
-        return false;
-    }
-    let mut observed = vec![None; paper.pixels.len()];
-    let mut primary = vec![false; observed.len()];
-    for layer in &p.layers {
-        let mr = layer.mask.rect;
-        if !r.contains_rect(mr)
-            || layer.mask.bits.len() != mr.area().unwrap_or(0)
-            || layer.mask.count() != layer.colors.len()
-        {
-            return false;
-        }
-        let mut cs = layer.colors.iter();
-        for (i, &b) in layer.mask.bits.iter().enumerate() {
-            if b == 0 {
-                continue;
-            }
-            let x = mr.left + i % mr.width();
-            let y = mr.top + i / mr.width();
-            let j = (y - r.top) * r.width() + x - r.left;
-            let c = *cs.next().unwrap();
-            if observed[j].is_some_and(|o| o != c) || im.pixel(x, y) != Some(c) {
-                return false;
-            }
-            observed[j] = Some(c);
-            primary[j] |= matches!(layer.kind, LayerKind::Primary | LayerKind::InlineArt);
-        }
-    }
-    for (j, (&bg, &ink)) in paper.pixels.iter().zip(&p.ink.bits).enumerate() {
-        let x = r.left + j % r.width();
-        let y = r.top + j / r.width();
-        if (ink != 0) != primary[j]
-            || im.pixel(x, y) != Some(observed[j].unwrap_or(bg))
-            || (paper.exposed.get(x, y) && im.pixel(x, y) != Some(bg))
-        {
-            return false;
-        }
     }
     // Source glyph masks, not a re-rendered guess, must all fit the proof.
     for l in &p.line.letters {
@@ -576,7 +531,10 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
                 && (chars.iter().any(|c| c.is_numeric())
                     || chars.iter().any(|c| "【】「」『』？?：:αβγー".contains(*c))))
             || ((p.line.column_end.is_some() || p.line.strip)
-                && chars.iter().any(|c| c.is_alphabetic()));
+                && chars
+                    .iter()
+                    .all(|&c| c.is_ascii_alphabetic() || " .-".contains(c))
+                && chars.iter().any(|c| c.is_ascii_alphabetic()));
     }
     if !japanese(chars[0]) {
         return false;
@@ -694,25 +652,135 @@ fn complete_side(im: &ScanImage, p: &ProvedLine, roles: &[RoleEvidence], left: b
 }
 /// Absolute, two-sided separator spanning this row and continuing beyond
 /// its body. A one-pixel character can share its hue; hue alone is not a wall.
-fn physical_rail(im: &ScanImage, x: usize, r: Rect) -> bool {
-    if x == 0 || x + 1 >= im.width || r.height() < 4 {
-        return false;
+fn rail_spans(im: &ScanImage, r: Rect) -> Vec<(usize, usize)> {
+    if r.height() < 4 || !r.within(im.width, im.height) {
+        return vec![];
     }
-    let top = r.top.saturating_sub(1);
-    let bottom = (r.bottom + 1).min(im.height);
-    let col = im.pixel(x, r.top);
-    (top..bottom).all(|y| im.pixel(x, y) == col)
-        && (r.top..r.bottom).all(|y| im.pixel(x - 1, y) != col && im.pixel(x + 1, y) != col)
+    let t = r.top.saturating_sub(1);
+    let b = (r.bottom + 1).min(im.height);
+    let mut out = Vec::new();
+    let flat = |x: usize| {
+        let c = im.pixel(x, t)?;
+        (t + 1..b).all(|y| im.pixel(x, y) == Some(c)).then_some(c)
+    };
+    let mut l = 0;
+    while l < im.width {
+        let Some(c) = flat(l) else {
+            l += 1;
+            continue;
+        };
+        let mut e = l + 1;
+        while e < im.width && flat(e) == Some(c) {
+            e += 1;
+        }
+        if l > 0
+            && e < im.width
+            && (r.top..r.bottom).all(|y| im.pixel(l - 1, y) != Some(c) && im.pixel(e, y) != Some(c))
+        {
+            out.push((l, e));
+        }
+        l = e;
+    }
+    out
 }
 fn lane(im: &ScanImage, p: &ProvedLine) -> (usize, usize, u8) {
-    let l = (0..p.rect.left)
-        .rev()
-        .find(|&x| physical_rail(im, x, p.rect))
-        .map_or(0, |x| x + 1);
-    let r = (p.rect.right..im.width)
-        .find(|&x| physical_rail(im, x, p.rect))
-        .unwrap_or(im.width);
+    let mut l = 0;
+    let mut r = im.width;
+    for (a, b) in rail_spans(im, p.rect) {
+        if b <= p.rect.left {
+            l = b;
+        } else if a >= p.rect.right {
+            r = a;
+            break;
+        }
+    }
     (l, r, p.line.size)
+}
+fn horizontal_wall(im: &ScanImage, a: &ProvedLine, b: &ProvedLine) -> bool {
+    if b.rect.top <= a.rect.bottom {
+        return false;
+    }
+    let u = a.rect.union(b.rect);
+    let x = u.left.saturating_sub(2);
+    let right = (u.right + 2).min(im.width);
+    let row = |y: usize| {
+        let c = im.pixel(x, y)?;
+        (x + 1..right)
+            .all(|xx| im.pixel(xx, y) == Some(c))
+            .then_some(c)
+    };
+    let mut y = a.rect.bottom;
+    while y < b.rect.top {
+        let Some(c) = row(y) else {
+            y += 1;
+            continue;
+        };
+        let mut e = y + 1;
+        while e < b.rect.top && row(e) == Some(c) {
+            e += 1;
+        }
+        if y > 0
+            && e < im.height
+            && (x..right).all(|xx| im.pixel(xx, y - 1) != Some(c) && im.pixel(xx, e) != Some(c))
+            && (x..right).any(|xx| im.pixel(xx, y - 1) == im.pixel(xx, e))
+        {
+            return true;
+        }
+        y = e;
+    }
+    false
+}
+fn same_or_unmeasured_surface(im: &ScanImage, a: &ProvedLine, b: &ProvedLine) -> bool {
+    if horizontal_wall(im, a, b) {
+        return false;
+    }
+    a.paper.is_none() || b.paper.is_none() || same_surface(im, a, b)
+}
+fn literal_complete(im: &ScanImage, rows: &[ProvedLine], group: &[usize], text: &str) -> bool {
+    if balanced(text, true) {
+        return true;
+    }
+    let first = &rows[group[0]];
+    let last = &rows[*group.last().unwrap()];
+    let sz = usize::from(last.line.size);
+    let r = last.rect;
+    let clear_tail = r.right + sz <= im.width
+        && (r.top..r.bottom).all(|y| {
+            (r.right..r.right + sz).all(|x| im.pixel(x, y) == base_at(last, r.right - 1, y))
+        });
+    let reading = text.trim_end();
+    if let Some(rest) = reading.strip_prefix(['「', '【']) {
+        if balanced(rest, true) && clear_tail {
+            if reading.starts_with('【') {
+                return true;
+            }
+            return r.bottom + sz <= im.height
+                && (r.bottom..r.bottom + sz).all(|y| {
+                    let bg = im.pixel(r.left, y);
+                    (r.left + 1..r.right).all(|x| im.pixel(x, y) == bg)
+                });
+        }
+    }
+    if balanced(&(reading.to_owned() + ")"), true) {
+        let (l, e, _) = lane(im, last);
+        return l > 0
+            && e < im.width
+            && e.saturating_sub(r.right) < sz
+            && (l + e).abs_diff(r.left + r.right) <= 2;
+    }
+    if group.len() == 1
+        && r.right == im.width
+        && first
+            .line
+            .letters
+            .last()
+            .is_some_and(|v| v.end() > r.right as i32)
+        && reading.contains('[')
+        && balanced(&(reading.to_owned() + "]"), true)
+    {
+        return true;
+    }
+    false
 }
 fn explicit_vertical(im: &ScanImage, a: &ProvedLine, b: &ProvedLine) -> bool {
     let sz = usize::from(a.line.size);
@@ -824,7 +892,7 @@ fn field_groups(
                 let c = (i32::from(size)..=i32::from(size) + 8).contains(&dy)
                     && band_pitch.is_none_or(|s| dy.abs_diff(s) <= 1)
                     && q.rect.left.abs_diff(p.rect.left) <= usize::from(size)
-                    && (p.paper.is_none() || q.paper.is_none() || same_surface(im, p, q));
+                    && (same_or_unmeasured_surface(im, p, q));
                 if c {
                     band_pitch = Some(dy);
                 }
@@ -882,11 +950,10 @@ fn field_groups(
         for group in groups {
             let mut run: Vec<usize> = Vec::new();
             for i in group {
-                if run.last().is_some_and(|&j| {
-                    rows[j].paper.is_some()
-                        && rows[i].paper.is_some()
-                        && !same_surface(im, &rows[j], &rows[i])
-                }) {
+                if run
+                    .last()
+                    .is_some_and(|&j| !same_or_unmeasured_surface(im, &rows[j], &rows[i]))
+                {
                     if run.len() > 1 {
                         unions.push((std::mem::take(&mut run), FieldKind::Paragraph));
                     } else {
@@ -1023,7 +1090,7 @@ pub(super) fn fields(
                 ));
             }
         }
-        if !balanced(&text, true) {
+        if !literal_complete(im, &rows, &members, &text) {
             issues.push(why("boundary", "unclosed measured field", rect));
         }
         let kind = if members.len() > 1 {
@@ -1148,7 +1215,11 @@ mod field_evidence_tests {
                 kind: PaperKind::Solid,
                 pixels: vec![color(PAPER); bits.len()],
                 exposed: PixelMask::new(r, bits.iter().map(|&x| 1 - x).collect()).unwrap(),
-                witnesses: vec![],
+                witnesses: vec![Witness {
+                    asset: "self-generated".into(),
+                    rect: r,
+                    purpose: "uniform uncovered surrounding paper".into(),
+                }],
             }),
             layers: vec![LayerProof {
                 kind: LayerKind::Primary,
@@ -1189,7 +1260,9 @@ mod field_evidence_tests {
     fn one_unread_cell_keeps_whole_question_pending_without_swallowing_choices() {
         let mut im = image(180, 92);
         for y in 0..im.height {
-            im.rgba[y * im.width + 104] = [55, 77, 99, 255];
+            for x in 104..107 {
+                im.rgba[y * im.width + x] = [55, 77, 99, 255];
+            }
         }
         let left = [
             "記録はここに残した。",
