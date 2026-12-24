@@ -583,6 +583,7 @@ fn legitimate_short(
     rs: &[ProvedLine],
     i: usize,
     roles: &[RoleEvidence],
+    independent_fixed: &[bool],
     column_cache: &mut [Option<Option<ColumnEvidence>>],
 ) -> bool {
     let p = &rs[i];
@@ -718,7 +719,7 @@ fn legitimate_short(
             }
         }
     }
-    continuous_column(im, rs, i, roles, column_cache)
+    continuous_column(im, rs, i, roles, independent_fixed, column_cache)
 }
 
 /// One actual, independently complete row eligible to witness list ownership.
@@ -739,11 +740,20 @@ fn column_member(
     rows: &[ProvedLine],
     i: usize,
     roles: &[RoleEvidence],
+    independent_fixed: &[bool],
 ) -> Option<ColumnEvidence> {
+    // A readable row of a different field (including a whole paragraph
+    // member) is not an independent longer list item, and cannot lend its
+    // ownership to a neighbouring single glyph. Likewise a raw reading
+    // with an unclosed actual source field is not an ownership witness.
+    if !independent_fixed.get(i).copied().unwrap_or(false) {
+        return None;
+    }
     let p = &rows[i];
     let paper = p.paper.as_ref()?;
     let text = p.line.confirmed_text()?;
     if text.contains([UNKNOWN, INLINE])
+        || !literal_complete(im, rows, &[i], &text)
         || p.issue.is_some()
         || p.grid.is_some()
         || !p.protected.is_empty()
@@ -822,10 +832,11 @@ fn column_cached(
     rows: &[ProvedLine],
     i: usize,
     roles: &[RoleEvidence],
+    independent_fixed: &[bool],
     cache: &mut [Option<Option<ColumnEvidence>>],
 ) -> Option<ColumnEvidence> {
     cache[i]
-        .get_or_insert_with(|| column_member(im, rows, i, roles))
+        .get_or_insert_with(|| column_member(im, rows, i, roles, independent_fixed))
         .clone()
 }
 fn same_column_domain(a: &ColumnEvidence, b: &ColumnEvidence) -> bool {
@@ -862,11 +873,12 @@ fn continuous_column(
     rs: &[ProvedLine],
     i: usize,
     roles: &[RoleEvidence],
+    independent_fixed: &[bool],
     cache: &mut [Option<Option<ColumnEvidence>>],
 ) -> bool {
     let p = &rs[i];
     let sz = usize::from(p.line.size);
-    let Some(target) = column_cached(im, rs, i, roles, cache) else {
+    let Some(target) = column_cached(im, rs, i, roles, independent_fixed, cache) else {
         return false;
     };
     // Don't pre-filter bad rows (or a different shade) out of the physical
@@ -912,7 +924,7 @@ fn continuous_column(
         if !(sz..=sz * 3 / 2).contains(&pitch) {
             continue;
         }
-        let Some(head) = column_cached(im, rs, a, roles, cache) else {
+        let Some(head) = column_cached(im, rs, a, roles, independent_fixed, cache) else {
             continue;
         };
         if duplicate(start) || !same_column_domain(&target, &head) {
@@ -932,7 +944,7 @@ fn continuous_column(
             {
                 break;
             }
-            let Some(next) = column_cached(im, rs, k, roles, cache) else {
+            let Some(next) = column_cached(im, rs, k, roles, independent_fixed, cache) else {
                 break;
             };
             if !same_column_domain(&target, &next)
@@ -1993,6 +2005,12 @@ pub(super) fn fields(
         }
     }
     groups.sort_by_key(|(ids, _, _, _)| ids[0]);
+    let mut independent_fixed = vec![false; rows.len()];
+    for (ids, kind, missing, extra) in &groups {
+        if ids.len() == 1 && *kind == FieldKind::Fixed && missing.is_empty() && extra.is_empty() {
+            independent_fixed[ids[0]] = true;
+        }
+    }
     let mut result = Vec::new();
     let mut column_cache = vec![None; rows.len()];
     for (members, proposed_kind, missing, extra) in groups {
@@ -2080,7 +2098,9 @@ pub(super) fn fields(
                     p.rect,
                 ));
             }
-            if members.len() == 1 && !legitimate_short(im, &rows, i, roles, &mut column_cache) {
+            if members.len() == 1
+                && !legitimate_short(im, &rows, i, roles, &independent_fixed, &mut column_cache)
+            {
                 issues.push(why(
                     "ownership",
                     "isolated cell has no warranted field boundary",
@@ -2275,6 +2295,7 @@ mod field_evidence_tests {
             &rows,
             0,
             &[],
+            &vec![true; rows.len()],
             &mut vec![None; rows.len()]
         ));
         im.rgba[2] = PEN;
@@ -2283,6 +2304,7 @@ mod field_evidence_tests {
             &rows,
             0,
             &[],
+            &vec![true; rows.len()],
             &mut vec![None; rows.len()]
         ));
         assert!(meaningful_single_context(&['【', '木', '】']));
@@ -2542,10 +2564,12 @@ mod pipeline_regressions {
                 (
                     x,
                     start + pitch * i,
-                    if mode == "all-short" && i == 5 {
-                        "城"
-                    } else {
-                        word
+                    match (mode, i) {
+                        ("all-short", 5) => "城",
+                        ("paragraph-seed", 5) => "森（海",
+                        ("paragraph-seed", 6) => "雪）",
+                        ("unclosed-seed", 5) => "確認）",
+                        _ => word,
                     },
                 )
             })
@@ -2553,7 +2577,7 @@ mod pipeline_regressions {
         if mode == "missing" {
             items.remove(3);
         }
-        let cat = inventory("森海鳥雲雪確認風花道星月城");
+        let cat = inventory("森海鳥雲雪確認風花道星月城（）");
         let base = photo(&cat, &items, 89, 145);
         let (w, h) = (base.width, base.height);
         let mut palette = base.palette.clone();
@@ -2702,6 +2726,37 @@ mod pipeline_regressions {
         }
     }
     #[test]
+    fn only_independent_closed_fixed_rows_can_witness_another_single_cell_owner() {
+        for mode in ["paragraph-seed", "unclosed-seed"] {
+            let (im, cat, _) = column_source(mode);
+            let fields = scan(&im, &cat);
+            let confirmed = fields
+                .iter()
+                .filter(|f| f.status == FieldStatus::Confirmed)
+                .map(|f| (f.text.as_str(), f.kind))
+                .collect::<Vec<_>>();
+            if mode == "paragraph-seed" {
+                // Both readable members belong to the existing, separately
+                // complete original paragraph; no distant short label can
+                // borrow either as an independent fixed seed.
+                assert_eq!(confirmed, vec![("森（海\n雪）", FieldKind::Paragraph)]);
+            } else {
+                assert!(confirmed.is_empty());
+                assert!(fields.iter().any(|f| f.text == "確認）"
+                    && f.status == FieldStatus::Pending
+                    && f.issues
+                        .iter()
+                        .any(|v| v.reason == "unclosed measured field")));
+            }
+            assert!(fields
+                .iter()
+                .filter(|f| f.text.chars().count() == 1)
+                .all(|f| f.kind == FieldKind::Fixed
+                    && f.status == FieldStatus::Pending
+                    && f.issues.iter().any(|i| i.stage == "ownership")));
+        }
+    }
+    #[test]
     fn duplicate_physical_baselines_cannot_carry_column_ownership() {
         let (im, cat, _) = column_source("intact");
         let hits = locator::locate(&im, &cat).unwrap();
@@ -2713,14 +2768,37 @@ mod pipeline_regressions {
         rows.sort_by_key(|p| (p.rect.top, p.rect.left));
         rows.insert(3, rows[3].clone());
         let mut cache = vec![None; rows.len()];
-        assert!(!super::continuous_column(&im, &rows, 0, &[], &mut cache));
-        assert!(!super::continuous_column(&im, &rows, 3, &[], &mut cache));
-        assert!(!super::continuous_column(&im, &rows, 4, &[], &mut cache));
+        let independent = vec![true; rows.len()];
+        assert!(!super::continuous_column(
+            &im,
+            &rows,
+            0,
+            &[],
+            &independent,
+            &mut cache
+        ));
+        assert!(!super::continuous_column(
+            &im,
+            &rows,
+            3,
+            &[],
+            &independent,
+            &mut cache
+        ));
+        assert!(!super::continuous_column(
+            &im,
+            &rows,
+            4,
+            &[],
+            &independent,
+            &mut cache
+        ));
         assert!(super::continuous_column(
             &im,
             &rows,
             rows.len() - 1,
             &[],
+            &independent,
             &mut cache
         ));
     }
