@@ -182,7 +182,9 @@ fn python_round_26_6(x: i64) -> i64 {
 
 /// Reproduce old getmask2(mode="1") anchored at the ascender, followed by
 /// placement into the fixed advance cell with the old one-pixel top offset.
-/// getlength() uses unhinted advance (default RAQM layout), not the MONO mask advance, and Python integer rounding.
+/// The actual accepted Windows Python environment was Pillow 10.4.0,
+/// FreeType 2.13.2 and BASIC (RAQM unavailable). Use that measured hinted
+/// advance before the separate monochrome rendering pass.
 fn freetype_cell(face: &Face, height: usize, ch: char) -> Result<Option<Vec<u16>>> {
     if face.get_char_index(ch as usize).is_none() {
         // Do not index the font's .notdef rectangle as a real source character.
@@ -190,18 +192,7 @@ fn freetype_cell(face: &Face, height: usize, ch: char) -> Result<Option<Vec<u16>
     }
     face.load_char(ch as usize, LoadFlag::DEFAULT)
         .map_err(|e| anyhow!("font advance: {e:?}"))?;
-    // The modern Pillow default is RAQM/HarfBuzz. For a single printable
-    // codepoint without shaping context its advance is the unhinted 26.6
-    // advance; BASIC instead uses the grid-hinted slot advance. A raw
-    // FreeType bitmap-only strike can lack a linear outline metric, in
-    // which case the actual bitmap advance is the only valid measurement.
-    let default_slot = face.glyph();
-    let linear = default_slot.linear_hori_advance() as i64;
-    let advance_26_6 = if linear > 0 {
-        (linear + 512) >> 10 // FreeType 16.16 to HarfBuzz's 26.6 grid.
-    } else {
-        default_slot.metrics().horiAdvance as i64
-    };
+    let advance_26_6 = face.glyph().metrics().horiAdvance as i64;
     let advance = python_round_26_6(advance_26_6);
     if !(1..=32).contains(&advance) {
         return Ok(None);
@@ -337,7 +328,7 @@ fn read_windows_faces(cells: &mut Vec<GlyphCell>, sources: &mut Vec<FontSource>)
     };
     let library = Library::init().map_err(|e| anyhow!("initialize FreeType: {e:?}"))?;
     let provider = format!(
-        "FreeType {} (Pillow/RAQM source single-cell mode)",
+        "FreeType {} (legacy Pillow BASIC source single-cell mode)",
         freetype_version(&library)
     );
     let chars = chars_cp932();
@@ -1109,7 +1100,7 @@ import json, sys, unicodedata, PIL
 from PIL import ImageFont, features
 path, idx, size = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 chars = json.load(sys.stdin)
-font = ImageFont.truetype(path, size, index=idx)
+font = ImageFont.truetype(path, size, index=idx, layout_engine=ImageFont.Layout.BASIC)
 allowed = '+＋－×÷≠=＝<>＜＞≦≧~～%％○☆★→↓↑←●◎△□■◆∞♪'
 repertoire = {}
 for code in list(range(32, 256)) + list(range(0x8100, 0xfd00)):
