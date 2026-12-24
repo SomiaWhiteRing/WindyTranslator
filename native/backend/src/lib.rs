@@ -15,6 +15,7 @@ mod picture_upgrade;
 pub mod project;
 mod raster;
 mod recognition;
+pub(crate) mod picture_migration;
 pub mod scripts;
 mod settings;
 pub mod storage;
