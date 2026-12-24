@@ -3,7 +3,7 @@
 //! No old layout, placement/decision caches, script output, or backup writes
 //! belong to this read-only stage.
 use super::{
-    decode,
+    decode, layout,
     project::{self, FrameRead, ProjectInputs},
     roles,
     types::DecodedBitmap,
@@ -43,6 +43,10 @@ pub(crate) struct FreshProject {
     /// Later formal proof/writer must recheck the raw source fingerprint.
     pub source_paths: IndexMap<String, PathBuf>,
     pub diagnostics: Vec<Value>,
+    /// Original f788 measurement and final fresh picture categories. Neither
+    /// field is loaded from a previously saved layout.
+    pub measured: IndexMap<String, String>,
+    pub picture_types: IndexMap<String, String>,
 }
 struct PendingSource<P> {
     name: String,
@@ -402,6 +406,21 @@ where
             }
         }
         record_regions(&mut out, name, regions, scale);
+        // f788 scan_file immediately measures the fresh successful fields
+        // (normal, no old edited-layout decision). The same dictionaries
+        // remain the authoritative new result; the original bitmap is in
+        // memory and has not been reconstructed from a translation.
+        let fresh = out
+            .regions
+            .get_mut(name)
+            .context("fresh recorded regions missing")?;
+        layout::verify_file_spaces(fresh, &image, None)?;
+        let measured = if fresh.len() == 1 && c == 0 {
+            layout::single_picture_type(&image, &fresh[0], scale)?
+        } else {
+            "complex"
+        };
+        out.measured.insert(name.clone(), measured.into());
         out.inventory.insert(name.clone(), info);
     }
     // Old scan() finishes only pending background proofs, never reruns
@@ -477,6 +496,7 @@ where
                 .get_mut(&name)
                 .context("missing fresh picture inventory")?;
             remove_candidates(info);
+            out.measured.shift_remove(&name);
             if retained.is_empty() {
                 info["issue"] = "runtime".into();
             } else {
@@ -489,6 +509,27 @@ where
         }
         out.regions.retain(|_, rows| !rows.is_empty());
     }
+    // f788 write() performs fresh family classification, text-space
+    // verification and center layout after the pending and keyboard stages.
+    // Pending successes intentionally have no early measured entry. The
+    // original implementation would reopen its immediate original backup;
+    // this read-only equivalent validates path+raw fingerprint for *every*
+    // actual deferred layout load before using it.
+    let paths = &out.source_paths;
+    let inventory = &out.inventory;
+    out.picture_types = layout::finalize_catalog_layout(&mut out.regions, &out.measured, |name| {
+        let source = actual_source(inputs, name, originals)?;
+        ensure!(
+            paths.get(name) == Some(&source),
+            "original picture path changed during layout: {name}"
+        );
+        let raw = fs::read(&source)?;
+        ensure!(
+            inventory[name]["source"].as_str() == Some(crate::raster::fingerprint(&raw).as_str()),
+            "original picture pixels changed during layout: {name}"
+        );
+        decode::load_image(&raw)
+    })?;
     Ok(out)
 }
 
@@ -623,11 +664,11 @@ mod tests {
         let out=scan_project(&inputs,&originals,"932",true,false,||Ok(()),|image,sheet,pending|{
             assert!(!sheet&&pending);calls+=1;
             let index=image.indices.as_ref().unwrap().data.iter().position(|&v|v!=0).unwrap();
-            if index==11{return Ok(FreshRecognition{scale:1,regions:vec![json!({"text":"確定","x":1,"y":1,"width":2,"height":2,"advances":[[2]]})],review:vec![],pending:Some(index)});}
+            if index==11{return Ok(FreshRecognition{scale:1,regions:vec![json!({"text":"確定","x":1,"y":1,"width":2,"height":2,"advances":[[2]],"kind":"banner","limits":[1,1,3,3],"placement":{"align":"left","bounds":[1,1,3,3]}})],review:vec![],pending:Some(index)});}
             Ok(FreshRecognition::<usize>{scale:1,regions:vec![],review:vec![json!({"text":"読","box":[1,1,2,2]})],pending:Some(index)})
         },|_:&usize|0usize,|pending|{assert_eq!(pending,vec![&9,&10]);Some(99usize)},|original,index,paper|{
             assert_eq!(*paper,99);assert_eq!(original.indices.as_ref().unwrap().data.iter().position(|&v|v!=0),Some(*index));
-            finished+=1;Ok(Some(json!({"text":"復原","x":1,"y":1,"width":2,"height":2,"advances":[[2]]})))
+            finished+=1;Ok(Some(json!({"text":"復原","x":1,"y":1,"width":2,"height":2,"advances":[[2]],"kind":"banner","limits":[1,1,3,3],"placement":{"align":"left","bounds":[1,1,3,3]}})))
         }).unwrap();
         assert_eq!(calls, 3);
         assert_eq!(finished, 2);
@@ -728,7 +769,7 @@ mod tests {
                 Ok(FreshRecognition {
                     scale: 1,
                     regions: vec![
-                        json!({"text":"字","x":8,"y":9,"width":8,"height":12,"advances":[[8]]}),
+                        json!({"text":"字","x":8,"y":9,"width":8,"height":12,"advances":[[8]],"kind":"banner","limits":[8,9,16,21],"placement":{"align":"left","bounds":[8,9,16,21]}}),
                     ],
                     review: vec![],
                     pending: None,
@@ -836,7 +877,7 @@ mod tests {
                 || Ok(()),
                 |image, _, _| {
                     assert_eq!(image.rgba.width, 16);
-                    let rows=(0..48).map(|i|json!({"text":"字","x":1,"y":i*8+1,"width":4,"height":4,"advances":[[4]]})).collect();
+                    let rows=(0..48).map(|i|json!({"text":"字","x":1,"y":i*8+1,"width":4,"height":4,"advances":[[4]],"kind":"banner","limits":[1,i*8+1,5,i*8+5],"placement":{"align":"left","bounds":[1,i*8+1,5,i*8+5]}})).collect();
                     if mutate {
                         let mut changed = raw.clone();
                         changed[0] = 1;
@@ -867,6 +908,32 @@ mod tests {
         assert!(verify_originals(d.path(), &names).is_err());
         fs::write(d.path().join("a.png"), b"original bytes").unwrap();
         verify_originals(d.path(), &names).unwrap();
+    }
+    #[test]
+    fn fresh_project_calls_original_layout_measurement_before_final_categories() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let game = d.path().join("game");
+        let pics = game.join("Picture");
+        fs::create_dir_all(&pics).unwrap();
+        let mut raw = vec![0; 20 * 8];
+        raw[4 * 20 + 7] = 1;
+        fs::write(pics.join("fresh.png"), indexed(20, 8, &raw)).unwrap();
+        let inputs = ProjectInputs::discover(&game, IndexMap::new(), BTreeMap::new()).unwrap();
+        let out=scan_project::<(),(),()>(&inputs,&d.path().join("originals"),"932",true,false,||Ok(()),
+            |im,_,_|{
+                assert_eq!(im.indices.as_ref().unwrap()[(4,7)],1);
+                let mut enc=flate2::write::ZlibEncoder::new(Vec::new(),flate2::Compression::default());enc.write_all(&[0;16*8])?;
+                let background=enc.finish()?.iter().map(|b|format!("{b:02x}")).collect::<String>();
+                Ok(FreshRecognition{scale:1,regions:vec![json!({"text":"字","x":4,"y":0,"width":8,"height":8,"kind":"fixed","advances":[[8]],"background":background,"limits":[4,0,12,8],"placement":{"align":"left","bounds":[4,0,12,8]}})],review:vec![],pending:None})
+            },|_|(),|_|None,|_,_,_|Ok(None)).unwrap();
+        assert_eq!(
+            out.regions["fresh.png"][0]["text_space"],
+            json!([4, 0, 20, 8])
+        );
+        assert_eq!(out.measured["fresh.png"], "banner");
+        assert_eq!(out.picture_types["fresh.png"], "banner");
+        assert!(!d.path().join("originals").exists());
     }
     #[test]
     fn trace_context_reports_actual_whole_sheet_and_diagnostic_read_domains() {
