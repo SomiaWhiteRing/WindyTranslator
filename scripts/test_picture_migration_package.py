@@ -18,6 +18,7 @@ without claiming the PE executable ran. Font/Pillow parity is a separate CI test
 from __future__ import annotations
 
 import argparse
+import configparser
 from collections import deque
 import hashlib
 import json
@@ -33,6 +34,9 @@ import threading
 import time
 import zipfile
 import zlib
+
+
+FIXTURE_TITLE = "画像認識検証"
 
 
 class SmokeError(RuntimeError):
@@ -313,7 +317,7 @@ def generate_game(game, font):
     ]))
     (game/"RPG_RT.ldb").write_bytes(common_events(events))
     (game/"RPG_RT.lmt").write_bytes(lcf_blob(b"LcfMapTree")+bytes(4))
-    (game/"RPG_RT.ini").write_bytes(b"[RPG_RT]\r\nGameTitle=Generated pictures package fixture\r\n")
+    (game/"RPG_RT.ini").write_bytes(f"[RPG_RT]\r\nGameTitle={FIXTURE_TITLE}\r\n".encode("cp932"))
     return {"ordinary.png":"項目選択","framesheet.png":{1:"通常攻撃",2:"項目選択"},"runtime":names,"rail":"rail.png"}
 
 
@@ -532,6 +536,8 @@ def validate_scan(game,work,before,fixture,selected_frame,receipt):
         require(record.get("source")==source_fingerprint((game/"Picture"/(n+".png")).read_bytes()),"runtime source fingerprint mismatch")
     require(records["rail.png"].get("source"),"rail negative not included in scan inventory")
     require(image_hashes(game)==before,"export changed original source pictures")
+    native_title=(game/"StringScripts_Origin"/"title.txt").read_text(encoding="utf-8-sig").splitlines()
+    require(len(native_title)>=2 and native_title[1]==FIXTURE_TITLE,"actual source CP932 fixture title was not decoded exactly")
     receipt["scan"]={"source_images":len(before),"fields":[{"id":k,"file":v["file"],"text":v["text"],"xyxy":bounds(v),"frame":v.get("frame")}
         for k,v in sorted(targets.items())],"runtime_protected":len(fixture["runtime"]),"rail_exported":False,
         "layout_sha256":sha(layout_path.read_bytes()),"blocks_sha256":sha(blocks_path.read_bytes()),"source_images_unchanged":True}
@@ -561,10 +567,26 @@ def verify_owners(game,work,targets):
     for pid,(file,key) in owners.items():
         native=(game/"StringScripts_Origin"/file).read_text(encoding="utf-8-sig")
         require(any(line.endswith(" "+pid) and line.startswith("#PictureText# ") for line in native.splitlines()),"actual origin script lacks owner block")
+    profile=verify_encoding_profile(work,"932")
+    require(not profile.get("picture_catalog_pending"),"create_json did not clear picture catalog pending")
+    return owners
+
+
+def verify_encoding_profile(work,expected):
     settings=read_json(work/"project.json")
     gs=settings.get("game_paths",{})
-    require(len(gs)==1 and not next(iter(gs.values())).get("picture_catalog_pending"),"create_json did not clear picture catalog pending")
-    return owners
+    require(len(gs)==1,"expected exactly one actual synthetic project profile")
+    profile=next(iter(gs.values()))
+    require(profile.get("source_encoding")==expected,f"actual source encoding state did not become {expected}: {profile.get('source_encoding')}")
+    return profile
+
+
+def verify_utf8_output(game,work):
+    verify_encoding_profile(work,"65001")
+    ini=configparser.ConfigParser(interpolation=None)
+    ini.read_string((game/"RPG_RT.ini").read_text(encoding="utf-8-sig"))
+    require(ini.get("EasyRPG","Encoding",fallback=None)=="65001","UTF-8 encoding declaration was not updated")
+    require(ini.get("RPG_RT","GameTitle",fallback=None)==FIXTURE_TITLE,"actual CP932 title did not survive conversion to UTF-8")
 
 
 def check_actual_import(game,work,backend,targets,owners,inventory_path,before,receipt):
@@ -579,6 +601,7 @@ def check_actual_import(game,work,backend,targets,owners,inventory_path,before,r
     write_json(path,values)
     backend.request("action",name="release_json")
     backend.request("action",name="import")
+    verify_utf8_output(game,work)
     changed={}
     import_records={image_name(k):v for k,v in read_json(inventory_path).items()}
     for pid,row in targets.items():
@@ -600,15 +623,17 @@ def check_actual_import(game,work,backend,targets,owners,inventory_path,before,r
     after=image_hashes(game)
     require(all(after[n]==h for n,h in before.items() if n not in changed),"actual import modified another picture")
     backend.request("action",name="import")
+    verify_utf8_output(game,work)
     require(image_hashes(game)==after,"repeat import changed picture bytes")
     # Restore through normal release/import flow with no translated fields,
     # not by replacing target files from this test harness.
     write_json(path,{})
     backend.request("action",name="release_json")
     backend.request("action",name="import")
+    verify_utf8_output(game,work)
     require(image_hashes(game)==before,"normal release/import did not restore original source SHA")
     receipt["import"]={"ran":True,"changed_pixels":changed,"outside_allowed":0,"other_images_unchanged":True,
-        "repeat_import_bytes_equal":True,"restored_all_source_sha256":True}
+        "repeat_import_bytes_equal":True,"restored_all_source_sha256":True,"source_encoding_after":"65001","cp932_title_preserved_in_utf8":True}
 
 
 def run(args,root,receipt):
@@ -652,7 +677,7 @@ def run(args,root,receipt):
         backend.request("action",name="create_json")
         owners=verify_owners(game,work,targets)
         require(image_hashes(game)==before,"create_json changed source pictures")
-        receipt["owner"]={"fields":len(owners),"actual_unique":True,"catalog_pending_cleared":True}
+        receipt["owner"]={"fields":len(owners),"actual_unique":True,"catalog_pending_cleared":True,"source_encoding_before":"932"}
         if args.scan_only:
             receipt["import"]={"ran":False,"reason":"explicit --scan-only; not a full package writeback pass"}
             receipt["complete_package_acceptance"]=False
@@ -748,8 +773,13 @@ def self_test(root,font_archive,receipt):
     n,_=read_ber(bank,0)
     require(title==b"LcfDataBase" and tag==0x19 and n==5 and raw[at:]==b"\0","synthetic LCF database self-test")
     require((game/"RPG_RT.lmt").read_bytes()==lcf_blob(b"LcfMapTree")+bytes(4),"synthetic map tree")
+    raw_ini=(game/"RPG_RT.ini").read_bytes()
+    require(FIXTURE_TITLE in raw_ini.decode("cp932"),"fixture CP932 title missing")
+    try:raw_ini.decode("utf-8")
+    except UnicodeDecodeError:pass
+    else:raise SmokeError("fixture source title must exercise distinct CP932 decoding, not ASCII/UTF-8")
     receipt.update({"self_test_only":True,"png_sources":51,"runtime_cells":48,"native_lcf_event_groups":5,
-        "fixture_texts":fixture["framesheet.png"],"manifest_stage_directory_zip_tamper":True,"actual_executable_ran":False})
+        "fixture_texts":fixture["framesheet.png"],"manifest_stage_directory_zip_tamper":True,"cp932_non_ascii_title":True,"actual_executable_ran":False})
 
 
 def main():
