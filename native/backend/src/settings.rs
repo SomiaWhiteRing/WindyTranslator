@@ -109,16 +109,17 @@ impl Session {
         let code = self.encoding().to_owned();
         let mut source = self.cfg["pro_mode_settings"]["export_source_encoding"].clone();
         if !has_source && existing {
-            if let Ok(enc) = engine::detect_encoding(p, &self.modules) {
-                source = enc.into();
-            } else {
-                let choices: Vec<_> = CODES[1..]
-                    .iter()
-                    .map(|(k, n)| format!("{n} - {k}"))
-                    .collect();
-                self.out.push(json!({"event":"options","kind":"list","title":"确认当前游戏的数据编码","prompt":format!("已有工程尚未记录此路径，请选择这份游戏当前的数据编码。\n{}",p.game.display()),"choices":choices,"selected":-1,"confirm":"使用此编码"}));
-                self.choice = "source".into();
-                return Ok(());
+            match engine::detect_encoding(p, &self.modules) {
+                Ok(enc) => source = enc.into(),
+                Err(err) => {
+                    let choices: Vec<_> = CODES[1..]
+                        .iter()
+                        .map(|(k, n)| format!("{n} - {k}"))
+                        .collect();
+                    self.out.push(json!({"event":"options","kind":"list","title":"确认当前游戏的数据编码","prompt":format!("已有工程尚未记录此路径，请选择这份游戏当前的数据编码。\n{}\n{err}",p.game.display()),"choices":choices,"selected":-1,"confirm":"使用此编码"}));
+                    self.choice = "source".into();
+                    return Ok(());
+                }
             }
         }
         if !has_source || !has_mode {
