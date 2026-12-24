@@ -11,6 +11,7 @@ use std::{
     io::{Read, Write},
 };
 
+mod local;
 type Fonts = HashMap<(usize, usize), HashMap<Vec<u16>, char>>;
 fn insert(table: &mut Fonts, height: usize, ch: char, cols: Vec<u16>) {
     if cols.len() < 3
@@ -156,6 +157,46 @@ fn dominant(data: &[u8]) -> u8 {
 }
 pub fn region(img: &Raster, name: &str, area: [i32; 4], text: &str) -> Result<Value> {
     let [l, t, r, b] = area;
+    if img.direct_color() {
+        ensure!(b - t > 0 && b - t <= 16, "请选择单行文字");
+        let (pixels, palette) = img.local_colors(area)?;
+        let width = (r - l) as usize;
+        let height = (b - t) as usize;
+        ensure!(
+            palette.len() == 2 && palette.iter().all(|v| v.to_le_bytes()[3] == 255),
+            "真彩手工框须有不透明的单色底和单色字"
+        );
+        let bg = dominant(&pixels);
+        ensure!(
+            (0..width).all(|i| pixels[i] == bg)
+                || (0..width).all(|i| pixels[(height - 1) * width + i] == bg),
+            "真彩手工框须保留可验证的空白边"
+        );
+        let fg = 1 - bg;
+        let mut ink = vec![0; 2 * width];
+        for (i, &v) in pixels.iter().enumerate() {
+            if v != bg {
+                ink[i / 8] |= 128 >> (i % 8);
+            }
+        }
+        let count = text.chars().count();
+        ensure!(
+            count > 0 && count <= width && !text.contains(['\n', '\r', '\0']),
+            "请核对选区文字"
+        );
+        let advances: Vec<_> = (0..count)
+            .map(|i| (i + 1) * width / count - i * width / count)
+            .collect();
+        return Ok(
+            json!({"file":name,"x":l,"y":t,"width":width,"height":height,"scale":1,
+                "font_size":height,"kind":"fixed","text":text,"advances":[advances],"ink":packed(&ink)?,
+                "ink_palette":packed(&pixels.iter().filter(|v|**v!=bg).copied().collect::<Vec<_>>())?,
+                "background":packed(&vec![bg;16*width])?,"source_background":packed(&vec![bg;width*height])?,
+                "source_ink_rows":vec![fg;height],"shadow":null,"atlas":null,"styles":{},
+                "limits":area,"placement":{"align":"left","bounds":area},"exact_local":true,"manual_solid":true,"local_colors":palette
+            }),
+        );
+    }
     let w = img.image.width() as usize;
     let h = img.image.height() as usize;
     ensure!(
@@ -202,81 +243,108 @@ pub fn recognize(img: &Raster, name: &str, modules: &Path) -> Result<Vec<Value>>
     scan(img, name, &fonts(modules)?)
 }
 fn scan(img: &Raster, name: &str, fonts: &Fonts) -> Result<Vec<Value>> {
+    scan_with_local(img, name, fonts, true)
+}
+fn scan_with_local(
+    img: &Raster,
+    name: &str,
+    fonts: &Fonts,
+    allow_local: bool,
+) -> Result<Vec<Value>> {
     let w = img.image.width() as usize;
     let h = img.image.height() as usize;
-    if w < 8 || h < 8 || img.indices.len() != w * h {
+    if w < 8 || h < 8 {
         return Ok(vec![]);
     }
     let mut hits = vec![];
-    for size in [12usize, 10, 8] {
-        if size > h {
-            continue;
-        }
-        let mut widths: Vec<_> = fonts
-            .iter()
-            .filter(|((height, _), _)| *height == size)
-            .map(|((_, w), f)| (*w, f))
-            .collect();
-        widths.sort_by_key(|(w, _)| std::cmp::Reverse(*w));
-        let mut cols = vec![0u16; w];
-        let mut bgs = vec![0u8; w];
-        for y in 0..=h - size {
-            for x in 0..w {
-                let mut col = [0u8; 16];
-                for j in 0..size {
-                    col[j] = img.indices[(y + j) * w + x];
-                }
-                let mut majority = 0i32;
-                let mut common = 0;
-                for c in &col[..size] {
-                    if majority == 0 {
-                        common = *c
-                    }
-                    majority += if common == *c { 1 } else { -1 };
-                }
-                bgs[x] = common;
+    if img.original_indexed() && img.indices.len() == w * h {
+        for size in [12usize, 10, 8] {
+            if size > h {
+                continue;
             }
-            let bg = dominant(&bgs);
-            for (x, mask) in cols.iter_mut().enumerate() {
-                *mask = 0;
-                for j in 0..size {
-                    if img.indices[(y + j) * w + x] != bg {
-                        *mask |= 1 << j;
+            let mut widths: Vec<_> = fonts
+                .iter()
+                .filter(|((height, _), _)| *height == size)
+                .map(|((_, w), f)| (*w, f))
+                .collect();
+            widths.sort_by_key(|(w, _)| std::cmp::Reverse(*w));
+            let mut cols = vec![0u16; w];
+            let mut bgs = vec![0u8; w];
+            for y in 0..=h - size {
+                for x in 0..w {
+                    let mut col = [0u8; 16];
+                    for j in 0..size {
+                        col[j] = img.indices[(y + j) * w + x];
+                    }
+                    let mut majority = 0i32;
+                    let mut common = 0;
+                    for c in &col[..size] {
+                        if majority == 0 {
+                            common = *c
+                        }
+                        majority += if common == *c { 1 } else { -1 };
+                    }
+                    bgs[x] = common;
+                }
+                let bg = dominant(&bgs);
+                for (x, mask) in cols.iter_mut().enumerate() {
+                    *mask = 0;
+                    for j in 0..size {
+                        if img.indices[(y + j) * w + x] != bg {
+                            *mask |= 1 << j;
+                        }
                     }
                 }
-            }
-            let mut x = 0;
-            while x < w {
-                let start = x;
-                let mut line = String::new();
-                while let Some((width, c)) = widths.iter().find_map(|(width, font)| {
-                    let c = *font.get(cols.get(x..x + width)?)?;
-                    (c != '\0').then_some((*width, c))
-                }) {
-                    x += width;
-                    line.push(c);
-                }
-                if line.chars().count() >= 2
-                    && line
-                        .chars()
-                        .any(|c| matches!(c,'ぁ'..='ヿ'|'一'..='鿿'|'ｦ'..='ﾟ'))
-                {
-                    let area = [start as i32, y as i32, x as i32, (y + size) as i32];
-                    if !hits.iter().any(|(b, _): &([i32; 4], String)| {
-                        b[0] < area[2] && area[0] < b[2] && b[1] < area[3] && area[1] < b[3]
+                let mut x = 0;
+                while x < w {
+                    let start = x;
+                    let mut line = String::new();
+                    while let Some((width, c)) = widths.iter().find_map(|(width, font)| {
+                        let c = *font.get(cols.get(x..x + width)?)?;
+                        (c != '\0').then_some((*width, c))
                     }) {
-                        hits.push((area, line));
+                        x += width;
+                        line.push(c);
                     }
-                } else {
-                    x = start + 1;
+                    if local::valid_japanese(&line)
+                        && !cols[start.saturating_sub(3)..start].iter().any(|m| *m != 0)
+                        && !cols[x..(x + 3).min(w)].iter().any(|m| *m != 0)
+                    {
+                        let area = [start as i32, y as i32, x as i32, (y + size) as i32];
+                        let source: Vec<_> = (y..y + size)
+                            .flat_map(|j| img.indices[j * w + start..j * w + x].iter().copied())
+                            .collect();
+                        if dominant(&source) != bg || source.iter().any(|v| !img.opaque_index(*v)) {
+                            continue;
+                        }
+                        if !hits.iter().any(|(b, _): &([i32; 4], String)| {
+                            b[0] < area[2] && area[0] < b[2] && b[1] < area[3] && area[1] < b[3]
+                        }) {
+                            hits.push((area, line));
+                        }
+                    } else {
+                        x = start + 1;
+                    }
                 }
             }
         }
     }
     hits.sort_by_key(|r| (r.0[1], r.0[0]));
-    hits.into_iter()
-        .map(|(b, t)| region(img, name, b, &t))
-        .collect()
+    let mut rows = if allow_local {
+        local::scan(img, name, fonts, &hits)?
+    } else {
+        vec![]
+    };
+    for (b, t) in hits {
+        if !rows
+            .iter()
+            .any(|r| r["limits"] == json!(b) && r["text"] == t)
+        {
+            rows.push(region(img, name, b, &t)?);
+        }
+    }
+    rows.sort_by_key(|r| (raster::num(&r["y"]), raster::num(&r["x"])));
+    Ok(rows)
 }
 fn collect(root: &Path, dir: &Path, entries: &mut BTreeMap<String, PathBuf>) -> Result<()> {
     if !dir.is_dir() {
@@ -360,6 +428,35 @@ pub fn prepare(p: &Paths, modules: &Path, folder: &Path, out: &Events) -> Result
     }
     let mut templates = None;
     let names = entries.into_iter().collect::<Vec<_>>();
+    let mut stems = HashMap::<String, usize>::new();
+    let stem = |name: &str| {
+        name.rsplit_once('.')
+            .map(|r| r.0)
+            .unwrap_or(name)
+            .to_lowercase()
+    };
+    for (name, _) in &names {
+        *stems.entry(stem(name)).or_default() += 1;
+    }
+    let frames_file = folder
+        .parent()
+        .context("图片导出路径无效")?
+        .join("frames.json");
+    let frames = object(&frames_file).ok().filter(|_| frames_file.is_file());
+    let framed = |name: &str| -> bool {
+        let Some(f) = &frames else {
+            return true;
+        };
+        let full = name.to_lowercase();
+        let base = stem(name);
+        map(f).any(|(key, uses)| {
+            let key = key.to_lowercase();
+            (key == full || key == base)
+                && list(uses)
+                    .iter()
+                    .any(|u| raster::num(&u["Item1"]) != 0 || raster::num(&u["Item2"]) != 0)
+        })
+    };
     for (i, batch) in names.chunks(64).enumerate() {
         out.running()?;
         out.status(&format!("正在识别图片文字… {}/{}", i * 64, names.len()));
@@ -377,7 +474,9 @@ pub fn prepare(p: &Paths, modules: &Path, folder: &Path, out: &Events) -> Result
                 let Ok(img) = Raster::read(path) else {
                     return Ok(Some((json!({"source":id,"issue":"decode"}), vec![])));
                 };
-                let rows = scan(&img, name, templates.as_ref().unwrap())?;
+                let allow_local =
+                    stems.get(&stem(name)).copied().unwrap_or(0) <= 1 && !framed(name);
+                let rows = scan_with_local(&img, name, templates.as_ref().unwrap(), allow_local)?;
                 let target = child(&p.pictures.join("original"), name)?;
                 if !target.exists() {
                     atomic(&target, |w| {
