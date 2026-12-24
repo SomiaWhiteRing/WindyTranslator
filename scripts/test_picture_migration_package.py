@@ -311,7 +311,7 @@ def original_native_rgba_sha(image):
     return sha(struct.pack("<QQ",w,h)+rgba)
 
 
-def generate_game(game, font, source_code="932", ordinary_stem="ordinary"):
+def generate_game(game, font, source_code="932", ordinary_stem="ordinary", manual=False):
     codec = "cp932" if source_code=="932" else "gbk"
     title = FIXTURE_TITLE if source_code=="932" else "图像识别验证"
     ordinary_file=ordinary_stem+".png"
@@ -338,15 +338,20 @@ def generate_game(game, font, source_code="932", ordinary_stem="ordinary"):
     # Four real repeated program-event banks establish runtime source role
     # evidence independently of the ordinary label and the rail ornament.
     events = [(i+1, "Generated runtime fixture", [show_picture(n,slot=i+1,runtime=True,codec=codec) for n in names]) for i in range(4)]
-    events.append((5,"Generated ordinary and frame fixture",[
-        show_picture(ordinary_stem,1,codec=codec),
-        show_picture("framesheet",2,grid=(2,1,0,1),codec=codec),
-        show_picture("rail",3,codec=codec),
-    ]))
+    ordinary_commands=[show_picture(ordinary_stem,1,codec=codec),
+        show_picture("framesheet",2,grid=(2,1,0,1),codec=codec),show_picture("rail",3,codec=codec)]
+    if manual:
+        # A real old f788 single-glyph *pending* source, not invented owner
+        # metadata. The independently run old selection proved the complete
+        # original 8x8 source cell only after explicit box selection.
+        for i,name in enumerate(("manual", "manual_protected"),4):
+            raw=bytearray(48*32);font.paint(raw,48,32,8,8,"腕");(picture/(name+".png")).write_bytes(png8(48,32,raw))
+            ordinary_commands.append(show_picture(name,i,codec=codec))
+    events.append((5,"Generated ordinary and frame fixture",ordinary_commands))
     (game/"RPG_RT.ldb").write_bytes(common_events(events,codec))
     (game/"RPG_RT.lmt").write_bytes(lcf_blob(b"LcfMapTree")+bytes(4))
     (game/"RPG_RT.ini").write_bytes(f"[RPG_RT]\r\nGameTitle={title}\r\n".encode(codec))
-    return {ordinary_file:"項目選択","ordinary_file":ordinary_file,"title":title,"source_code":source_code,"framesheet.png":{1:"通常攻撃",2:"項目選択"},"runtime":names,"rail":"rail.png"}
+    return {ordinary_file:"項目選択","ordinary_file":ordinary_file,"title":title,"source_code":source_code,"framesheet.png":{1:"通常攻撃",2:"項目選択"},"runtime":names,"rail":"rail.png","manual":manual}
 
 
 def child_environment():
@@ -614,6 +619,11 @@ def validate_scan(game,work,before,fixture,selected_frame,receipt):
         require(record.get("issue")=="runtime",f"old actual runtime role was not proved {n}: {record}")
         require(record.get("source")==source_fingerprint((game/"Picture"/(n+".png")).read_bytes()),"runtime source fingerprint mismatch")
     require(records["rail.png"].get("source") and not records["rail.png"].get("candidates"),"rail negative not included or false candidate")
+    if fixture.get("manual"):
+        for name in ("manual.png","manual_protected.png"):
+            rec=records[name];review=rec.get("candidates",[])
+            require(rec.get("source")==source_fingerprint((game/"Picture"/name).read_bytes()) and not rec.get("issue") and len(review)==1 and review[0].get("text")=="腕" and review[0].get("box")==[8,8,15,16],"old natural manual fixture must be single actual original pending, not auto-exported")
+            require(not any(v["file"]==name for v in assets.values()),"unapproved manual pending was auto-exported")
     require(image_hashes(game)==before,"export changed original source pictures")
     native_title=(game/"StringScripts_Origin"/"title.txt").read_text(encoding="utf-8-sig").splitlines()
     require(len(native_title)>=2 and native_title[1]==fixture["title"],"actual source legacy title was not decoded exactly")
@@ -674,7 +684,7 @@ def verify_encoding_output(game,work,target,fixture):
 def translation_values(work,targets,owners,fixture):
     source=read_json(work/"untranslated"/"translation.json");values={}
     for pid,row in targets.items():
-        n=image_name(row["file"]);translation="菜单" if n==fixture["ordinary_file"] else ("攻击" if row["text"].endswith("通常攻撃") else "选择")
+        n=image_name(row["file"]);translation="手" if n=="manual.png" else ("菜单" if n==fixture["ordinary_file"] else ("攻击" if row["text"].endswith("通常攻撃") else "选择"))
         file,key=owners[pid];meta=source[file][key]
         require(meta["picture_id"]==pid and meta["text_to_translate"]==row["text"] and not meta.get("picture_ref"),"result source owner is not exact actual original")
         # Mirror an actual translation result's original identity, not a
@@ -811,6 +821,67 @@ def check_negative_imports(game,work,backend,targets,owners,before,fixture,value
     backend.request("action",name="import")
     require(image_hashes(game)==before,"normal restore after negative control did not retain originals")
 
+def check_manual_selection(game,work,backend,original_targets,inventory_path,before,fixture,receipt):
+    """Real stdio review UI selection, not an injected region or hand-built owner."""
+    scripts=game/"StringScripts"/"PictureText";layout_path=scripts/"layout.json";origin=game/"StringScripts_Origin";name="manual.png"
+    require(fixture.get("manual"),"manual source fixture missing")
+    initial=read_json(layout_path);require(not any(r["file"]==name for r in initial["assets"].values()),"manual positive was already auto-exported")
+    backend.request("pictures",result=True)
+    try:
+        backend.request("picture",action="choose",name=name)
+        backend.request("picture",action="source_box",box=[4,4,20,20])
+        events=backend.request("picture",action="add")
+        review=[e for e in events if e.get("event")=="photo_review" and e.get("name")==name]
+        require(review and review[-1].get("dirty") and review[-1].get("text")=="腕", "actual original selection did not produce complete old one-glyph reading")
+        require(any(b[:4]==[8,8,16,16] and b[-1]==0 for b in review[-1].get("boxes",[])),"actual source selection physical glyph box differs")
+        backend.request("picture",action="save")
+        selected=read_json(layout_path);new={pid:r for pid,r in selected["assets"].items() if pid not in initial["assets"]}
+        require(len(new)==1 and all(selected["assets"].get(k)==v for k,v in initial["assets"].items()),"manual source selection replaced an unrelated original field")
+        pid,row=next(iter(new.items()));proof=selected["source_proofs"][pid]
+        require(row["file"]==name and row.get("manual_explicit") is True and row["text"]==r"\C[#181818]腕" and bounds(row)==(8,8,16,16),"saved real source selection differs from the original f788 explicit field")
+        verify_actual_source_proof(row,proof,(game/"Picture"/name).read_bytes())
+        require(re.fullmatch(r"[0-9a-f]{64}",selected["manual_action_receipts"].get(name,"")),"manual source selection lacks actual replay receipt")
+        replay=read_json(inventory_path.parent/"manual_actions_v3.json")[name]
+        require(replay["source"]==source_fingerprint((game/"Picture"/name).read_bytes()) and re.fullmatch(r"[0-9a-f]{64}",replay["base_read_sha256"]) and len(replay["actions"])==1 and replay["actions"][0]["op"]=="add" and replay["actions"][0]["box_px"]==[4,4,20,20],"saved manual source action is not the actual UI box replay")
+        require(image_hashes(game)==before,"saving manual selection modified original pictures")
+        # UI protection must actually forbid a later new field on those very
+        # same physically observed source pixels, not just paint a rectangle.
+        protected_name="manual_protected.png"
+        backend.request("picture",action="choose",name=protected_name)
+        backend.request("picture",action="source_box",box=[4,4,20,20])
+        backend.request("picture",action="protect")
+        backend.request("picture",action="save")
+        protected_layout=sha(layout_path.read_bytes())
+        backend.request("picture",action="choose",name=protected_name)
+        backend.request("picture",action="source_box",box=[4,4,20,20])
+        backend.request("picture",expect_ok=False,action="add")
+        require(sha(layout_path.read_bytes())==protected_layout and image_hashes(game)==before,"manual add consumed a genuinely user-protected region")
+        # Blank selection has no actual font proof; a programmatically owned
+        # glyph also cannot be turned into writable static text.
+        backend.request("picture",action="choose",name=name)
+        backend.request("picture",action="source_box",box=[24,4,40,20])
+        backend.request("picture",expect_ok=False,action="add")
+        backend.request("picture",action="review",page=2)
+        backend.request("picture",action="choose",name="runtime0.png")
+        backend.request("picture",action="source_box",box=[0,0,12,12])
+        backend.request("picture",expect_ok=False,action="add")
+        require(sha(layout_path.read_bytes())==protected_layout and image_hashes(game)==before,"unproved manual selection changed actual original source or persisted field")
+    finally:
+        backend.request("picture",action="close")
+    final=read_json(layout_path)
+    require(final["assets"].get(pid)==row,"manual positive not preserved after independent negative tests")
+    all_targets=dict(original_targets);all_targets[pid]=row
+    owner_set=verify_owners(game,work,all_targets,"65001")
+    file,key=owner_set[pid]
+    require(not file.replace("\\","/").startswith("PictureText/Manual/"),"manual picture has actual LCF ShowPicture reference; owner was invented as standalone instead of actual Rewriter event")
+    backend.request("action",name="create_json")
+    require(verify_owners(game,work,all_targets,"65001")==owner_set,"actual create_json changed the manually referenced real owner")
+    require(image_hashes(game)==before,"actual manual owner creation modified source pixels")
+    manual_receipt={};check_actual_import(game,work,backend,{pid:row},{pid:owner_set[pid]},inventory_path,before,fixture,manual_receipt,"65001")
+    require(image_hashes(game)==before,"normal actual manual translation clear/import did not restore original")
+    receipt["manual_selection"]={"fixture_raw_auto_pending":True,"actual_ui_box":[4,4,20,20],"old_proven_box":[8,8,16,16],"exact_raw_text":row["text"],"id":pid,"actual_rewriter_owner":file,"saved_source_action_replay":True,"protected_box_rejected":True,"blank_box_rejected":True,"runtime_glyph_box_rejected":True,"preview_repeat_import_restore":manual_receipt["import"]}
+
+
 def run_case(args,root,receipt,source_code="932",mode="utf8",ordinary_stem="ordinary",negative=True):
     root.mkdir(parents=True,exist_ok=True)
     package=Package(args.package,args.expect_commit,args.allow_local_build)
@@ -829,7 +900,7 @@ def run_case(args,root,receipt,source_code="932",mode="utf8",ordinary_stem="ordi
     write_json(app/"app_config.json",ini)
     game=root/"GeneratedRMFixture"
     font=Misaki(app/"_internal/modules/PictureFonts/misaki-gothic.zip")
-    fixture=generate_game(game,font,source_code,ordinary_stem)
+    fixture=generate_game(game,font,source_code,ordinary_stem,manual=(negative and not args.scan_only))
     before=image_hashes(game)
     data_before={n:sha((game/n).read_bytes()) for n in ("RPG_RT.ldb","RPG_RT.lmt","RPG_RT.ini")}
     receipt["stage"]="direct_frame_reference"
@@ -878,6 +949,8 @@ def run_case(args,root,receipt,source_code="932",mode="utf8",ordinary_stem="ordi
             if negative:
                 receipt["stage"]="independent_old_layout_hidden_paper_owner_negative"
                 check_negative_imports(game,work,backend,targets,owners,before,fixture,values,receipt)
+                receipt["stage"]="actual_manual_source_selection_and_protected_negative"
+                check_manual_selection(game,work,backend,targets,inventory_path,before,fixture,receipt)
             receipt["complete_package_acceptance"]=True
         require((game/"StringScripts"/"PictureText"/"layout.json").is_file(),"layout disappeared after actual workflow")
     except BaseException:
@@ -992,11 +1065,17 @@ def self_test(root,font_archive,receipt):
         require((g/"Picture/画面.png").is_file() and len(image_hashes(g))==51,"real non-ASCII synthetic source missing")
         require("画面".encode(codec) in (g/"RPG_RT.ldb").read_bytes(),"actual raw LCF source filename encoding missing")
         require(case["title"] in (g/"RPG_RT.ini").read_bytes().decode(codec),"actual legacy source title encoding differs")
+    m=root/"manual53";case=generate_game(m,font,manual=True)
+    require(case["manual"] and len(image_hashes(m))==53,"actual synthetic manual sources missing")
+    for n in ("manual","manual_protected"):
+        data=decode_png8((m/"Picture"/(n+".png")).read_bytes())
+        require(data[:2]==(48,32) and any(data[-1][y*48+x]==1 for y in range(8,16) for x in range(8,16)),"real single-glyph manual original missing")
+        require(n.encode("ascii") in (m/"RPG_RT.ldb").read_bytes(),"manual source lacks actual ShowPicture LCF reference")
     # Independent decoder sanity: known RGBA pixels and valid filtered PNG.
     pixels=bytes([20,30,40,255,90,80,70,255]);preview=b"\x89PNG\r\n\x1a\n"+png_chunk(b"IHDR",struct.pack(">IIBBBBB",2,1,8,6,0,0,0))+png_chunk(b"IDAT",zlib.compress(b"\0"+pixels))+png_chunk(b"IEND",b"")
     require(preview_rgba_sha(preview)==sha(struct.pack("<QQ",2,1)+pixels),"independent actual preview PNG decode self-test")
     receipt.update({"self_test_only":True,"png_sources":51,"runtime_cells":48,"native_lcf_event_groups":5,
-        "fixture_texts":fixture["framesheet.png"],"manifest_stage_directory_zip_tamper":True,"cp932_non_ascii_title":True,"cp936_and_cp932_actual_nonascii_resource_generators":True,"preview_rgba_decoder":True,"actual_executable_ran":False})
+        "fixture_texts":fixture["framesheet.png"],"manifest_stage_directory_zip_tamper":True,"cp932_non_ascii_title":True,"cp936_and_cp932_actual_nonascii_resource_generators":True,"preview_rgba_decoder":True,"manual_source_generator_count":2,"manual_sources_with_real_lcf_reference":True,"actual_executable_ran":False})
 
 
 def main():
