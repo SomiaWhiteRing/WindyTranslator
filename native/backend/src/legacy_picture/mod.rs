@@ -5,3 +5,5 @@
 //! reading pipeline is reproduced. It does not read the old saved layout.
 pub(crate) mod bitmap;
 pub(crate) mod types;
+
+pub(crate) mod background;
