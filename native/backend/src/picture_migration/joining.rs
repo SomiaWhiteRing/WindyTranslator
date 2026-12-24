@@ -1796,6 +1796,190 @@ fn repeated_art(im: &ScanImage, mut ls: Vec<Line>, cat: &super::glyph::GlyphCata
     }
     out
 }
+/// A whole-height source may place a separate non-font illustration in
+/// its leading glyph-sized tile. Its own colours and cast need not be the
+/// printed caption's colours and cast. Do not infer this from a left gap
+/// alone: the visible source tile must rule out a damaged/styled font cell.
+fn framed_prefix_art(
+    im: &ScanImage,
+    p: &super::types::ProvedLine,
+    cat: &super::glyph::GlyphCatalog,
+    bg: super::types::PixelColor,
+    x: usize,
+) -> Option<super::types::RoleEvidence> {
+    use super::types::{PixelMask, RoleEvidence, RoleKind};
+    let n = usize::from(p.line.size);
+    if !(6..=16).contains(&n)
+        || p.line.top != 0
+        || im.height != n
+        || p.rect.top != 0
+        || p.rect.bottom != n
+        || x < n + 2
+        || x > n + n / 2
+        || bg.rgba[3] != 255
+        || (n..x).any(|u| (0..n).any(|v| im.pixel(u, v) != Some(bg)))
+    {
+        return None;
+    }
+    let caption_colors: std::collections::HashSet<_> = p
+        .layers
+        .iter()
+        .flat_map(|layer| layer.colors.iter().map(|c| c.rgba))
+        .collect();
+    let slot = Rect::new(0, 0, n, n);
+    let mut actual = PixelMask::zeros(slot).ok()?;
+    let mut cols = vec![0u16; n];
+    let mut hues = BTreeSet::new();
+    for v in 0..n {
+        for u in 0..n {
+            let c = im.pixel(u, v)?;
+            if c != bg {
+                actual.bits[v * n + u] = 1;
+                cols[u] |= 1 << v;
+                if c.rgba[3] == 255 && !caption_colors.contains(&c.rgba) && c.rgba != bg.rgba {
+                    hues.insert(c.rgba);
+                }
+            }
+        }
+    }
+    // Multiple visible colours actually independent of the measured
+    // caption are required. Palette aliases (or transparent hidden RGB)
+    // cannot alone establish the illustrated slot as a visual object.
+    if hues.len() < 2 || actual.count() < n || cols.iter().filter(|&&c| c != 0).count() < n / 3 {
+        return None;
+    }
+    if possible_prefix_glyph(im, cat, &cols, n) {
+        return None;
+    }
+    Some(RoleEvidence{kind:RoleKind::Decoration,rect:Some(slot),mask:Some(actual),
+        detail:"independent complete source illustration slot; whole original paper gutter; no compatible font/cast".into()})
+}
+
+/// Reject an apparent illustration if its visible marks still admit a
+/// legal font, including a partial cell and its own colour-independent
+/// cast/outline. The check is a veto only; it never invents missing ink.
+fn possible_prefix_glyph(
+    im: &ScanImage,
+    cat: &super::glyph::GlyphCatalog,
+    cols: &[u16],
+    n: usize,
+) -> bool {
+    let Some(shapes) = cat.shapes.get(&(n as u8)) else {
+        return true;
+    };
+    let full = if n == 16 { u16::MAX } else { (1u16 << n) - 1 };
+    // Per-colour physical columns avoid revisiting original pixels for
+    // every catalog shape. Palette aliases of one visible hue share a
+    // mask, but the final protection still retains native indices.
+    let mut hue_planes: BTreeMap<[u8; 4], [u16; 16]> = BTreeMap::new();
+    for (x, &bits) in cols.iter().enumerate() {
+        for y in 0..n {
+            if bits & (1 << y) != 0 {
+                let Some(c) = im.pixel(x, y) else { return true };
+                hue_planes.entry(c.rgba).or_insert([0; 16])[x] |= 1 << y;
+            }
+        }
+    }
+    let compatible = |outside: &[u16], expanded: &[u16], cast: &[u16], exterior: &[&[u16; 16]]| {
+        // A plain cast or outline has a single actual source colour. A
+        // second shell colour is credible only when its extra pixels all
+        // lie along the actual translated/cast direction.
+        outside.iter().zip(expanded).all(|(&o, &e)| o & !e == 0)
+            && (exterior.len() <= 1
+                || exterior.iter().any(|colors| {
+                    outside
+                        .iter()
+                        .zip(colors.iter())
+                        .zip(cast)
+                        .all(|((&o, &c), &s)| o & c & !s == 0)
+                }))
+    };
+    for s in shapes {
+        if s.area == 0 || s.columns.is_empty() || s.columns.len() > n + 1 {
+            continue;
+        }
+        // A whole original tile may contain a narrower, horizontally
+        // shifted proportional character, including an edge-clipped one.
+        // A source paper gutter is not a proof that this first character
+        // was decoration. Try all placements inside the original tile,
+        // not just the dominant face or a preferred spelling.
+        for left in -1i32..n as i32 {
+            let mut m = [0u16; 16];
+            for (i, &c) in s.columns.iter().enumerate() {
+                let x = left + i as i32;
+                if x >= 0 && x < n as i32 {
+                    m[x as usize] = c & full;
+                }
+            }
+            let area = m[..n].iter().map(|v| v.count_ones()).sum::<u32>();
+            if area == 0 {
+                continue;
+            }
+            let observed = cols
+                .iter()
+                .zip(&m)
+                .map(|(o, v)| (o & v).count_ones())
+                .sum::<u32>();
+            if observed * 2 < area || observed == 0 {
+                continue;
+            }
+            let mut outside = [0u16; 16];
+            for x in 0..n {
+                outside[x] = cols[x] & !m[x]
+            }
+            if outside[..n].iter().all(|&v| v == 0) {
+                return true;
+            }
+            let exterior = hue_planes
+                .values()
+                .filter(|plane| {
+                    outside[..n]
+                        .iter()
+                        .zip(plane.iter())
+                        .any(|(&o, &c)| o & c != 0)
+                })
+                .take(3)
+                .collect::<Vec<_>>();
+            if exterior.len() > 2 {
+                continue;
+            }
+            let mut cast = [0u16; 16];
+            for x in 1..n {
+                cast[x] = (m[x - 1] << 1) & full;
+            }
+            if compatible(&outside[..n], &cast[..n], &cast[..n], &exterior) {
+                return true;
+            }
+            // Independently protect a potentially outlined glyph as well.
+            // Its own actual shell may be one or two pixels wide; all other
+            // colours must fit the same real geometric shell/cast, not just
+            // the bounding rectangle or a percentage-of-ink heuristic.
+            let mut dil = m;
+            for _ in 0..2 {
+                let old = dil;
+                for x in 0..n {
+                    let here = old[x]
+                        | if x > 0 { old[x - 1] } else { 0 }
+                        | if x + 1 < n { old[x + 1] } else { 0 };
+                    dil[x] = (here | (here << 1) | (here >> 1)) & full;
+                }
+                let mut shifted = [0u16; 16];
+                for x in 1..n {
+                    shifted[x] = (dil[x - 1] << 1) & full;
+                }
+                let mut expanded = dil;
+                for x in 0..n {
+                    expanded[x] |= shifted[x];
+                }
+                if compatible(&outside[..n], &expanded[..n], &shifted[..n], &exterior) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// A close neighbour is *not* automatically part of this caption: retain
 /// only the actual pixels of an independently identifiable graphic, never
 /// clear the rectangle between it and the text. A partial ordinary glyph
@@ -1821,6 +2005,14 @@ pub(crate) fn edge_guards(
             return None;
         }
         let source_pen = p.layers.iter().find(|l| l.kind == LayerKind::Primary)?;
+        let y = usize::try_from(p.line.top).ok()?;
+        let n = usize::from(p.line.size);
+        let x = usize::try_from(p.line.letters.first()?.origin())
+            .ok()?
+            .min(p.rect.left);
+        if let Some(v) = framed_prefix_art(im, p, cat, bg, x) {
+            return Some(v);
+        }
         let shade = if let Some(l) = p.layers.iter().find(|l| l.kind == LayerKind::Shadow) {
             let val = *l.colors.first()?;
             if !l.colors.iter().all(|c| *c == val) {
@@ -1830,11 +2022,6 @@ pub(crate) fn edge_guards(
         } else {
             None
         };
-        let y = usize::try_from(p.line.top).ok()?;
-        let n = usize::from(p.line.size);
-        let x = usize::try_from(p.line.letters.first()?.origin())
-            .ok()?
-            .min(p.rect.left);
         if x < n || y + n > im.height || n < 5 {
             return None;
         }
@@ -2849,6 +3036,173 @@ mod initial_tests {
             ch,
             height: 12,
             columns: cols,
+        }
+    }
+    #[test]
+    fn a_full_height_original_illustration_has_its_own_color_and_cast() {
+        use super::super::{fields, paper};
+        let glyphs = "道標確認装備変更木"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| test_cell(c, i + 2))
+            .collect::<Vec<_>>();
+        let cat = GlyphCatalog::from_cells(glyphs.clone(), vec![]);
+        let (w, h) = (80usize, 12usize);
+        for (id, text) in [(0, "道標確認"), (1, "装備変更")] {
+            for kind in 0..7 {
+                let mut primary = vec![false; w * h];
+                for (i, c) in text.chars().enumerate() {
+                    let g = glyphs.iter().find(|g| g.ch == c).unwrap();
+                    for (x, &bits) in g.columns.iter().enumerate() {
+                        for y in 0..h {
+                            if bits & (1 << y) != 0 {
+                                primary[y * w + 14 + 12 * i + x] = true;
+                            }
+                        }
+                    }
+                }
+                let mut ix = vec![0u8; w * h];
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = y * w + x;
+                        ix[i] = if primary[i] {
+                            1
+                        } else if x > 0 && y > 0 && primary[i - w - 1] {
+                            2
+                        } else {
+                            0
+                        };
+                    }
+                }
+                let mut art = vec![0u8; w * h];
+                // 0: independent shadowless picture touching left image edge;
+                // 1: same picture with its own cast; 2: true font/colour;
+                // 3: damaged multicolour font; 4: damaged same-ink font;
+                // 5: real artwork but it crosses the original paper gutter;
+                // 6: plain text without a preceding object.
+                if (2..=4).contains(&kind) {
+                    let g = glyphs.iter().find(|g| g.ch == '木').unwrap();
+                    let mut removed = false;
+                    for (x, &bits) in g.columns.iter().enumerate() {
+                        for y in 0..h {
+                            if bits & (1 << y) == 0 {
+                                continue;
+                            }
+                            if kind >= 3 && y > 2 && x > 2 && !removed {
+                                removed = true;
+                                continue;
+                            }
+                            art[y * w + x] = if kind == 4 {
+                                1
+                            } else {
+                                3 + ((x + 2 * y) % 3) as u8
+                            };
+                        }
+                    }
+                } else if kind != 6 {
+                    for y in 1usize..10 {
+                        for x in 0usize..10 {
+                            if if id == 0 {
+                                x.abs_diff(4) + y.abs_diff(5) <= 6
+                            } else {
+                                (x <= 7 && (2..=8).contains(&y))
+                                    || (x <= 2)
+                                    || (x == 8 && (4..=6).contains(&y))
+                            } {
+                                art[y * w + x] = 3 + ((x * 3 + y + id) % 3) as u8;
+                            }
+                        }
+                    }
+                    art[5 * w] = 3;
+                    art[6 * w] = 4;
+                    if kind == 5 {
+                        for x in 11..15 {
+                            art[5 * w + x] = 4;
+                        }
+                    }
+                }
+                if matches!(kind, 1..=5) {
+                    for y in (1..h).rev() {
+                        for x in (1..w).rev() {
+                            let i = y * w + x;
+                            if art[i] == 0 && art[i - w - 1] != 0 {
+                                art[i] = 2;
+                            }
+                        }
+                    }
+                }
+                for (dst, &src) in ix.iter_mut().zip(&art) {
+                    if src != 0 {
+                        *dst = src
+                    }
+                }
+                let pal = vec![
+                    [24, 35, 40, 255],
+                    [230, 222, 200, 255],
+                    [63, 68, 61, 255],
+                    [170, 52, 101, 255],
+                    [38, 158, 199, 255],
+                    [192, 178, 62, 255],
+                ];
+                let im = ScanImage::new(
+                    w,
+                    h,
+                    ix.iter().map(|&i| pal[i as usize]).collect(),
+                    Some(ix.clone()),
+                    pal,
+                    true,
+                    FrameTransform {
+                        origin_x: 0,
+                        origin_y: 0,
+                        scale: 1,
+                    },
+                )
+                .unwrap();
+                let hit = locator::locate(&im, &cat).unwrap();
+                let lines = join(&im, &hit, &cat).unwrap();
+                let ps = lines
+                    .iter()
+                    .map(|line| {
+                        let mut proof = paper::prove_line(
+                            &im,
+                            line,
+                            &SystemTables::default(),
+                            "generated original strip",
+                        );
+                        let guards = edge_guards(&im, &proof, &cat);
+                        if matches!(kind, 0 | 1) && proof.line.text() == text {
+                            assert_eq!(guards.len(), 1, "{id} {kind}");
+                            assert_eq!(guards[0].kind, RoleKind::Decoration);
+                            let m = guards[0].mask.as_ref().unwrap();
+                            for y in 0..h {
+                                for x in 0..w {
+                                    assert_eq!(
+                                        m.get(x, y),
+                                        art[y * w + x] != 0,
+                                        "{id} {kind} {x} {y}"
+                                    );
+                                }
+                            }
+                        }
+                        proof.protected.extend(guards);
+                        proof
+                    })
+                    .collect();
+                let fs = fields::fields(&im, ps, &[]).unwrap();
+                let full = fs
+                    .iter()
+                    .find(|f| f.status == FieldStatus::Confirmed && f.text == text);
+                if matches!(kind, 0 | 1 | 6) {
+                    let full = full.unwrap_or_else(|| panic!("missing {id} {kind}: {:?}", fs));
+                    assert_eq!(full.rect.left, 14);
+                    assert!(full.lines.iter().all(|p| p.ink.rect.left >= 14));
+                } else {
+                    assert!(
+                        full.is_none(),
+                        "a neighbouring font or unclosed gutter cannot be discarded: {id} {kind}"
+                    );
+                }
+            }
         }
     }
     #[test]
