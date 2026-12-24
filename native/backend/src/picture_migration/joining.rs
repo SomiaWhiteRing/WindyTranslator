@@ -685,12 +685,526 @@ fn stepped(lines: Vec<Line>) -> Vec<Line> {
     }
     out
 }
+/// Identify an independently bounded *graphic*, not an arbitrary missing
+/// source glyph. In a bracketed exact cell require exposed solid paper on
+/// all four sides and a dense symmetric silhouette with independent colours.
+fn enclosed_art(
+    im: &ScanImage,
+    a: &Letter,
+    b: &Letter,
+    top: i32,
+    size: u8,
+    cat: &super::glyph::GlyphCatalog,
+) -> Option<Letter> {
+    if !matches!((a.ch()?, b.ch()?), ('(', ')') | ('（', '）'))
+        || a.unresolved
+        || b.unresolved
+        || top < 0
+    {
+        return None;
+    }
+    let l = usize::try_from(a.end()).ok()?;
+    let r = usize::try_from(b.origin()).ok()?;
+    let h = usize::from(size);
+    let y = top as usize;
+    if r <= l || r - l != h || h < 8 || r > im.width || y + h > im.height {
+        return None;
+    }
+    let bg = index_or_rgba(im, l, y);
+    if !(l..r).all(|x| index_or_rgba(im, x, y) == bg && index_or_rgba(im, x, y + h - 1) == bg)
+        || !(y..y + h)
+            .all(|yy| index_or_rgba(im, l, yy) == bg && index_or_rgba(im, r - 1, yy) == bg)
+    {
+        return None;
+    }
+    let pen = a.hit.left..a.hit.right;
+    let mut glyph_ink = BTreeSet::new();
+    for x in pen.chain(b.hit.left..b.hit.right) {
+        for yy in y..y + h {
+            if glyph_ink_at(&a.hit, x, yy) || glyph_ink_at(&b.hit, x, yy) {
+                glyph_ink.insert(index_or_rgba(im, x, yy));
+            }
+        }
+    }
+    let mut colors = BTreeSet::new();
+    let mut cols = vec![0u16; h];
+    for dx in 0..h {
+        for dy in 0..h {
+            let c = index_or_rgba(im, l + dx, y + dy);
+            if c != bg {
+                colors.insert(c);
+                cols[dx] |= 1 << dy;
+            }
+        }
+    }
+    if colors.len() < 2 || !colors.iter().any(|c| !glyph_ink.contains(c)) {
+        return None;
+    }
+    let start = cols.iter().position(|v| *v != 0)?;
+    let end = cols.iter().rposition(|v| *v != 0)? + 1;
+    let tight = &cols[start..end];
+    let area = cols.iter().map(|x| x.count_ones() as usize).sum::<usize>();
+    let union = tight.iter().fold(0u16, |u, c| u | *c);
+    let used_rows = 16 - union.leading_zeros() - union.trailing_zeros();
+    if tight.len() < 3
+        || used_rows < 3
+        || 2 * area < tight.len() * used_rows as usize
+        || !tight.iter().eq(tight.iter().rev())
+        || !cat.exact_shapes(size, tight).is_empty()
+        || cat.measured_cell(size, tight, size).is_some()
+    {
+        return None;
+    }
+    let v = GlyphVariant {
+        face: a.variant.as_ref()?.face,
+        ch: super::fields::INLINE,
+        bearing: 0,
+        advance: h as i16,
+        bold: false,
+        cropped_bottom: vec![],
+        missing_column: 0,
+        kind: VariantKind::Exact,
+    };
+    let hit = GlyphHit {
+        top,
+        baseline: top,
+        line_size: size,
+        left: l,
+        right: r,
+        shape: Arc::new(GlyphShape {
+            height: size,
+            columns: cols,
+            area,
+            anchor: false,
+            clipped: false,
+            variants: vec![v.clone()],
+        }),
+        planes: vec![],
+    };
+    Some(Letter {
+        hit,
+        variant: Some(v),
+        dy: 0,
+        unresolved: false,
+    })
+}
+/// Tiny marks cannot start searches. Recover them only from a gap bounded by
+/// established source glyphs, with the same observed pen, real baseline and an
+/// exact catalog mask (or the old measured-cell imprint with witnessed width).
+fn gap_marks(im: &ScanImage, mut line: Line, catalog: &super::glyph::GlyphCatalog) -> Line {
+    if line.top < 0 || line.top + i32::from(line.size) > im.height as i32 {
+        return line;
+    }
+    let top = line.top as usize;
+    let sz = usize::from(line.size);
+    let real: Vec<_> = line
+        .letters
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.hit.shape.area != 0)
+        .map(|(i, _)| i)
+        .collect();
+    for pair in real.windows(2).rev() {
+        let (i, j) = (pair[0], pair[1]);
+        let (a, b) = (&line.letters[i], &line.letters[j]);
+        if let Some(art) = enclosed_art(im, a, b, line.top, line.size, catalog) {
+            let r = art.hit.rect();
+            line.letters.splice(i + 1..j, [art]);
+            line.unread.retain(|q| !r.contains_rect(*q));
+            continue;
+        }
+        let (x, end) = (a.hit.right, b.hit.left);
+        if x >= end || end - x > sz + 2 || a.hit.top != line.top || b.hit.top != line.top {
+            continue;
+        }
+        let (Some(av), Some(bv)) = (&a.variant, &b.variant) else {
+            continue;
+        };
+        if av.face != bv.face || a.unresolved || b.unresolved {
+            continue;
+        }
+        let pen = |h: &GlyphHit| -> BTreeSet<u64> {
+            (0..sz)
+                .flat_map(|dy| {
+                    (h.left..h.right)
+                        .filter(move |&xx| glyph_ink_at(h, xx, top + dy))
+                        .map(move |xx| index_or_rgba(im, xx, top + dy))
+                })
+                .collect()
+        };
+        let pa = pen(&a.hit);
+        let pb = pen(&b.hit);
+        let colors = pa.intersection(&pb).copied().collect::<BTreeSet<_>>();
+        if colors.is_empty() || colors.len() > 4 {
+            continue;
+        }
+        let cols = (x..end)
+            .map(|xx| {
+                (0..sz).fold(0u16, |m, dy| {
+                    m | (u16::from(colors.contains(&index_or_rgba(im, xx, top + dy))) << dy)
+                })
+            })
+            .collect::<Vec<_>>();
+        let Some(lo) = cols.iter().position(|&c| c != 0) else {
+            continue;
+        };
+        let hi = 1 + cols.iter().rposition(|&c| c != 0).unwrap();
+        let mask = &cols[lo..hi];
+        // A lost right and left rubbing column is their actual bitwise
+        // union, not an additional punctuation glyph.
+        if cols.len() == 1
+            && av.missing_column > 0
+            && bv.missing_column < 0
+            && i32::from(cols[0]) == (i32::from(av.missing_column) | -i32::from(bv.missing_column))
+        {
+            let a = &mut line.letters[i];
+            let sh = Arc::make_mut(&mut a.hit.shape);
+            sh.columns.push(cols[0]);
+            sh.area += cols[0].count_ones() as usize;
+            a.hit.right += 1;
+            continue;
+        }
+        let measured_width = b.origin() - a.end();
+        let has_anchors = a.hit.shape.anchor && b.hit.shape.anchor;
+        let exact = catalog.exact_shapes(line.size, mask);
+        let mut vars = exact
+            .iter()
+            .flat_map(|sh| sh.variants.iter())
+            .filter(|v| {
+                // Punctuation may be narrower than an ordinary space; other
+                // characters require a fully measured vacant cell between anchors.
+                let mark = "、。・､｡.，,・！!?？:：".contains(v.ch);
+                let left = x as i32 + lo as i32 - i32::from(v.bearing);
+                (v.face == av.face || mark)
+                    && (mark || has_anchors && measured_width >= i32::from(line.size) / 2)
+                    && (left - a.end()).abs() <= 1
+                    && (left + i32::from(v.advance) - b.origin()).abs() <= 1
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        vars.sort();
+        vars.dedup();
+        let mut kinds: BTreeSet<_> = vars.iter().map(|v| v.ch).collect();
+        if let Some(ch) = (vars.is_empty()
+            && has_anchors
+            && (measured_width == i32::from(line.size)
+                || measured_width == i32::from(line.size) / 2))
+            .then(|| catalog.measured_cell(line.size, mask, measured_width as u8))
+            .flatten()
+        {
+            vars.push(GlyphVariant {
+                face: av.face,
+                ch,
+                bearing: (x as i32 + lo as i32 - a.end()) as i16,
+                advance: measured_width as i16,
+                bold: av.bold,
+                cropped_bottom: Vec::new(),
+                missing_column: 0,
+                kind: VariantKind::Compressed,
+            });
+            kinds.insert(ch);
+        }
+        if vars.is_empty() {
+            continue;
+        }
+        let left = x + lo;
+        let right = x + hi;
+        let shape = Arc::new(GlyphShape {
+            height: line.size,
+            columns: mask.to_vec(),
+            variants: vars.clone(),
+            area: mask.iter().map(|c| c.count_ones() as usize).sum(),
+            anchor: false,
+            clipped: false,
+        });
+        let fill = Letter {
+            hit: GlyphHit {
+                top: line.top,
+                baseline: line.top,
+                line_size: line.size,
+                left,
+                right,
+                shape,
+                planes: vec![],
+            },
+            variant: Some(vars[0].clone()),
+            dy: 0,
+            unresolved: kinds.len() != 1,
+        };
+        if (i + 1..j).all(|k| line.letters[k].hit.shape.area == 0) {
+            line.letters.splice(i + 1..j, [fill]);
+            line.unread
+                .retain(|q| q.left < left || q.right > right || q.top < top || q.bottom > top + sz);
+        }
+    }
+    line
+}
+fn aligned_runs(im: &ScanImage, mut lines: Vec<Line>) -> Vec<Line> {
+    lines.sort_by_key(|l| (l.top, l.size, l.letters[0].hit.left));
+    let mut support = BTreeMap::<(u8, i32, i32), BTreeSet<i32>>::new();
+    for pair in lines.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if a.top == b.top && a.size == b.size {
+            support
+                .entry((a.size, a.letters[0].origin(), b.letters[0].origin()))
+                .or_default()
+                .insert(a.top);
+        }
+    }
+    let mut out: Vec<Line> = Vec::new();
+    'next: for line in lines {
+        if let Some(prev) = out.last_mut() {
+            if prev.top == line.top
+                && prev.size == line.size
+                && prev.column_end.is_none()
+                && line.column_start == 0
+            {
+                let a = prev.letters.last().unwrap();
+                let b = &line.letters[0];
+                let sz = i32::from(line.size);
+                let gap = b.origin() - a.end();
+                let support = support
+                    .get(&(line.size, prev.letters[0].origin(), b.origin()))
+                    .map_or(0, |s| s.len());
+                let t = prev.text() + &line.text();
+                let enclosed = (t.starts_with('「') && t.ends_with('」')
+                    || t.starts_with('『') && t.ends_with('』'))
+                    && t.chars().filter(|c| "「」『』".contains(*c)).count() == 2;
+                let prose = t.chars().any(|c| ('ぁ'..='ゖ').contains(&c))
+                    && !t.contains([
+                        ':', '：', '→', '←', '↑', '↓', '◆', '★', '※', '【', '】', '［', '］', '[',
+                        ']',
+                    ]);
+                let clear_side = a.ch().is_some_and(|c| !"。！？」』".contains(c)) || enclosed;
+                let quoted_icon = a
+                    .ch()
+                    .zip(b.ch())
+                    .is_some_and(|(c, d)| matches!((c, d), ('(', ')') | ('（', '）')));
+                if support < 2
+                    && gap > sz / 2
+                    && gap <= sz
+                    && a.variant
+                        .as_ref()
+                        .zip(b.variant.as_ref())
+                        .is_some_and(|(a, b)| a.face == b.face)
+                    && (prose || quoted_icon)
+                    && clear_side
+                    && !vertical_rail(
+                        im,
+                        a.hit.right,
+                        b.hit.left,
+                        line.top.max(0) as usize,
+                        (line.top + sz).max(0).min(im.height as i32) as usize,
+                    )
+                {
+                    let l = a.end().max(0) as usize;
+                    let r = b.origin().max(0) as usize;
+                    let y = line.top.max(0) as usize;
+                    let h = (line.top + sz).max(0).min(im.height as i32) as usize;
+                    let clean = l < r
+                        && r <= im.width
+                        && (y..h)
+                            .all(|yy| (l + 1..r).all(|xx| im.pixel(l, yy) == im.pixel(xx, yy)));
+                    let mut unread = line.unread.clone();
+                    if !clean {
+                        unread.push(Rect::new(l, y, r, h));
+                    }
+                    if let Some(v) = space(
+                        a.end(),
+                        gap,
+                        prev.top,
+                        prev.size,
+                        a.variant.as_ref().unwrap().face,
+                        if clean { '　' } else { super::fields::UNKNOWN },
+                    ) {
+                        prev.letters.push(v);
+                    }
+                    prev.letters.extend(line.letters);
+                    prev.unread.extend(unread);
+                    prev.column_end = line.column_end;
+                    continue 'next;
+                }
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+fn bracket(ch: char) -> Option<char> {
+    Some(match ch {
+        '[' => ']',
+        '［' => '］',
+        '【' => '】',
+        '「' => '」',
+        '『' => '』',
+        '(' => ')',
+        '（' => '）',
+        _ => return None,
+    })
+}
+fn closed_buttons(line: &Line) -> Option<Vec<Line>> {
+    let mut i = 0;
+    let mut parts = Vec::new();
+    let ls = &line.letters;
+    while i < ls.len() {
+        while i < ls.len() && ls[i].ch()?.is_whitespace() {
+            i += 1;
+        }
+        if i == ls.len() {
+            break;
+        }
+        let closing = bracket(ls[i].ch()?)?;
+        let j = ls
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .find(|(_, c)| c.ch() == Some(closing))
+            .map(|(j, _)| j)?;
+        if j <= i + 1
+            || ls[i + 1..j].iter().any(|c| {
+                c.ch()
+                    .is_none_or(|c| bracket(c).is_some() || "：:".contains(c))
+            })
+        {
+            return None;
+        }
+        parts.push((i, j + 1));
+        i = j + 1;
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    Some(
+        parts
+            .into_iter()
+            .map(|(a, b)| {
+                let mut l = line.clone();
+                l.letters = line.letters[a..b].to_vec();
+                let x = l.letters.first().unwrap().origin().max(0) as usize;
+                let r = l.letters.last().unwrap().end().max(0) as usize;
+                l.column_start = x;
+                l.column_end = Some(r);
+                l.unread.retain(|v| v.left < r && x < v.right);
+                l
+            })
+            .collect(),
+    )
+}
+fn fixed_strip(lines: Vec<Line>, im: &ScanImage) -> Vec<Line> {
+    let Some(base) = lines.first() else {
+        return lines;
+    };
+    let size = base.size;
+    let top = base.top;
+    if im.height > 2 * usize::from(size)
+        || im.width < 3 * im.height
+        || lines
+            .iter()
+            .any(|l| l.top != top || size != l.size || l.column_end.is_some())
+    {
+        return lines;
+    }
+    let mut all: Vec<_> = lines.iter().flat_map(|l| l.letters.iter()).collect();
+    all.sort_by_key(|l| l.hit.left);
+    let mut starts: BTreeMap<char, Vec<usize>> = BTreeMap::new();
+    for c in &all {
+        if let Some(open) = c.ch().filter(|c| bracket(*c).is_some()) {
+            starts.entry(open).or_default().push(c.hit.left);
+        }
+    }
+    let Some(markers) = starts
+        .values()
+        .max_by_key(|v| v.len())
+        .filter(|v| v.len() >= 3)
+    else {
+        return lines;
+    };
+    let step = markers[1] - markers[0];
+    if step <= usize::from(size) * 2
+        || im.width % step != 0
+        || markers[0] % step >= usize::from(size)
+        || markers.windows(2).any(|w| w[1] - w[0] != step)
+    {
+        return lines;
+    }
+    let mut cells = BTreeMap::<usize, Vec<Letter>>::new();
+    for c in all {
+        let slot = c.hit.left / step;
+        if c.hit.right > (slot + 1) * step {
+            return lines;
+        }
+        let group = cells.entry(slot).or_default();
+        if let Some(prev) = group.last() {
+            let gap = c.origin() - prev.end();
+            if gap > i32::from(size) * 2 {
+                return lines;
+            }
+            if gap > i32::from(size) / 2 && prev.ch() != Some('　') && c.ch() != Some('　') {
+                if let Some(v) = space(
+                    prev.end(),
+                    gap,
+                    top,
+                    size,
+                    c.variant.as_ref().map_or(0, |v| v.face),
+                    '　',
+                ) {
+                    group.push(v);
+                }
+            }
+        }
+        group.push(c.clone());
+    }
+    if cells.len() != markers.len() {
+        return lines;
+    }
+    cells
+        .into_iter()
+        .map(|(i, letters)| {
+            let l = i * step;
+            let r = l + step;
+            let unread = lines
+                .iter()
+                .flat_map(|line| line.unread.iter())
+                .filter(|q| l < q.right && q.left < r)
+                .copied()
+                .collect();
+            Line {
+                top,
+                size,
+                letters,
+                column_start: l,
+                column_end: Some(r),
+                strip: true,
+                unread,
+            }
+        })
+        .collect()
+}
+pub(super) fn numeric_run(line: &Line) -> bool {
+    let text = line.text();
+    let mut cs = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<Vec<_>>();
+    if cs.last().is_some_and(|c| !c.is_numeric()) {
+        cs.pop();
+    }
+    !cs.is_empty()
+        && cs
+            .iter()
+            .all(|c| c.is_numeric() || matches!(c, ',' | '.' | '，' | '．'))
+}
 /// Build ordered, still unproved line candidates inside exactly one ScanImage.
 /// T is currently only used by the bounded-gap repair pass; a generic
 /// argument lets a synthetic inventory exercise the same geometry path.
-pub(super) fn join<T>(im: &ScanImage, hits: &[GlyphHit], _catalog: &T) -> Result<Vec<Line>> {
+pub(super) fn join(
+    im: &ScanImage,
+    hits: &[GlyphHit],
+    catalog: &super::glyph::GlyphCatalog,
+) -> Result<Vec<Line>> {
     let rows = by_baseline(im, hits)?;
     let mut choices = Vec::new();
+    let mut values = Vec::new();
     for (&(top, size), row) in &rows {
         let intervals: Vec<_> = row
             .iter()
@@ -747,8 +1261,8 @@ pub(super) fn join<T>(im: &ScanImage, hits: &[GlyphHit], _catalog: &T) -> Result
             } else {
                 None
             };
-            if slice.iter().any(|(h, _)| strong_letter(h)) {
-                if let Some(line) = make_line(im, slice, top, size, begin, end) {
+            if let Some(line) = make_line(im, slice, top, size, begin, end) {
+                if slice.iter().any(|(h, _)| strong_letter(h)) {
                     let score = slice
                         .iter()
                         .map(|(h, _)| {
@@ -756,6 +1270,8 @@ pub(super) fn join<T>(im: &ScanImage, hits: &[GlyphHit], _catalog: &T) -> Result
                         })
                         .sum::<usize>();
                     choices.push((score, line));
+                } else if slice.len() >= 2 && numeric_run(&line) {
+                    values.push(line);
                 }
             }
             if !last {
@@ -784,7 +1300,42 @@ pub(super) fn join<T>(im: &ScanImage, hits: &[GlyphHit], _catalog: &T) -> Result
         selected.push(r);
         lines.push(line);
     }
-    let mut lines = stepped(lines);
+    // A weak standalone price never seeds a text search. Its repeated right
+    // edge and measured suffix identify a reserved value slot across rows.
+    let mut numeric_keys = BTreeMap::<(u8, usize, char), BTreeSet<i32>>::new();
+    for v in &values {
+        let last = v.letters.last().unwrap();
+        numeric_keys
+            .entry((v.size, last.hit.right, last.ch().unwrap_or(' ')))
+            .or_default()
+            .insert(v.top);
+    }
+    for mut v in values {
+        let last = v.letters.last().unwrap();
+        if numeric_keys[&(v.size, last.hit.right, last.ch().unwrap_or(' '))].len() >= 2
+            && lines.iter().any(|other| {
+                other.top == v.top && other.rect().unwrap().right <= v.letters[0].hit.left
+            })
+        {
+            let left = v.letters[0].origin().max(0) as usize;
+            for l in &mut lines {
+                if l.top == v.top && l.rect().unwrap().right <= left {
+                    l.column_end = Some(l.column_end.map_or(left, |x| x.min(left)));
+                }
+            }
+            v.column_start = left;
+            v.column_end = Some(last.end().max(0) as usize);
+            lines.push(v);
+        }
+    }
+    let joined = aligned_runs(im, stepped(lines))
+        .into_iter()
+        .map(|l| gap_marks(im, l, catalog))
+        .collect();
+    let mut lines: Vec<_> = fixed_strip(joined, im)
+        .into_iter()
+        .flat_map(|l| closed_buttons(&l).unwrap_or_else(|| vec![l]))
+        .collect();
     lines.sort_by_key(|l| (l.top, l.letters.first().map(|c| c.hit.left)));
     Ok(lines)
 }

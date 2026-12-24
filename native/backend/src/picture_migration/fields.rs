@@ -427,6 +427,14 @@ fn projected(p: &ProvedLine, x: usize, y: usize) -> Option<PixelColor> {
     match q.kind {
         PaperKind::Solid => q.pixels.first().copied(),
         PaperKind::RowGradient if (r.top..r.bottom).contains(&y) => base_at(p, r.left, y),
+        // height=0 means independent exact x-periods, one table per
+        // measured source scanline. Do not project it in the y dimension.
+        PaperKind::Periodic { width, height: 0 }
+            if width > 0 && r.width() >= width && (r.top..r.bottom).contains(&y) =>
+        {
+            let dx = (x % width + width - r.left % width) % width;
+            base_at(p, r.left + dx, y)
+        }
         PaperKind::Periodic { width, height }
             if width > 0 && height > 0 && r.width() >= width && r.height() >= height =>
         {
@@ -1093,7 +1101,30 @@ pub(super) fn fields(
         if !literal_complete(im, &rows, &members, &text) {
             issues.push(why("boundary", "unclosed measured field", rect));
         }
-        let kind = if members.len() > 1 {
+        let reserve = members.len() == 1 && {
+            let p = &rows[members[0]];
+            p.line.column_end.is_some()
+                && p.line.column_start > 0
+                && super::joining::numeric_run(&p.line)
+                && rows.iter().any(|s| {
+                    s.line.top != p.line.top
+                        && s.line.size == p.line.size
+                        && s.line.column_end.is_some()
+                        && s.rect.right.abs_diff(p.rect.right) <= 1
+                        && super::joining::numeric_run(&s.line)
+                })
+        };
+        if reserve {
+            blocked = true;
+            issues.push(why(
+                "ownership",
+                "reserved independently aligned numeric value",
+                rect,
+            ));
+        }
+        let kind = if reserve {
+            FieldKind::Price
+        } else if members.len() > 1 {
             proposed_kind
         } else if rows[members[0]].line.strip {
             FieldKind::Label
@@ -1216,6 +1247,7 @@ mod field_evidence_tests {
                 shared: vec![],
                 pixels: vec![color(PAPER); bits.len()],
                 exposed: PixelMask::new(r, bits.iter().map(|&x| 1 - x).collect()).unwrap(),
+                shared: vec![],
                 witnesses: vec![Witness {
                     asset: "self-generated".into(),
                     rect: r,
@@ -1311,5 +1343,136 @@ mod field_evidence_tests {
             fields(&im, vec![bad], &[]).unwrap()[0].status,
             FieldStatus::Pending
         );
+    }
+}
+
+#[cfg(test)]
+mod pipeline_regressions {
+    use super::super::{
+        glyph::{GlyphCatalog, GlyphCell},
+        joining, locator, paper,
+        types::*,
+    };
+    use std::{collections::BTreeSet, fs::File, io::Read, path::PathBuf};
+    /// Exercise the natural inventory → source glyphs → field proof, with
+    /// original bitmap face records from the repository's licensed archive.
+    /// The generated strings and pictures are not extracted game assets.
+    fn inventory(chars: &str) -> GlyphCatalog {
+        let path = std::env::var_os("WINDY_TEST_MODULES")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../modules"));
+        let zip = File::open(path.join("PictureFonts/misaki-gothic.zip")).unwrap();
+        let mut archive = zip::ZipArchive::new(zip).unwrap();
+        let wanted: BTreeSet<_> = chars.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut cells = Vec::new();
+        for year in ["2021", "2012"] {
+            let mut bytes = Vec::new();
+            archive
+                .by_name(&format!("{year}.columns"))
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert_eq!(bytes.len() % 13, 0);
+            for row in bytes.chunks_exact(13) {
+                let Some(ch) = char::from_u32(u32::from_le_bytes(row[..4].try_into().unwrap()))
+                else {
+                    continue;
+                };
+                let w = usize::from(row[4]);
+                if wanted.contains(&ch) && w > 0 {
+                    cells.push(GlyphCell {
+                        face: 0,
+                        ch,
+                        height: 8,
+                        columns: row[5..5 + w]
+                            .iter()
+                            .map(|b| u16::from(b.reverse_bits()))
+                            .collect(),
+                    });
+                }
+            }
+        }
+        assert!(wanted.iter().all(|ch| cells.iter().any(|c| c.ch == *ch)));
+        GlyphCatalog::from_cells(cells, vec![])
+    }
+    fn photo(cat: &GlyphCatalog, rows: &[(usize, usize, &str)], w: usize, h: usize) -> ScanImage {
+        let pal = vec![[13, 16, 18, 255], [241, 244, 236, 255], [223, 189, 80, 255]];
+        let mut ix = vec![0u8; w * h];
+        for &(mut x, y, text) in rows {
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    x += if ch.is_ascii() { 4 } else { 8 };
+                    continue;
+                }
+                let c = cat.cells.iter().find(|c| c.ch == ch).unwrap();
+                for (dx, &col) in c.columns.iter().enumerate() {
+                    for dy in 0..8 {
+                        if col & (1u16 << dy) != 0 {
+                            ix[(y + dy) * w + x + dx] = 1;
+                        }
+                    }
+                }
+                x += c.columns.len();
+            }
+        }
+        ScanImage::new(
+            w,
+            h,
+            ix.iter().map(|i| pal[usize::from(*i)]).collect(),
+            Some(ix),
+            pal,
+            true,
+            FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+        )
+        .unwrap()
+    }
+    fn scan(im: &ScanImage, cat: &GlyphCatalog) -> Vec<FieldProposal> {
+        let hits = locator::locate(im, cat).unwrap();
+        let lines = joining::join(im, &hits, cat).unwrap();
+        let rows = lines
+            .iter()
+            .map(|l| paper::prove_line(im, l, &SystemTables::default(), "synthetic"))
+            .collect();
+        super::fields(im, rows, &[]).unwrap()
+    }
+    #[test]
+    fn real_misaki_spacing_prices_and_independent_labels_scan_without_hand_supplied_lines() {
+        let text = "風の声　耳をすます乾いた草15G丸い石101G山の糸80G";
+        let cat = inventory(text);
+        let im = photo(&cat, &[(12, 2, "風の声　耳をすます")], 130, 18);
+        let f = scan(&im, &cat);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].status, FieldStatus::Confirmed);
+        assert_eq!(f[0].text, "風の声　耳をすます");
+        let im = photo(
+            &cat,
+            &[
+                (12, 2, "乾いた草"),
+                (116, 2, "15G"),
+                (12, 18, "丸い石"),
+                (112, 18, "101G"),
+                (12, 34, "山の糸"),
+                (116, 34, "80G"),
+            ],
+            160,
+            50,
+        );
+        let f = scan(&im, &cat);
+        let eligible = f
+            .iter()
+            .filter(|p| p.status == FieldStatus::Confirmed)
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(eligible, vec!["乾いた草", "丸い石", "山の糸"]);
+        let protected = f
+            .iter()
+            .filter(|p| p.status == FieldStatus::Protected && p.kind == FieldKind::Price)
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(protected, vec!["15G", "101G", "80G"]);
     }
 }
