@@ -10,6 +10,7 @@ pub(crate) mod pipeline;
 pub(crate) mod render;
 pub(crate) mod roles;
 pub(crate) mod source;
+mod spool;
 pub(crate) mod types;
 
 #[cfg(test)]

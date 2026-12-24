@@ -6,6 +6,7 @@ use super::{
     joining, locator, paper, render,
     roles::{self, FrameIndex, ProgramRoles, Resource, ResourceCatalog, RuntimeBanks},
     source::SourceRaster,
+    spool::AssetSpool,
     types::*,
 };
 use crate::{
@@ -15,7 +16,6 @@ use crate::{
     Events,
 };
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
@@ -570,35 +570,36 @@ pub(crate) fn validate_peer_observation(
     );
     Ok(())
 }
-pub(crate) fn blocks(layout: &Value) -> Value {
-    let mut files = BTreeMap::<String, Vec<(usize, usize, String)>>::new();
-    for (id, r) in map(&layout["assets"]) {
-        if r["recognition_schema"] != SCHEMA || r.get("evidence").is_none() {
-            continue;
-        }
-        let Some(text) = r["text"].as_str() else {
-            continue;
-        };
-        let suffix = if let Some(number) = r["frame"].as_u64() {
-            format!("|{}x{}|{}", r["grid"][0], r["grid"][1], number)
-        } else {
-            String::new()
-        };
-        let block = format!(
-            "#PictureText# {} {id}\n{text}\n##\n",
-            text.matches('\n').count() + 1
-        );
-        for alias in list(&r["resource_aliases"])
-            .iter()
-            .filter_map(Value::as_str)
-        {
-            files.entry(format!("{alias}{suffix}")).or_default().push((
-                r["y"].as_u64().unwrap_or(0) as usize,
-                r["x"].as_u64().unwrap_or(0) as usize,
-                block.clone(),
-            ));
-        }
+type BlockRows = BTreeMap<String, Vec<(usize, usize, String)>>;
+
+fn append_block(files: &mut BlockRows, id: &str, r: &Value) {
+    if r["recognition_schema"] != SCHEMA || r.get("evidence").is_none() {
+        return;
     }
+    let Some(text) = r["text"].as_str() else {
+        return;
+    };
+    let suffix = if let Some(number) = r["frame"].as_u64() {
+        format!("|{}x{}|{}", r["grid"][0], r["grid"][1], number)
+    } else {
+        String::new()
+    };
+    let block = format!(
+        "#PictureText# {} {id}\n{text}\n##\n",
+        text.matches('\n').count() + 1
+    );
+    for alias in list(&r["resource_aliases"])
+        .iter()
+        .filter_map(Value::as_str)
+    {
+        files.entry(format!("{alias}{suffix}")).or_default().push((
+            r["y"].as_u64().unwrap_or(0) as usize,
+            r["x"].as_u64().unwrap_or(0) as usize,
+            block.clone(),
+        ));
+    }
+}
+fn finish_blocks(files: BlockRows) -> Value {
     let mut out = json!({});
     for (name, mut rows) in files {
         rows.sort_by_key(|v| (v.0, v.1));
@@ -611,6 +612,22 @@ pub(crate) fn blocks(layout: &Value) -> Value {
     }
     out
 }
+pub(crate) fn blocks(layout: &Value) -> Value {
+    let mut files = BlockRows::new();
+    for (id, row) in map(&layout["assets"]) {
+        append_block(&mut files, id, row);
+    }
+    finish_blocks(files)
+}
+pub(super) fn spool_blocks(spool: &AssetSpool) -> Result<Value> {
+    let mut files = BlockRows::new();
+    spool.for_each(|id, row| {
+        append_block(&mut files, id, row);
+        Ok(())
+    })?;
+    Ok(finish_blocks(files))
+}
+
 fn filter_counter(
     catalog: &ResourceCatalog,
     frame_index: &FrameIndex,
@@ -633,19 +650,65 @@ fn filter_counter(
     }
     result.rows = keep;
 }
-fn classify(layout: &mut Value, name: &str, rows: &[Value]) {
+fn classify(picture_types: &mut Value, name: &str, rows: &[Value]) {
     if rows.is_empty() {
-        if let Some(map) = layout["picture_types"].as_object_mut() {
+        if let Some(map) = picture_types.as_object_mut() {
             map.remove(name);
         }
     } else {
-        layout["picture_types"][name] = if rows.iter().all(|r| r["kind"] == "banner") {
+        picture_types[name] = if rows.iter().all(|r| r["kind"] == "banner") {
             "banner"
         } else {
             "complex"
         }
         .into();
     }
+}
+/// Cross-source banner classification remains one whole-project decision.
+/// It reads only single-row candidates from their completed source spools.
+pub(super) fn certify_banners(
+    assets: &mut AssetSpool,
+    picture_types: &mut Value,
+    catalog: &ResourceCatalog,
+    load: impl Fn(&Resource) -> Result<SourceRaster>,
+) -> Result<()> {
+    // The old format distinguished fitted banners from coincidentally tight
+    // members of fixed-width strip families. Compare actual cap bytes across
+    // each full family before granting width-changing capability.
+    let mut families =
+        BTreeMap::<render::BannerFamily, Vec<(String, bool, render::BannerEvidence)>>::new();
+    for r in &catalog.files {
+        let Some(row) = assets.single(&r.name)? else {
+            continue;
+        };
+        let record: render::FieldRecord = serde_json::from_value(row["evidence"].clone())?;
+        if record.source.height != 32 && record.source.height != 64 {
+            continue;
+        }
+        let source = load(r)?;
+        let view = source.view(record.frame.rect, record.transform.scale == 2)?;
+        if let Some((family, tight, proof)) = render::banner_probe(&view, &record) {
+            families
+                .entry(family)
+                .or_default()
+                .push((r.name.clone(), tight, proof));
+        }
+    }
+    for members in families.into_values() {
+        if members.iter().all(|(_, tight, _)| *tight) {
+            for (name, _, proof) in members {
+                let mut row = assets
+                    .single(&name)?
+                    .context("missing single banner source")?;
+                row["kind"] = "banner".into();
+                row["evidence"]["kind"] = serde_json::to_value(FieldKind::Banner)?;
+                row["evidence"]["banner"] = serde_json::to_value(proof)?;
+                assets.update_single(&name, row)?;
+                picture_types[&name] = "banner".into();
+            }
+        }
+    }
+    Ok(())
 }
 pub(crate) fn prepare(
     p: &Paths,
@@ -683,7 +746,8 @@ pub(crate) fn prepare(
         SourceRaster::from_bytes(raw)
     };
     let banks = RuntimeBanks::prove(&catalog, &program, &load);
-    let mut layout = json!({"schema":SCHEMA,"assets":{},"picture_types":{},"atlases":[]});
+    let mut assets = AssetSpool::new(folder)?;
+    let mut picture_types = json!({});
     let mut records = json!({});
     let mut groups = BTreeMap::<paper::SharedKey, Vec<paper::SharedBand>>::new();
     for (i, batch) in catalog.files.chunks(32).enumerate() {
@@ -713,10 +777,8 @@ pub(crate) fn prepare(
                     .push(observation)
             }
             records[&r.name] = record;
-            classify(&mut layout, &r.name, &found.rows);
-            for (j, row) in found.rows.into_iter().enumerate() {
-                layout["assets"][format!("{}_{j}", URL_SAFE_NO_PAD.encode(r.name.as_bytes()))] = row
-            }
+            classify(&mut picture_types, &r.name, &found.rows);
+            assets.insert(&r.name, &found.rows)?;
         }
     }
     groups.retain(|_, v| paper::combine_shared_bands(v).is_some());
@@ -758,63 +820,25 @@ pub(crate) fn prepare(
                 Some(&resolver),
             )?;
             filter_counter(&catalog, &frame_index, r, &source, &mut result);
-            classify(&mut layout, &r.name, &result.rows);
-            layout["assets"]
-                .as_object_mut()
-                .context("无效新布局")?
-                .retain(|_, v| v["file"] != r.name);
+            classify(&mut picture_types, &r.name, &result.rows);
             records[&r.name]["candidates"] = result.candidates.into();
             records[&r.name]["roles"] = serde_json::to_value(result.roles)?;
-            for (j, row) in result.rows.into_iter().enumerate() {
-                layout["assets"][format!("{}_{j}", URL_SAFE_NO_PAD.encode(r.name.as_bytes()))] = row
-            }
+            assets.replace(&r.name, &result.rows)?;
         }
     }
-    // The old format distinguished fitted banners from coincidentally tight
-    // members of fixed-width strip families. Compare actual cap bytes across
-    // each full family before granting width-changing capability.
-    let mut by_name = BTreeMap::<String, Vec<String>>::new();
-    for (id, row) in map(&layout["assets"]) {
-        by_name
-            .entry(s(&row["file"]).to_owned())
-            .or_default()
-            .push(id.clone());
-    }
-    let mut families =
-        BTreeMap::<render::BannerFamily, Vec<(String, bool, render::BannerEvidence)>>::new();
-    for r in &catalog.files {
-        let Some(ids) = by_name.get(&r.name) else {
-            continue;
-        };
-        let [id] = ids.as_slice() else { continue };
-        let record: render::FieldRecord =
-            serde_json::from_value(layout["assets"][id]["evidence"].clone())?;
-        if record.source.height != 32 && record.source.height != 64 {
-            continue;
-        }
-        let source = load(r)?;
-        let view = source.view(record.frame.rect, record.transform.scale == 2)?;
-        if let Some((family, tight, proof)) = render::banner_probe(&view, &record) {
-            families
-                .entry(family)
-                .or_default()
-                .push((id.clone(), tight, proof));
-        }
-    }
-    for members in families.into_values() {
-        if members.iter().all(|(_, tight, _)| *tight) {
-            for (id, _, proof) in members {
-                let row = &mut layout["assets"][&id];
-                row["kind"] = "banner".into();
-                row["evidence"]["kind"] = serde_json::to_value(FieldKind::Banner)?;
-                row["evidence"]["banner"] = serde_json::to_value(proof)?;
-                let name = s(&row["file"]).to_owned();
-                layout["picture_types"][name] = "banner".into();
-            }
-        }
-    }
-    save(&folder.join("layout.json"), &layout)?;
-    save(&folder.join("blocks.json"), &blocks(&layout))?;
+    // Global role, font and shared-paper evidence was kept for every
+    // original source through both passes. None of it is consumed by the
+    // banner family or final layout encoding; release it before serialization.
+    drop(groups);
+    drop(banks);
+    drop(program);
+    drop(frame_index);
+    drop(tables);
+    drop(glyphs);
+    certify_banners(&mut assets, &mut picture_types, &catalog, &load)?;
+    drop(catalog);
+    let blocks = spool_blocks(&assets)?;
+    assets.save_outputs(folder, SCHEMA, &picture_types, &blocks)?;
     Ok(records)
 }
 
