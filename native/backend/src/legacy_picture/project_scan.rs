@@ -117,14 +117,61 @@ fn fresh_probe<P>(found: FreshRecognition<P>) -> Result<FrameRead> {
 /// eligibility. `combine` and `finish` execute the original exposed-band
 /// algorithm on original witnesses, never feed synthesized fields back into
 /// reading or choose a new background because a source changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) enum CallKind {
+    Whole,
+    Sheet,
+    GridDiagnostic,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct NaturalCall<'a> {
+    pub source: &'a str,
+    pub kind: CallKind,
+    pub sheet: bool,
+    pub pending: bool,
+    pub review: bool,
+    pub frame: Option<i64>,
+    pub grid: Option<[usize; 2]>,
+    pub rect: [usize; 4],
+}
+// Existing direct reader signature remains available; the context wrapper
+// observes the same calls and supplies their true source/frame coordinates.
 pub(crate) fn scan_project<P, K, Paper>(
     inputs: &ProjectInputs,
     originals: &Path,
     code: &str,
     japanese_source: bool,
     report_issues: bool,
-    mut running: impl FnMut() -> Result<()>,
+    running: impl FnMut() -> Result<()>,
     mut read: impl FnMut(&DecodedBitmap, bool, bool) -> Result<FreshRecognition<P>>,
+    key: impl Fn(&P) -> K,
+    combine: impl FnMut(&[&P]) -> Option<Paper>,
+    finish: impl FnMut(&DecodedBitmap, &P, &Paper) -> Result<Option<Value>>,
+) -> Result<FreshProject>
+where
+    K: Hash + Eq,
+{
+    scan_project_with_context(
+        inputs,
+        originals,
+        code,
+        japanese_source,
+        report_issues,
+        running,
+        |image, c| read(image, c.sheet, c.pending),
+        key,
+        combine,
+        finish,
+    )
+}
+pub(crate) fn scan_project_with_context<P, K, Paper>(
+    inputs: &ProjectInputs,
+    originals: &Path,
+    code: &str,
+    japanese_source: bool,
+    report_issues: bool,
+    mut running: impl FnMut() -> Result<()>,
+    mut read: impl FnMut(&DecodedBitmap, NaturalCall<'_>) -> Result<FreshRecognition<P>>,
     key: impl Fn(&P) -> K,
     mut combine: impl FnMut(&[&P]) -> Option<Paper>,
     mut finish: impl FnMut(&DecodedBitmap, &P, &Paper) -> Result<Option<Value>>,
@@ -175,10 +222,25 @@ where
                         .and_then(|raw| decode::load_image(&raw))
                     {
                         Ok(image) => {
-                            report =
-                                project::grid_conflict_has_text(&image, &uses, |crop, sheet| {
-                                    fresh_probe(read(crop, sheet, false)?)
-                                })?;
+                            report = project::grid_conflict_has_text_with_context(
+                                &image,
+                                &uses,
+                                |crop, sheet, rect| {
+                                    fresh_probe(read(
+                                        crop,
+                                        NaturalCall {
+                                            source: name,
+                                            kind: CallKind::GridDiagnostic,
+                                            sheet,
+                                            pending: false,
+                                            review: false,
+                                            frame: None,
+                                            grid: None,
+                                            rect,
+                                        },
+                                    )?)
+                                },
+                            )?;
                         }
                         Err(_) => {
                             info["issue"] = "decode".into();
@@ -229,15 +291,27 @@ where
         let effective = project::effective_uses(inputs, name, &image, &vertical)?;
         let (c, r) = effective.iter().next().map_or((0, 0), |&(c, r, _)| (c, r));
         let (scale, regions) = if c != 0 && r != 0 {
-            let result = project::read_frames(
+            let result = project::read_frames_with_context(
                 &image,
                 c as usize,
                 r as usize,
                 &effective,
                 japanese_source,
-                |crop, sheet| {
+                |crop, sheet, location| {
                     running()?;
-                    fresh_probe(read(crop, sheet, false)?)
+                    fresh_probe(read(
+                        crop,
+                        NaturalCall {
+                            source: name,
+                            kind: CallKind::Sheet,
+                            sheet,
+                            pending: false,
+                            review: true,
+                            frame: Some(location.number),
+                            grid: Some(location.grid),
+                            rect: location.rect,
+                        },
+                    )?)
                 },
             )?;
             info["grid"] = json!(result.grid);
@@ -268,7 +342,19 @@ where
                 out.inventory.insert(name.clone(), info);
                 continue;
             }
-            let found = read(&image, false, true)?;
+            let found = read(
+                &image,
+                NaturalCall {
+                    source: name,
+                    kind: CallKind::Whole,
+                    sheet: false,
+                    pending: true,
+                    review: true,
+                    frame: None,
+                    grid: None,
+                    rect: [0, 0, w, h],
+                },
+            )?;
             if !found.review.is_empty() {
                 info["candidates"] = json!(found.review);
             }
@@ -781,6 +867,56 @@ mod tests {
         assert!(verify_originals(d.path(), &names).is_err());
         fs::write(d.path().join("a.png"), b"original bytes").unwrap();
         verify_originals(d.path(), &names).unwrap();
+    }
+    #[test]
+    fn trace_context_reports_actual_whole_sheet_and_diagnostic_read_domains() {
+        let d = tempfile::tempdir().unwrap();
+        let g = d.path().join("game");
+        let pics = g.join("Picture");
+        fs::create_dir_all(&pics).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            fs::write(pics.join(name), png(&[0; 32])).unwrap();
+        }
+        let frame=project::frame_usages(br#"{"b":[{"Item1":2,"Item2":1,"Item3":2}],"c":[{"Item1":0,"Item2":0,"Item3":0},{"Item1":2,"Item2":1,"Item3":1}]}"#).unwrap();
+        let p = ProjectInputs::discover(&g, IndexMap::new(), frame).unwrap();
+        let mut calls = vec![];
+        let out = scan_project_with_context::<(), (), ()>(
+            &p,
+            &d.path().join("originals"),
+            "932",
+            true,
+            true,
+            || Ok(()),
+            |im, c| {
+                assert_eq!(
+                    (im.rgba.width, im.rgba.height),
+                    (c.rect[2] - c.rect[0], c.rect[3] - c.rect[1])
+                );
+                calls.push(serde_json::to_value(c).unwrap());
+                Ok(FreshRecognition::default())
+            },
+            |_| (),
+            |_| None,
+            |_, _, _| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0]["kind"], "Whole");
+        assert_eq!(calls[0]["pending"], true);
+        assert_eq!(calls[1]["kind"], "Sheet");
+        assert_eq!(calls[1]["source"], "b.png");
+        assert_eq!(calls[1]["frame"], 2);
+        assert_eq!(calls[1]["grid"], json!([2, 1]));
+        assert_eq!(calls[1]["rect"], json!([4, 0, 8, 4]));
+        for c in &calls[2..] {
+            assert_eq!(c["kind"], "GridDiagnostic");
+            assert_eq!(c["source"], "c.png");
+            assert_eq!(c["review"], false);
+            assert_eq!(c["pending"], false);
+            assert!(c["frame"].is_null());
+        }
+        assert_eq!(out.inventory["c.png"]["issue"], "invalid-grid");
+        assert!(out.regions.is_empty());
     }
     #[test]
     fn optional_inventory_failure_retries_actual_frame_only() {

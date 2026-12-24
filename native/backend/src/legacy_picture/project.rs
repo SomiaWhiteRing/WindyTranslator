@@ -602,6 +602,12 @@ pub(crate) struct ReadFrames {
 /// Direct _ProjectScan.read_frames: crop original Pillow-domain bitmap,
 /// recognize(sheet=True), translate actual rectangles and force fixed kind.
 /// The injected recognizer produces fresh fields, never reads old saved data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FrameReadLocation {
+    pub number: i64,
+    pub grid: [usize; 2],
+    pub rect: [usize; 4],
+}
 pub(crate) fn read_frames(
     image: &DecodedBitmap,
     cols: usize,
@@ -609,6 +615,18 @@ pub(crate) fn read_frames(
     uses: &BTreeSet<FrameUse>,
     japanese_source: bool,
     mut recognize: impl FnMut(&DecodedBitmap, bool) -> Result<FrameRead>,
+) -> Result<ReadFrames> {
+    read_frames_with_context(image, cols, rows, uses, japanese_source, |im, sheet, _| {
+        recognize(im, sheet)
+    })
+}
+pub(crate) fn read_frames_with_context(
+    image: &DecodedBitmap,
+    cols: usize,
+    rows: usize,
+    uses: &BTreeSet<FrameUse>,
+    japanese_source: bool,
+    mut recognize: impl FnMut(&DecodedBitmap, bool, FrameReadLocation) -> Result<FrameRead>,
 ) -> Result<ReadFrames> {
     ensure!(cols > 0 && rows > 0, "read_frames requires positive grid");
     let mut out = ReadFrames {
@@ -649,7 +667,15 @@ pub(crate) fn read_frames(
         let rect = [x, y, x + fw, y + fh];
         let crop = decode::crop_image(image, rect)?;
         out.scanned.push((frame, rect));
-        let found = recognize(&crop, true)?;
+        let found = recognize(
+            &crop,
+            true,
+            FrameReadLocation {
+                number: frame,
+                grid: [cols, rows],
+                rect,
+            },
+        )?;
         ensure!(
             found.regions.is_empty() || found.scale == 1,
             "old sheet recognition must not downsample"
@@ -692,6 +718,13 @@ pub(crate) fn grid_conflict_has_text(
     uses: &BTreeSet<FrameUse>,
     mut recognize: impl FnMut(&DecodedBitmap, bool) -> Result<FrameRead>,
 ) -> Result<bool> {
+    grid_conflict_has_text_with_context(image, uses, |im, sheet, _| recognize(im, sheet))
+}
+pub(crate) fn grid_conflict_has_text_with_context(
+    image: &DecodedBitmap,
+    uses: &BTreeSet<FrameUse>,
+    mut recognize: impl FnMut(&DecodedBitmap, bool, [usize; 4]) -> Result<FrameRead>,
+) -> Result<bool> {
     let (w, h) = (image.rgba.width, image.rgba.height);
     let mut crops = BTreeSet::new();
     for &(c, r, f) in uses {
@@ -724,7 +757,7 @@ pub(crate) fn grid_conflict_has_text(
     }
     for (rect, sheet) in crops {
         let crop = decode::crop_image(image, rect)?;
-        let found = recognize(&crop, sheet)?;
+        let found = recognize(&crop, sheet, rect)?;
         if found
             .regions
             .iter()
