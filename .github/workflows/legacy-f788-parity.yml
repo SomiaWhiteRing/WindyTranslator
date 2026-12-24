@@ -17,7 +17,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: legacy-f788-parity-${{ github.ref }}
+  group: legacy-f788-parity-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
