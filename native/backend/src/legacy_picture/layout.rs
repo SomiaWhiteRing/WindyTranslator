@@ -971,3 +971,407 @@ mod tests {
         Ok(())
     }
 }
+
+/// Original writer compares either immutable physical native indices or
+/// big-endian packed RGBA values for a local true-color palette. No global
+/// quantization or inference occurs in these geometry functions.
+#[derive(Clone, Copy)]
+pub(crate) enum PlacementPixels<'a> {
+    Indexed(&'a Matrix<u8>),
+    Rgba32(&'a Matrix<u32>),
+}
+impl PlacementPixels<'_> {
+    fn size(self) -> (usize, usize) {
+        match self {
+            Self::Indexed(p) => (p.width, p.height),
+            Self::Rgba32(p) => (p.width, p.height),
+        }
+    }
+    fn sample(self, y: usize, x: usize) -> u32 {
+        match self {
+            Self::Indexed(p) => u32::from(p[(y, x)]),
+            Self::Rgba32(p) => p[(y, x)],
+        }
+    }
+}
+fn mask_rectangle(mask: &mut Matrix<bool>, within: Bounds, other: Bounds, value: bool) {
+    let [l, t, r, b] = within;
+    let [ol, ot, or, ob] = other;
+    if ol < r && or > l && ot < b && ob > t {
+        for y in t.max(ot)..b.min(ob) {
+            for x in l.max(ol)..r.min(or) {
+                mask[((y - t) as usize, (x - l) as usize)] = value;
+            }
+        }
+    }
+}
+/// f788 layout._blank_pixels: exact physical source equality to the nearest
+/// exposed paper edge, plus each *other* region's actual occupied rectangle.
+/// Sibling references preserve the old `other is region` object identity.
+pub(crate) fn blank_pixels(
+    region: &Value,
+    area: Bounds,
+    pixels: PlacementPixels<'_>,
+    paper: &Matrix<u8>,
+    regions: &[&Value],
+) -> Result<Matrix<bool>> {
+    let [l, t, r, b] = area;
+    let [x, y, w, h] = xywh(region)?;
+    let s = natural(&region["scale"])?;
+    ensure!(
+        s > 0 && paper.width > 0 && paper.height > 0,
+        "empty original paper or scale"
+    );
+    let (pw, ph) = pixels.size();
+    ensure!(
+        l >= 0 && t >= 0 && r >= l && b >= t && r as usize * s <= pw && b as usize * s <= ph,
+        "placement bounds outside original source"
+    );
+    let mut palette = vec![];
+    if matches!(pixels, PlacementPixels::Rgba32(_)) {
+        ensure!(
+            x >= 0
+                && y >= 0
+                && w > 0
+                && h > 0
+                && (x + w) as usize * s <= pw
+                && (y + h) as usize * s <= ph,
+            "original RGBA palette bounds outside source"
+        );
+        palette = ((y as usize * s)..((y + h) as usize * s))
+            .flat_map(|py| {
+                ((x as usize * s)..((x + w) as usize * s)).map(move |px| pixels.sample(py, px))
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        ensure!(
+            paper.data.iter().all(|&v| (v as usize) < palette.len()),
+            "original paper palette index outside source colors"
+        );
+    }
+    let mut free = Matrix::filled((r - l) as usize, (b - t) as usize, false);
+    for py in t..b {
+        for px in l..r {
+            let sy = (py - y).clamp(0, paper.height as i32 - 1) as usize;
+            let sx = (px - x).clamp(0, paper.width as i32 - 1) as usize;
+            let index = paper[(sy, sx)];
+            let expected = if matches!(pixels, PlacementPixels::Indexed(_)) {
+                u32::from(index)
+            } else {
+                palette[index as usize]
+            };
+            free[((py - t) as usize, (px - l) as usize)] = (0..s).all(|dy| {
+                (0..s)
+                    .all(|dx| pixels.sample(py as usize * s + dy, px as usize * s + dx) == expected)
+            });
+        }
+    }
+    for &other in regions {
+        if std::ptr::eq(other, region) {
+            continue;
+        }
+        mask_rectangle(&mut free, area, bounds(&other["limits"])?, false);
+    }
+    Ok(free)
+}
+/// f788 manual_pixels grants the old already-owned automatic region only;
+/// everything else remains physical evidence from _blank_pixels. The outer
+/// independent source/role/patch safety gate may still refuse a target write.
+pub(crate) fn manual_pixels(
+    region: &Value,
+    area: Bounds,
+    pixels: PlacementPixels<'_>,
+    regions: &[&Value],
+) -> Result<Option<Matrix<bool>>> {
+    let [l, t, r, b] = area;
+    let available = bounds(placement_limits(region))?;
+    let [left, top, right, bottom] = available;
+    if left <= l && top <= t && right >= r && bottom >= b {
+        return Ok(None);
+    }
+    let mut free = blank_pixels(region, area, pixels, &source_paper(region)?, regions)?;
+    mask_rectangle(&mut free, area, available, true);
+    Ok(Some(free))
+}
+/// f788 overflow_room: same fixed-left-only paragraph/last-column rules,
+/// exact original paper continuity, physically occupied neighbouring slots.
+/// This returns only the original candidate capacity, not a write approval.
+pub(crate) fn overflow_room(
+    region: &Value,
+    area: Bounds,
+    pixels: PlacementPixels<'_>,
+    paper: &Matrix<u8>,
+    regions: &[&Value],
+) -> Result<(i32, i32)> {
+    let [x, y, right, bottom] = area;
+    let width = right - x;
+    if region["kind"] != "fixed"
+        || region["placement"]["align"] != "left"
+        || region.get("slot_width").is_some()
+        || region.get("center_layout").is_some()
+    {
+        return Ok((width, 0));
+    }
+    let [_, _, edge, mut floor] = manual_placement_limits(region, pixels.size())?;
+    let neighbours = regions
+        .iter()
+        .copied()
+        .filter(|r| !std::ptr::eq(*r, region) && r["frame"] == region["frame"])
+        .map(|r| Ok((r, xywh(r)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let peers = neighbours
+        .iter()
+        .filter(|(_, [_x, t, _w, h])| *t < bottom && *t + *h > y)
+        .collect::<Vec<_>>();
+    if truthy(&region["preserve_right_margin"]) {
+        if right >= edge || peers.is_empty() || peers.iter().any(|(_, b)| b[0] + b[2] > x) {
+            return Ok((width, 0));
+        }
+        let free = blank_pixels(region, [right, y, edge, bottom], pixels, paper, regions)?;
+        let (ty, by) = if free.height >= 4 {
+            (1, free.height - 1)
+        } else {
+            (0, free.height)
+        };
+        if let Some(stop) = (0..free.width).find(|&px| !(ty..by).all(|py| free[(py, px)])) {
+            if (ty..by).any(|py| free[(py, stop)]) {
+                return Ok((width, 0));
+            }
+        }
+        let stop = (0..free.width)
+            .find(|&px| !(0..free.height).all(|py| free[(py, px)]))
+            .unwrap_or(free.width);
+        return Ok((width + stop as i32, 0));
+    }
+    let pitch = region
+        .get("row_pitch")
+        .map(number)
+        .transpose()?
+        .unwrap_or(16);
+    ensure!(pitch > 0, "invalid original row pitch");
+    let lines = region["advances"]
+        .as_array()
+        .context("missing original advances")?
+        .len();
+    if !peers.is_empty()
+        || (lines == 1
+            && !neighbours.iter().any(|(r, b)| {
+                b[0] == x && b[1] + r["advances"].as_array().map_or(0, Vec::len) as i32 * pitch == y
+            }))
+    {
+        return Ok((width, 0));
+    }
+    let start = bottom.max(bounds(placement_limits(region))?[3]);
+    if floor - bottom < pitch || start >= floor {
+        return Ok((width, 0));
+    }
+    let free = blank_pixels(region, [x, start, right, floor], pixels, paper, regions)?;
+    if let Some(first) = (0..free.height).find(|&py| !free.row(py).iter().all(|&v| v)) {
+        floor = start + first as i32;
+        if free.row(first).iter().any(|&v| v) || neighbours.iter().any(|(_, b)| b[1] == floor) {
+            floor -= pitch;
+        }
+    }
+    Ok((width, ((floor - bottom).div_euclid(pitch)).max(0)))
+}
+/// Original user placement bounds validation. The caller adds the original
+/// PictureLayoutError's line=1, column=0 and region identity to this error.
+pub(crate) fn checked_placement<'a>(
+    region: &Value,
+    setting: &'a Value,
+    size: (usize, usize),
+) -> Result<&'a Value> {
+    let [l, t, r, b] = manual_placement_limits(region, size)?;
+    let candidate = bounds(&setting["bounds"]);
+    ensure!(
+        matches!(setting["align"].as_str(), Some("left" | "center" | "right"))
+            && candidate.is_ok_and(|[ol, ot, or, ob]| l <= ol
+                && ol < or
+                && or <= r
+                && t <= ot
+                && ot < ob
+                && ob <= b),
+        "排版范围超出可用区域"
+    );
+    Ok(setting)
+}
+
+#[cfg(test)]
+mod writer_geometry_tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    fn row(x: i32, y: i32, w: i32, h: i32, s: u8, lines: usize) -> Value {
+        json!({"file":"source.png","scale":s,"x":x,"y":y,"width":w,"height":h,"kind":"fixed","text":"文字","advances":vec![vec![8,8];lines],"background":super::super::region::pack_pixels(&vec![0;lines*16*w as usize]).unwrap(),"limits":[x,y,x+w,y+h],"placement":{"align":"left","bounds":[x,y,x+w,y+h]}})
+    }
+    fn settings(r: &Value, p: PlacementPixels<'_>) -> Vec<Value> {
+        let [l, t, e, b] = manual_placement_limits(r, p.size()).unwrap();
+        vec![
+            json!({"align":"left","bounds":[l,t,e,b]}),
+            json!({"align":"no","bounds":[l,t,e,b]}),
+            json!({"align":"center","bounds":[l-1,t,e,b]}),
+            json!({"align":"right","bounds":[l,t,e,b+1]}),
+            json!({"align":"left","bounds":[l as f64,t,e,b]}),
+            json!({"align":"left","bounds":[true,t,e,b]}),
+            json!({"align":"left","bounds":[e,t,e,b]}),
+        ]
+    }
+    fn result(r: &Value, others: &[Value], p: PlacementPixels<'_>, area: Bounds) -> Value {
+        let regions = std::iter::once(r).chain(others.iter()).collect::<Vec<_>>();
+        let paper = source_paper(r).unwrap();
+        let blank = blank_pixels(r, area, p, &paper, &regions).unwrap();
+        let manual = manual_pixels(r, area, p, &regions).unwrap();
+        let ov = overflow_room(r, bounds(&r["limits"]).unwrap(), p, &paper, &regions).unwrap();
+        let settings = settings(r, p);
+        let checked = settings
+            .iter()
+            .map(|s| match checked_placement(r, s, p.size()) {
+                Ok(v) => v.clone(),
+                Err(e) => {
+                    assert!(e.to_string().contains("排版范围超出可用区域"));
+                    Value::Null
+                }
+            })
+            .collect::<Vec<_>>();
+        json!({"blank":blank,"manual":manual,"overflow":ov,"checked":checked})
+    }
+    fn fill(p: &mut Matrix<u8>, x: usize, y: usize, w: usize, h: usize, value: u8) {
+        for py in y..y + h {
+            for px in x..x + w {
+                p[(py, px)] = value;
+            }
+        }
+    }
+    #[test]
+    fn original_f788_writer_margin_geometry_oracle() {
+        // Independent original f788 layout.py 20 synthetic source/neighbor
+        // cases: old relative source-palette matching, scale2 physical checks,
+        // verified/manual regions, right-column and paragraph limits, and
+        // invalid alignment, frame crossing, boolean/float bounds rejected.
+        let mut all = vec![];
+        for k in 0..6 {
+            let s = if k == 2 { 2 } else { 1 };
+            let mut r = row(8, 8, 12, 12, s as u8, 1);
+            let mut p = Matrix::filled(64 * s, 44 * s, 0u8);
+            fill(&mut p, 8 * s, 8 * s, 12 * s, 12 * s, 2);
+            fill(&mut p, 5 * s, 6 * s, s, s, 5);
+            fill(&mut p, 22 * s, 15 * s, s, s, 5);
+            if k == 2 {
+                p[(10 * s + 1, 22 * s + 1)] = 6;
+            }
+            if k == 3 {
+                r["text_space"] = json!([5, 6, 27, 22]);
+            }
+            if k == 4 {
+                r["grid"] = json!([2, 1]);
+                r["frame"] = json!(1);
+            }
+            if k == 5 {
+                r["center_layout"] = json!({"align":"center","bounds":[6,8,22,20]});
+            }
+            let others = if matches!(k, 0 | 2) {
+                vec![row(23, 9, 5, 9, 1, 1)]
+            } else {
+                vec![]
+            };
+            let area = if k == 1 {
+                bounds(&r["limits"]).unwrap()
+            } else {
+                [5, 6, 27, 24]
+            };
+            all.push(result(&r, &others, PlacementPixels::Indexed(&p), area));
+        }
+        let r = row(8, 8, 12, 12, 1, 1);
+        let mut p = Matrix::filled(64, 44, 0x112233ffu32);
+        for y in 10..12 {
+            for x in 10..12 {
+                p[(y, x)] = 0xaabbccff;
+            }
+        }
+        p[(17, 22)] = 0x11223380;
+        p[(19, 3)] = 0x11223380;
+        all.push(result(
+            &r,
+            &[row(24, 8, 3, 12, 1, 1)],
+            PlacementPixels::Rgba32(&p),
+            [5, 6, 29, 24],
+        ));
+        for k in 0..6 {
+            let mut r = row(20, 4, 8, 12, 1, 1);
+            r["preserve_right_margin"] = true.into();
+            let mut p = Matrix::filled(40, 36, 0u8);
+            let mut others = if k == 3 {
+                vec![]
+            } else {
+                vec![row(3, 4, 8, 12, 1, 1)]
+            };
+            if k == 1 {
+                p[(8, 35)] = 2;
+            }
+            if k == 2 {
+                fill(&mut p, 35, 4, 1, 12, 2);
+            }
+            if k == 4 {
+                others = vec![row(14, 4, 9, 12, 1, 1)];
+            }
+            if k == 5 {
+                p[(4, 30)] = 2;
+            }
+            all.push(result(
+                &r,
+                &others,
+                PlacementPixels::Indexed(&p),
+                [20, 4, 40, 16],
+            ));
+        }
+        for k in 0..7 {
+            let mut r = row(5, 4, 10, 32, 1, 2);
+            let mut p = Matrix::filled(40, 80, 0u8);
+            let mut others = vec![];
+            if k == 1 {
+                fill(&mut p, 5, 68, 10, 1, 3);
+            }
+            if k == 2 {
+                p[(68, 9)] = 3;
+            }
+            if k == 3 {
+                others.push(row(5, 68, 10, 12, 1, 1));
+            }
+            if k == 4 {
+                r = row(5, 20, 10, 16, 1, 1);
+                others.push(row(5, 4, 10, 16, 1, 1));
+            }
+            if k == 5 {
+                r = row(5, 20, 10, 16, 1, 1);
+            }
+            if k == 6 {
+                r["placement"]["align"] = "right".into();
+            }
+            all.push(result(
+                &r,
+                &others,
+                PlacementPixels::Indexed(&p),
+                bounds(&r["limits"]).unwrap(),
+            ));
+        }
+        fn sort_keys(v: &mut Value) {
+            match v {
+                Value::Array(a) => a.iter_mut().for_each(sort_keys),
+                Value::Object(o) => {
+                    for x in o.values_mut() {
+                        sort_keys(x);
+                    }
+                    o.sort_keys();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(all.len(), 20);
+        let mut v = json!(all);
+        sort_keys(&mut v);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap())),
+            "69c57b421c7a89137c3a6c3d4dbbdbce3c5fd900c0e69e9684750bd782aff4f6"
+        );
+    }
+}
