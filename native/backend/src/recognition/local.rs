@@ -6,7 +6,7 @@ use super::*;
 type Paper = [u32; 12];
 type GlyphWidths<'a> = [(usize, &'a HashMap<Vec<u16>, char>)];
 const MAX_SPAN: usize = 512;
-const MAX_PAPERS: usize = 12;
+const MAX_OVERLAPPING_PAPERS: usize = 12;
 const MARGIN: usize = 2;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +20,7 @@ struct Line {
     mask: Vec<u8>,
     ink: Vec<u32>,
     size: usize,
+    tracking: usize,
 }
 impl Line {
     fn layout(self, img: &Raster, name: &str) -> Result<Value> {
@@ -68,7 +69,7 @@ impl Line {
             "font_size":self.size,"kind":"fixed","text":self.text,"advances":[self.advances],
             "ink":packed(&self.mask)?,"ink_palette":packed(&ink)?,
             "background":packed(&padded_paper)?,"source_background":packed(&paper)?,
-            "source_ink_rows":rows,"shadow":shadow,"atlas":null,"styles":{},
+            "source_ink_rows":rows,"source_tracking":self.tracking,"shadow":shadow,"atlas":null,"styles":{},
             "limits":self.area,"placement":{"align":"left","bounds":self.area},
             "exact_local":true
         });
@@ -81,13 +82,43 @@ impl Line {
 pub(super) fn valid_japanese(text: &str) -> bool {
     let jp = text
         .chars()
-        .filter(|c| matches!(*c,'ぁ'..='ヿ'|'一'..='鿿'|'ｦ'..='ﾟ'))
+        .filter(|c| matches!(*c,'ぁ'..='ゖ'|'ァ'..='ヺ'|'一'..='鿿'|'ｦ'..='ﾝ'))
         .count();
     let alnum = text
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, 'Ａ'..='Ｚ'|'ａ'..='ｚ'|'０'..='９'))
         .count();
     jp >= 2 || jp >= 1 && alnum >= 1
+}
+fn ink_points(r: &Line) -> Vec<(i32, i32)> {
+    let w = (r.area[2] - r.area[0]) as usize;
+    (0..(r.area[3] - r.area[1]) as usize)
+        .flat_map(|y| {
+            (0..w).filter_map(move |x| {
+                let i = y * w + x;
+                (r.mask[i / 8] & (128 >> (i % 8)) != 0)
+                    .then_some((r.area[0] + x as i32, r.area[1] + y as i32))
+            })
+        })
+        .collect()
+}
+fn equivalent(a: &Line, b: &Line) -> bool {
+    a.text == b.text
+        && a.size == b.size
+        && a.area[1] == b.area[1]
+        && a.area[3] == b.area[3]
+        && a.tracking == b.tracking
+        && a.rows == b.rows
+        && a.shadow == b.shadow
+        && a.ink == b.ink
+        && a.paper
+            .chunks_exact((a.area[2] - a.area[0]) as usize)
+            .map(|r| r[0])
+            .eq(b
+                .paper
+                .chunks_exact((b.area[2] - b.area[0]) as usize)
+                .map(|r| r[0]))
+        && ink_points(a) == ink_points(b)
 }
 fn overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
@@ -109,6 +140,7 @@ fn candidate(
     shadow: Option<u32>,
     text: String,
     advances: Vec<usize>,
+    tracking: usize,
 ) -> Option<Line> {
     let h = img.image.height() as usize;
     // The full inferred paper must be visible on both sides, not just in
@@ -182,13 +214,38 @@ fn candidate(
     if ink.is_empty() || (shadow.is_some() && !shadow_seen) {
         return None;
     }
-    for j in 0..height {
-        for xx in (start.saturating_sub(3)..start).chain(r..(r + 3).min(w)) {
-            let v = source[(y + j) * w + xx];
-            if v != row_paper[j]
-                && (shadow == Some(v) || foreground.get(j).copied().flatten() == Some(v))
-            {
+    // A nearby same-style mark is unresolved continuation, not a proven
+    // independent field. Whitespace up to a cell width can occur within a
+    // sentence. Known tracking is parsed before this check.
+    for adjacent in [
+        (start.saturating_sub(size + 2)..start)
+            .rev()
+            .collect::<Vec<_>>(),
+        (r..(r + size + 2).min(w)).collect(),
+    ] {
+        for xx in adjacent {
+            let mut same_style = false;
+            let mut nonpaper = 0;
+            let first = source[y * w + xx];
+            let mut constant = true;
+            for j in 0..height {
+                let v = source[(y + j) * w + xx];
+                constant &= v == first;
+                if v != row_paper[j] {
+                    nonpaper += 1;
+                    same_style |=
+                        shadow == Some(v) || foreground.get(j).copied().flatten() == Some(v);
+                }
+            }
+            // A full-height wall/solid divider bounds a separate visual field.
+            if nonpaper == height && constant && !same_style {
+                break;
+            }
+            if same_style {
                 return None;
+            }
+            if nonpaper == height {
+                break;
             }
         }
     }
@@ -219,6 +276,7 @@ fn candidate(
         mask: raw,
         ink,
         size,
+        tracking,
     })
 }
 fn columns(
@@ -270,36 +328,54 @@ fn read_mask(
             if cols[start..first].iter().any(|v| *v != 0) {
                 continue;
             }
-            let mut x = start;
-            let mut text = String::new();
-            let mut advances = Vec::new();
-            while let Some((advance, c)) = widths.iter().find_map(|(width, font)| {
-                let c = *font.get(cols.get(x..x + width)?)?;
-                (c != '\0').then_some((*width, c))
-            }) {
-                x += advance;
-                text.push(c);
-                advances.push(advance);
-            }
-            if !valid_japanese(&text) {
-                continue;
-            }
-            if let Some(line) = candidate(
-                img,
-                source,
-                w,
-                y,
-                size,
-                left + start,
-                left + x,
-                paper,
-                &cols,
-                left,
-                shadow,
-                text,
-                advances,
-            ) {
-                out.push(line);
+            for tracking in 0..=2 {
+                let mut x = start;
+                let mut text = String::new();
+                let mut advances: Vec<usize> = vec![];
+                loop {
+                    let previous = !advances.is_empty();
+                    let gap = if previous { tracking } else { 0 };
+                    if cols
+                        .get(x..x + gap)
+                        .is_none_or(|v| v.iter().any(|c| *c != 0))
+                    {
+                        break;
+                    }
+                    let at = x + gap;
+                    let Some((advance, c)) = widths.iter().find_map(|(width, font)| {
+                        let c = *font.get(cols.get(at..at + width)?)?;
+                        (c != '\0').then_some((*width, c))
+                    }) else {
+                        break;
+                    };
+                    if previous {
+                        *advances.last_mut().unwrap() += gap;
+                    }
+                    x = at + advance;
+                    text.push(c);
+                    advances.push(advance);
+                }
+                if !valid_japanese(&text) || tracking != 0 && advances.len() < 3 {
+                    continue;
+                }
+                if let Some(line) = candidate(
+                    img,
+                    source,
+                    w,
+                    y,
+                    size,
+                    left + start,
+                    left + x,
+                    paper,
+                    &cols,
+                    left,
+                    shadow,
+                    text,
+                    advances,
+                    tracking,
+                ) {
+                    out.push(line);
+                }
             }
         }
         offset += 1;
@@ -311,16 +387,19 @@ fn read_mask(
 // noisy texture atlases rather than enumerate unsupported backgrounds.
 fn papers(source: &[u32], w: usize, y: usize, size: usize) -> Vec<(Paper, usize, usize)> {
     let mut anchors: HashMap<Paper, Vec<usize>> = HashMap::new();
-    let mut previous = None;
-    for x in 0..w {
-        let mut p = [0; 12];
-        for j in 0..size {
-            p[j] = source[(y + j) * w + x];
+    let mut run_start = None;
+    for x in 1..=w {
+        let equal =
+            x < w && (0..size).all(|j| source[(y + j) * w + x] == source[(y + j) * w + x - 1]);
+        if equal {
+            run_start.get_or_insert(x - 1);
+        } else if let Some(l) = run_start.take() {
+            let mut p = [0; 12];
+            for j in 0..size {
+                p[j] = source[(y + j) * w + l];
+            }
+            anchors.entry(p).or_default().extend(l..x - 1);
         }
-        if previous == Some(p) {
-            anchors.entry(p).or_default().push(x - 1);
-        }
-        previous = Some(p);
     }
     let mut spans = vec![];
     for (p, starts) in anchors {
@@ -346,7 +425,17 @@ fn papers(source: &[u32], w: usize, y: usize, size: usize) -> Vec<(Paper, usize,
         }
     }
     spans.sort_unstable_by_key(|t| (std::cmp::Reverse(t.0), t.2, t.3, t.1));
-    spans.truncate(MAX_PAPERS);
+    // Budget competing paper hypotheses at each column, never cap disjoint
+    // windows just because another part of a wide image contains text.
+    let mut occupied = vec![0usize; w];
+    spans.retain(|&(_, _, l, r)| {
+        if occupied[l..r].iter().any(|&n| n >= MAX_OVERLAPPING_PAPERS) {
+            false
+        } else {
+            occupied[l..r].iter_mut().for_each(|n| *n += 1);
+            true
+        }
+    });
     spans.into_iter().map(|(_, p, l, r)| (p, l, r)).collect()
 }
 pub(super) fn scan(
@@ -360,7 +449,11 @@ pub(super) fn scan(
     if source.len() != w * h {
         return Ok(vec![]);
     }
-    let mut results = vec![];
+    let uniform_rows: Vec<_> = source
+        .chunks_exact(w)
+        .map(|r| r.iter().all(|&c| c == r[0]))
+        .collect();
+    let mut results: Vec<Line> = vec![];
     for size in [12usize, 10, 8] {
         if size > h {
             continue;
@@ -375,6 +468,9 @@ pub(super) fn scan(
             continue;
         }
         for y in 0..=h - size {
+            if uniform_rows[y..y + size].iter().all(|u| *u) {
+                continue;
+            }
             let mut here = vec![];
             for (paper, left, right) in papers(&source, w, y, size) {
                 // Flat uncontaminated source fields first. Optional shadow
@@ -425,9 +521,19 @@ pub(super) fn scan(
                 if !legacy
                     .iter()
                     .any(|(a, text)| overlaps(*a, c.area) && (*a != c.area || *text != c.text))
-                    && !results.contains(&c)
                 {
-                    results.push(c);
+                    if let Some(existing) = results
+                        .iter_mut()
+                        .find(|r| overlaps(r.area, c.area) && equivalent(r, &c))
+                    {
+                        if (c.area[2] - c.area[0], c.area[0])
+                            < (existing.area[2] - existing.area[0], existing.area[0])
+                        {
+                            *existing = c;
+                        }
+                    } else if !results.contains(&c) {
+                        results.push(c);
+                    }
                 }
             }
         }
@@ -539,6 +645,73 @@ mod tests {
         assert_eq!(r["limits"], json!([29, 7, 41, 19]));
         assert_eq!(r["shadow"], 4);
         assert_eq!(r["source_ink_rows"].as_array().unwrap().len(), 12);
+    }
+    #[test]
+    fn equal_ink_with_different_font_bearings_is_one_field() {
+        let (img, mut fonts) = fixture(false, false, false);
+        let mask = fonts
+            .get(&(12, 6))
+            .unwrap()
+            .iter()
+            .find_map(|(m, c)| (*c == '通').then_some(m.clone()))
+            .unwrap();
+        let mut padded = vec![0];
+        padded.extend(mask);
+        insert(&mut fonts, 12, '通', padded);
+        let r = super::scan(&img, "test.png", &fonts, &[]).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["text"], "通常");
+        assert_eq!(r[0]["limits"], json!([29, 7, 41, 19]));
+    }
+    #[test]
+    fn disjoint_paper_hypotheses_are_not_globally_truncated() {
+        let (w, h) = (640, 30);
+        let mut px = vec![0u8; w * h];
+        let a = vec![
+            0b0011011100,
+            0b0110110110,
+            0b0010111000,
+            0b0011111100,
+            0b0101011100,
+            0,
+        ];
+        let b = vec![
+            0b0101011100,
+            0b0011101100,
+            0b0001111100,
+            0b0110101100,
+            0b0010110100,
+            0,
+        ];
+        let mut fonts = Fonts::new();
+        insert(&mut fonts, 12, '通', a.clone());
+        insert(&mut fonts, 12, '常', b.clone());
+        for i in 0..13 {
+            let l = i * 48 + 5;
+            for y in 4..24 {
+                for x in l..l + 32 {
+                    px[y * w + x] = 1 + i as u8;
+                }
+            }
+            for (x, m) in a.iter().chain(&b).enumerate() {
+                for y in 0..12 {
+                    if m & (1 << y) != 0 {
+                        px[(7 + y) * w + l + 9 + x] = 200;
+                    }
+                }
+            }
+        }
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let mut e = png::Encoder::new(f.reopen().unwrap(), w as u32, h as u32);
+        e.set_color(png::ColorType::Rgb);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header()
+            .unwrap()
+            .write_image_data(&px.iter().flat_map(|&v| [v, v, v]).collect::<Vec<_>>())
+            .unwrap();
+        let r = super::scan(&Raster::read(f.path()).unwrap(), "13-panels", &fonts, &[]).unwrap();
+        assert_eq!(r.len(), 13);
+        assert!(r.iter().all(|v| v["text"] == "通常"));
     }
     #[test]
     fn unexpected_pixel_is_not_a_writable_glyph() {

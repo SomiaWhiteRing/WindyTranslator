@@ -553,6 +553,31 @@ impl Raster {
                 }
             }
             ensure!(used == ink.len(), "原字颜色记录不匹配");
+            if let Some(spacing) = region["source_tracking"].as_u64() {
+                ensure!(spacing <= 2, "未支持的字符间距");
+                let advances: Vec<usize> = serde_json::from_value(region["advances"][0].clone())?;
+                let mut cursor = 0;
+                for (i, advance) in advances.iter().copied().enumerate() {
+                    ensure!(
+                        advance >= 3 && cursor + advance <= row_size,
+                        "原字间距记录无效"
+                    );
+                    cursor += advance;
+                    if i + 1 < advances.len() && spacing != 0 {
+                        ensure!(
+                            advance >= 3 + spacing as usize
+                                && (cursor - spacing as usize..cursor)
+                                    .all(|x| (0..font_size).all(|j| !is_ink(j * row_size + x))),
+                            "原字间距不是空白像素"
+                        );
+                    }
+                }
+                ensure!(
+                    cursor == row_size || region["shadow"].is_number() && cursor + 1 == row_size,
+                    "原字串宽度不符"
+                );
+            }
+
             ensure!(
                 used > 0
                     && declared_rows.len() == font_size
@@ -612,6 +637,13 @@ impl Raster {
             } else {
                 vec![]
             };
+            let tracking = if exact_local {
+                let v = region["source_tracking"].as_i64().unwrap_or(0);
+                ensure!((0..=2).contains(&v), "不支持未验证的字间距");
+                v as i32
+            } else {
+                0
+            };
             let [left, top, mut right, bottom] = rect(region, place);
             if fit && region["kind"] == "banner" {
                 ensure!(clean.lines().count() <= 1, "横幅只支持单行文字");
@@ -654,7 +686,8 @@ impl Raster {
                             .context(format!("缺少字形「{c}」"))
                     })
                     .collect::<Result<_>>()?;
-                let width: i32 = glyphs.iter().map(|g| g.advance).sum();
+                let width: i32 = glyphs.iter().map(|g| g.advance).sum::<i32>()
+                    + tracking * glyphs.len().saturating_sub(1) as i32;
                 let mut pen = match place["align"]
                     .as_str()
                     .or_else(|| region["center_layout"]["align"].as_str())
@@ -684,7 +717,7 @@ impl Raster {
                         };
                         glyph_pixels.push((xx, yy, color));
                     }
-                    pen += glyph.advance;
+                    pen += glyph.advance + tracking;
                 }
             }
             if let Some(color) = region["shadow"].as_u64() {

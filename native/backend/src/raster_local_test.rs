@@ -194,3 +194,48 @@ fn local_scan_and_writer_independent_fixtures() {
         }
     }
 }
+
+#[test]
+fn unknown_nearby_word_spacing_is_not_independent_by_default() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let modules = root.join("../../modules");
+    let dir = root.join("tests/fixtures/picture-spacing");
+    for f in [
+        "gap1.png",
+        "gap2.png",
+        "gap4.png",
+        "gap8.png",
+        "divider.png",
+        "independent-paper.png",
+        "tracking1.png",
+        "tracking2.png",
+    ] {
+        let source = Raster::read(&dir.join("input").join(f)).unwrap();
+        let found = recognition::recognize(&source, f, &modules).unwrap();
+        let texts: Vec<_> = found.iter().map(|r| r["text"].as_str().unwrap()).collect();
+        if f.starts_with("tracking") {
+            assert_eq!(texts, ["準備完了"], "{f}");
+            assert_eq!(
+                found[0]["source_tracking"],
+                if f == "tracking1.png" { 1 } else { 2 }
+            );
+            let mut canvas = Raster::read(&dir.join("input").join(f)).unwrap();
+            let mut g = misaki(&modules);
+            canvas
+                .draw(&found[0], "準備完了", &Value::Null, &mut g, false, false)
+                .unwrap();
+            assert_eq!(
+                difference(&canvas.image, &source.image, None),
+                0,
+                "{f}: source tracking repaint"
+            );
+        } else if f == "divider.png" || f == "independent-paper.png" {
+            assert_eq!(texts, ["準備", "完了"], "{f}");
+        } else {
+            assert!(
+                texts.is_empty() || texts == ["準備完了"] || texts == ["準備 完了"],
+                "{f} is not an independent partial field: {texts:?}"
+            );
+        }
+    }
+}

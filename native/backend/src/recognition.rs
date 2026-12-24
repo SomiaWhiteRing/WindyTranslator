@@ -14,8 +14,30 @@ use std::{
 mod local;
 type Fonts = HashMap<(usize, usize), HashMap<Vec<u16>, char>>;
 fn insert(table: &mut Fonts, height: usize, ch: char, cols: Vec<u16>) {
+    let ink = cols.iter().map(|v| v.count_ones()).sum::<u32>();
+    // Sparse punctuation is meaningful when surrounded by an otherwise
+    // exact semantic run; it never satisfies the Japanese text gate itself.
+    let sparse_punctuation = matches!(
+        ch,
+        '・' | '･'
+            | '、'
+            | '。'
+            | '：'
+            | '；'
+            | '！'
+            | '？'
+            | '，'
+            | '．'
+            | ':'
+            | ';'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+    );
     if cols.len() < 3
-        || cols.iter().map(|v| v.count_ones()).sum::<u32>() < 5
+        || ink == 0
+        || ink < 5 && !sparse_punctuation
         || ch.is_control()
         || ch.is_whitespace()
     {
@@ -62,38 +84,58 @@ fn windows_font(table: &mut Fonts, face: &str, size: i32) {
             let old_font = SelectObject(dc, font);
             SetTextColor(dc, 0xffffff);
             SetBkMode(dc, TRANSPARENT as i32);
-            for code in (32u16..=255).chain(0x8100..=0xfcff) {
-                let bytes = code.to_be_bytes();
-                let Some(txt) = encoding_rs::SHIFT_JIS
-                    .decode_without_bom_handling_and_without_replacement(
-                        &bytes[usize::from(code < 256)..],
-                    )
-                else {
-                    continue;
-                };
-                let mut chars = txt.chars();
-                let Some(ch) = chars.next() else { continue };
-                if chars.next().is_some() || ch.len_utf16() != 1 {
-                    continue;
+            let mut actual = [0u16; 64];
+            let n = GetTextFaceW(dc, actual.len() as i32, actual.as_mut_ptr());
+            let matches = if n > 0 {
+                let actual = String::from_utf16_lossy(&actual[..(n as usize).min(actual.len())])
+                    .trim_end_matches('\0')
+                    .to_lowercase();
+                actual == face.to_lowercase()
+                    || match face {
+                        "MS Gothic" => actual == "ｍｓ ゴシック",
+                        "MS PGothic" => actual == "ｍｓ ｐゴシック",
+                        "MS Mincho" => actual == "ｍｓ 明朝",
+                        _ => false,
+                    }
+            } else {
+                false
+            };
+            // GDI may substitute a different installed font. Do not add its
+            // glyphs under a requested but unavailable supported face.
+            if matches {
+                for code in (32u16..=255).chain(0x8100..=0xfcff) {
+                    let bytes = code.to_be_bytes();
+                    let Some(txt) = encoding_rs::SHIFT_JIS
+                        .decode_without_bom_handling_and_without_replacement(
+                            &bytes[usize::from(code < 256)..],
+                        )
+                    else {
+                        continue;
+                    };
+                    let mut chars = txt.chars();
+                    let Some(ch) = chars.next() else { continue };
+                    if chars.next().is_some() || ch.len_utf16() != 1 {
+                        continue;
+                    }
+                    let c = ch as u16;
+                    let mut extent = SIZE::default();
+                    if GetTextExtentPoint32W(dc, &c, 1, &mut extent) == 0
+                        || !(3..=size + 1).contains(&extent.cx)
+                    {
+                        continue;
+                    }
+                    std::ptr::write_bytes(pixels, 0, 32 * 24 * 4);
+                    TextOutW(dc, 4, 0, &c, 1);
+                    GdiFlush();
+                    let bits = std::slice::from_raw_parts(pixels.cast::<u32>(), 32 * 24);
+                    let cols = (0..extent.cx as usize)
+                        .map(|x| {
+                            (0..size as usize)
+                                .fold(0u16, |a, y| a | ((bits[32 * y + x + 4] != 0) as u16) << y)
+                        })
+                        .collect();
+                    insert(table, size as usize, ch, cols);
                 }
-                let c = ch as u16;
-                let mut extent = SIZE::default();
-                if GetTextExtentPoint32W(dc, &c, 1, &mut extent) == 0
-                    || !(3..=size + 1).contains(&extent.cx)
-                {
-                    continue;
-                }
-                std::ptr::write_bytes(pixels, 0, 32 * 24 * 4);
-                TextOutW(dc, 4, 0, &c, 1);
-                GdiFlush();
-                let bits = std::slice::from_raw_parts(pixels.cast::<u32>(), 32 * 24);
-                let cols = (0..extent.cx as usize)
-                    .map(|x| {
-                        (0..size as usize)
-                            .fold(0u16, |a, y| a | ((bits[32 * y + x + 4] != 0) as u16) << y)
-                    })
-                    .collect();
-                insert(table, size as usize, ch, cols);
             }
             SelectObject(dc, old_font);
             SelectObject(dc, old);
@@ -157,22 +199,48 @@ fn dominant(data: &[u8]) -> u8 {
 }
 pub fn region(img: &Raster, name: &str, area: [i32; 4], text: &str) -> Result<Value> {
     let [l, t, r, b] = area;
-    if img.direct_color() {
-        ensure!(b - t > 0 && b - t <= 16, "请选择单行文字");
-        let (pixels, palette) = img.local_colors(area)?;
+    if img.direct_color() || !img.original_indexed() {
+        let (iw, ih) = (img.image.width() as usize, img.image.height() as usize);
+        ensure!(
+            l >= 0
+                && t >= 0
+                && r > l
+                && b > t
+                && r as usize <= iw
+                && b as usize <= ih
+                && b - t <= 16,
+            "请选择受支持的单行文字"
+        );
         let width = (r - l) as usize;
         let height = (b - t) as usize;
-        ensure!(
-            palette.len() == 2 && palette.iter().all(|v| v.to_le_bytes()[3] == 255),
-            "真彩手工框须有不透明的单色底和单色字"
-        );
+        let (pixels, palette) = if img.direct_color() {
+            let (p, c) = img.local_colors(area)?;
+            ensure!(
+                c.iter().all(|v| v.to_le_bytes()[3] == 255),
+                "真彩框目标透明"
+            );
+            (p, Some(c))
+        } else {
+            ensure!(img.indices.len() == iw * ih, "原图格式不支持无损写入");
+            let p: Vec<_> = (t as usize..b as usize)
+                .flat_map(|j| {
+                    img.indices[j * iw + l as usize..j * iw + r as usize]
+                        .iter()
+                        .copied()
+                })
+                .collect();
+            ensure!(p.iter().all(|v| img.opaque_index(*v)), "目标透明");
+            (p, None)
+        };
+        let colors: std::collections::BTreeSet<_> = pixels.iter().copied().collect();
+        ensure!(colors.len() == 2, "手工框须有不透明的单色底和单色字");
         let bg = dominant(&pixels);
         ensure!(
             (0..width).all(|i| pixels[i] == bg)
                 || (0..width).all(|i| pixels[(height - 1) * width + i] == bg),
-            "真彩手工框须保留可验证的空白边"
+            "手工框须保留可验证的纯色空白边"
         );
-        let fg = 1 - bg;
+        let fg = *colors.iter().find(|v| **v != bg).unwrap();
         let mut ink = vec![0; 2 * width];
         for (i, &v) in pixels.iter().enumerate() {
             if v != bg {
@@ -187,15 +255,17 @@ pub fn region(img: &Raster, name: &str, area: [i32; 4], text: &str) -> Result<Va
         let advances: Vec<_> = (0..count)
             .map(|i| (i + 1) * width / count - i * width / count)
             .collect();
-        return Ok(
-            json!({"file":name,"x":l,"y":t,"width":width,"height":height,"scale":1,
-                "font_size":height,"kind":"fixed","text":text,"advances":[advances],"ink":packed(&ink)?,
-                "ink_palette":packed(&pixels.iter().filter(|v|**v!=bg).copied().collect::<Vec<_>>())?,
-                "background":packed(&vec![bg;16*width])?,"source_background":packed(&vec![bg;width*height])?,
-                "source_ink_rows":vec![fg;height],"shadow":null,"atlas":null,"styles":{},
-                "limits":area,"placement":{"align":"left","bounds":area},"exact_local":true,"manual_solid":true,"local_colors":palette
-            }),
-        );
+        let mut result = json!({"file":name,"x":l,"y":t,"width":width,"height":height,"scale":1,
+            "font_size":height,"kind":"fixed","text":text,"advances":[advances],"ink":packed(&ink)?,
+            "ink_palette":packed(&pixels.iter().filter(|v|**v!=bg).copied().collect::<Vec<_>>())?,
+            "background":packed(&vec![bg;16*width])?,"source_background":packed(&vec![bg;width*height])?,
+            "source_ink_rows":vec![fg;height],"shadow":null,"atlas":null,"styles":{},
+            "limits":area,"placement":{"align":"left","bounds":area},"exact_local":true,"manual_solid":true
+        });
+        if let Some(p) = palette {
+            result["local_colors"] = json!(p);
+        }
+        return Ok(result);
     }
     let w = img.image.width() as usize;
     let h = img.image.height() as usize;
@@ -241,6 +311,14 @@ pub fn region(img: &Raster, name: &str, area: [i32; 4], text: &str) -> Result<Va
 }
 pub fn recognize(img: &Raster, name: &str, modules: &Path) -> Result<Vec<Value>> {
     scan(img, name, &fonts(modules)?)
+}
+pub(crate) fn recognize_scoped(
+    img: &Raster,
+    name: &str,
+    modules: &Path,
+    allow_local: bool,
+) -> Result<Vec<Value>> {
+    scan_with_local(img, name, &fonts(modules)?, allow_local)
 }
 fn scan(img: &Raster, name: &str, fonts: &Fonts) -> Result<Vec<Value>> {
     scan_with_local(img, name, fonts, true)
@@ -307,8 +385,10 @@ fn scan_with_local(
                         line.push(c);
                     }
                     if local::valid_japanese(&line)
-                        && !cols[start.saturating_sub(3)..start].iter().any(|m| *m != 0)
-                        && !cols[x..(x + 3).min(w)].iter().any(|m| *m != 0)
+                        && !cols[start.saturating_sub(size + 2)..start]
+                            .iter()
+                            .any(|m| *m != 0)
+                        && !cols[x..(x + size + 2).min(w)].iter().any(|m| *m != 0)
                     {
                         let area = [start as i32, y as i32, x as i32, (y + size) as i32];
                         let source: Vec<_> = (y..y + size)
@@ -452,9 +532,13 @@ pub fn prepare(p: &Paths, modules: &Path, folder: &Path, out: &Events) -> Result
         map(f).any(|(key, uses)| {
             let key = key.to_lowercase();
             (key == full || key == base)
-                && list(uses)
-                    .iter()
-                    .any(|u| raster::num(&u["Item1"]) != 0 || raster::num(&u["Item2"]) != 0)
+                && uses.as_array().is_none_or(|us| {
+                    us.iter().any(|u| {
+                        u["Item1"].as_i64() != Some(0)
+                            || u["Item2"].as_i64() != Some(0)
+                            || u.get("Item3").is_none()
+                    })
+                })
         })
     };
     for (i, batch) in names.chunks(64).enumerate() {
@@ -485,7 +569,7 @@ pub fn prepare(p: &Paths, modules: &Path, folder: &Path, out: &Events) -> Result
                     })?;
                 }
                 Ok(Some((
-                    json!({"source":id,"size":[img.image.width(),img.image.height()]}),
+                    json!({"source":id,"size":[img.image.width(),img.image.height()],"local_scan":allow_local}),
                     rows,
                 )))
             })

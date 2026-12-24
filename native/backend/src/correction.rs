@@ -43,7 +43,14 @@ pub fn change(
         "add" => {
             let b = area.context("请先框选文字")?;
             if text.trim().is_empty() {
-                let detected = recognition::recognize(&img, file, modules)?;
+                let detected = recognition::recognize_scoped(
+                    &img,
+                    file,
+                    modules,
+                    p.album.records[file]["local_scan"]
+                        .as_bool()
+                        .unwrap_or(false),
+                )?;
                 add.extend(
                     detected
                         .into_iter()
@@ -128,7 +135,14 @@ pub fn change(
             add.push(recognition::region(&img, file, [mid, t, r, b], right)?);
         }
         "rescan" | "reset" => {
-            add = recognition::recognize(&img, file, modules)?;
+            add = recognition::recognize_scoped(
+                &img,
+                file,
+                modules,
+                p.album.records[file]["local_scan"]
+                    .as_bool()
+                    .unwrap_or(false),
+            )?;
             ensure!(!add.is_empty(), "未识别到文字");
             result.clear();
         }
