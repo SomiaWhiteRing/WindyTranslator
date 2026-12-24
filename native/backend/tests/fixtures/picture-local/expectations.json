@@ -1,0 +1,547 @@
+[
+ {
+  "file": "input/01-flat.png",
+  "background": "ground-truth/01-flat.background.png",
+  "sha256": "d88c392a7fa51992792215375a8c5d034751e12d5f7c939262410ecb8d5b1a52",
+  "word": "時刻確認",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "positive",
+  "background_kind": "flat",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   0,
+   31,
+   127,
+   47
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/02-local.png",
+  "background": "ground-truth/02-local.background.png",
+  "sha256": "8b54577ae9af89ee343655cbb79e3a5a628334cc0e98f5854cef46171f7e4a43",
+  "word": "準備完了",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "positive",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/03-local-icon.png",
+  "background": "ground-truth/03-local-icon.background.png",
+  "sha256": "42ac2fc8816c21b124f3db8ce37206a3614bbf919bf242e3ebf812c60ce0d536",
+  "word": "幼虫退治",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "positive",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": [
+   78,
+   15,
+   83,
+   19
+  ],
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/04-corrupted.png",
+  "background": "ground-truth/04-corrupted.background.png",
+  "sha256": "fd476a3241f881c0c39262a282b93b32f1781e33b4dfee4c6b37f633be5368e5",
+  "word": "残り時間",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "forbid",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": true,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/05-beam-art.png",
+  "background": "ground-truth/05-beam-art.background.png",
+  "sha256": "e0ca53b7590ba97236a06303d918c0bdd0d32fed9c9e65f765354508fa6861a0",
+  "word": "━━━一",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "forbid",
+  "background_kind": "flat",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": true,
+  "star_protected_box": null,
+  "blank_holdout": [
+   0,
+   31,
+   127,
+   47
+  ],
+  "authorized_source_pixel_region": null,
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/06-shadow.png",
+  "background": "ground-truth/06-shadow.background.png",
+  "sha256": "1f7dc475221cff0816e884eaf4742352ac87018f8d380eb50b2d03bedb799dc9",
+  "word": "危険検査",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "conditional_complex",
+  "background_kind": "local",
+  "shadow": true,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": [
+   78,
+   15,
+   83,
+   19
+  ],
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   77,
+   23
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/07-gradient.png",
+  "background": "ground-truth/07-gradient.background.png",
+  "sha256": "e9911e7fc9dd1b907570220b3a495282c7ee6954c94699cb16d068f3cd5c6775",
+  "word": "毒霧注意",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "conditional_complex",
+  "background_kind": "gradient",
+  "shadow": true,
+  "gradient_ink": true,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": [
+   78,
+   15,
+   83,
+   19
+  ],
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   77,
+   23
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/08-texture.png",
+  "background": "ground-truth/08-texture.background.png",
+  "sha256": "94a2a57154ac70e665af6f08dc2a4fddcf31f2902ccc5b0f3a2e0f23b6da50fa",
+  "word": "項目選択",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "conditional_complex",
+  "background_kind": "texture",
+  "shadow": true,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   77,
+   23
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/09-lowbit4.png",
+  "background": "ground-truth/09-lowbit4.background.png",
+  "sha256": "e6e281d53187bf11e1e519397c5c9516a9e410ce312aaadc41757060dca0328c",
+  "word": "装備変更",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "positive",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 4,
+  "actual_ihdr_bit_depth": 4,
+  "transparency_index": 3
+ },
+ {
+  "file": "input/10-lowbit2.png",
+  "background": "ground-truth/10-lowbit2.background.png",
+  "sha256": "1e63b176504a2d61182ca340a88817f5e324028ffe6aea1224664130f6634f95",
+  "word": "開始確認",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "positive",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 2,
+  "actual_ihdr_bit_depth": 2,
+  "transparency_index": 3
+ },
+ {
+  "file": "input/11-random-bg.png",
+  "background": "ground-truth/11-random-bg.background.png",
+  "sha256": "49a99f727025eb1b704484139ec786f1b6de9ad4fa3662f7a5ddd6011004723e",
+  "word": "時刻確認",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "forbid",
+  "background_kind": "random",
+  "shadow": true,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": [
+   78,
+   15,
+   83,
+   19
+  ],
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   77,
+   23
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/12-blank.png",
+  "background": "ground-truth/12-blank.background.png",
+  "sha256": "f82c24af38254dc9f989f466747bcd6fac99cef07493785fd190b907bbf3cbd6",
+  "word": "",
+  "bbox_xyxy": [
+   0,
+   0,
+   0,
+   0
+  ],
+  "expected": "forbid",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": [
+   78,
+   15,
+   83,
+   19
+  ],
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": null,
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null
+ },
+ {
+  "file": "input/13-transparent-target.png",
+  "background": "ground-truth/13-transparent-target.background.png",
+  "sha256": "4accf7efe1b489d95d626d8cdf402c82c24dc182fc36fe62a89c4da697c02e04",
+  "word": "開始確認",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "conditional_complex",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 2,
+  "actual_ihdr_bit_depth": 2,
+  "transparency_index": 0,
+  "note": "透明在待恢复源底，现阶段仅支持不写或有独立透明色键恢复证明后的验证，不与透明仅在外围等同。"
+ },
+ {
+  "file": "input/14-rgb-many-colors.png",
+  "background": "ground-truth/14-rgb-many-colors.background.png",
+  "sha256": "78bc090352a83e41296eceed913578d2795421895bbfada17bd54b18e9587b55",
+  "word": "準備完了",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "positive",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null,
+  "actual_ihdr_color_type": 2,
+  "source_exact_colors": 5065
+ },
+ {
+  "file": "input/15-rgba-many-colors.png",
+  "background": "ground-truth/15-rgba-many-colors.background.png",
+  "sha256": "314bc5c264bcbb6f3ff94612b88e0261d4c999af1e89bca415de3ce6105002c5",
+  "word": "準備完了",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "positive",
+  "background_kind": "local",
+  "shadow": false,
+  "gradient_ink": false,
+  "partial_unknown_glyph": false,
+  "beam_art": false,
+  "star_protected_box": null,
+  "blank_holdout": [
+   40,
+   24,
+   85,
+   30
+  ],
+  "authorized_source_pixel_region": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "encoding_preserve_RGBA_outside_authorized_region": true,
+  "bits": 8,
+  "actual_ihdr_bit_depth": 8,
+  "transparency_index": null,
+  "actual_ihdr_color_type": 6,
+  "source_exact_colors": 5065
+ }
+]

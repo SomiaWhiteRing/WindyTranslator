@@ -1,0 +1,134 @@
+[
+ {
+  "file": "input/01-tight-row-gradient-panel.png",
+  "background": "ground-truth/01-tight-row-gradient-panel.background.png",
+  "sha256": "17286054c9dc89ee27bd9a3b13dc5db5550c215e0781bc77c1bc0c063fe7200e",
+  "word": "いっこいっこ",
+  "bbox_xyxy": [
+   38,
+   13,
+   86,
+   21
+  ],
+  "expected": "full_writable_field_when_remote_paper_supported",
+  "condition": "clean",
+  "panel_exact_top_scanline": [
+   38,
+   13,
+   86,
+   14
+  ],
+  "ink": 60,
+  "shadow": 48,
+  "independent_blank_columns_inside": [
+   46,
+   53,
+   54,
+   70,
+   77,
+   78
+  ],
+  "advance_cells": [
+   8,
+   8,
+   8,
+   8,
+   8,
+   8
+  ],
+  "protected_graphic_bbox": [
+   87,
+   15,
+   90,
+   18
+  ]
+ },
+ {
+  "file": "input/02-contradictory-visible-paper.png",
+  "background": "ground-truth/02-contradictory-visible-paper.background.png",
+  "sha256": "fe62691b70f49dd0497b0009d12f69f3ce47d0596f8237675c3d1d2878956e7e",
+  "word": "いっこいっこ",
+  "bbox_xyxy": [
+   38,
+   13,
+   86,
+   21
+  ],
+  "expected": "reject_auto",
+  "condition": "dither",
+  "panel_exact_top_scanline": [
+   38,
+   13,
+   86,
+   14
+  ],
+  "ink": 60,
+  "shadow": 48,
+  "independent_blank_columns_inside": [
+   46,
+   53,
+   54,
+   70,
+   77,
+   78
+  ],
+  "advance_cells": [
+   8,
+   8,
+   8,
+   8,
+   8,
+   8
+  ],
+  "protected_graphic_bbox": [
+   87,
+   15,
+   90,
+   18
+  ]
+ },
+ {
+  "file": "input/03-damaged-glyph-no-field.png",
+  "background": "ground-truth/03-damaged-glyph-no-field.background.png",
+  "sha256": "69856962a87e0d04104e0a9c92288f659851837993d053e2f80852af50b7aa37",
+  "word": "いっこいっこ",
+  "bbox_xyxy": [
+   38,
+   13,
+   86,
+   21
+  ],
+  "expected": "reject_auto",
+  "condition": "damage",
+  "panel_exact_top_scanline": [
+   38,
+   13,
+   86,
+   14
+  ],
+  "ink": 60,
+  "shadow": 48,
+  "independent_blank_columns_inside": [
+   46,
+   53,
+   54,
+   70,
+   77,
+   78
+  ],
+  "advance_cells": [
+   8,
+   8,
+   8,
+   8,
+   8,
+   8
+  ],
+  "protected_graphic_bbox": [
+   87,
+   15,
+   90,
+   18
+  ]
+ }
+]

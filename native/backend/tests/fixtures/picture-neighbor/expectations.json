@@ -1,0 +1,66 @@
+[
+ {
+  "file": "input/01-tall-shadow-colored-divider.png",
+  "background": "ground-truth/01-tall-shadow-colored-divider.background.png",
+  "sha256": "fcecf4d635684557894e15591e35bca8f242cec499c6ff7a3191b7062965fb98",
+  "word": "項目選択",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "one_complete_field",
+  "condition": "divider",
+  "source_shadow_index": 2,
+  "source_main_ink_index": 1
+ },
+ {
+  "file": "input/02-distinct-arrow-same-shadow.png",
+  "background": "ground-truth/02-distinct-arrow-same-shadow.background.png",
+  "sha256": "b552f51917c1e39d23a6f4dcf210ff4821b5514cfddd612766b1a6a503535eb2",
+  "word": "項目選択",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "one_complete_field",
+  "condition": "arrow",
+  "source_shadow_index": 2,
+  "source_main_ink_index": 1
+ },
+ {
+  "file": "input/03-short-same-ink-stroke.png",
+  "background": "ground-truth/03-short-same-ink-stroke.background.png",
+  "sha256": "fd23f30b1cdd0994b0abc32e35ae1cdb069c269d90dfb82fd8e6b45e8378c892",
+  "word": "項目選択",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "forbid_partial",
+  "condition": "short_ink",
+  "source_shadow_index": 2,
+  "source_main_ink_index": 1
+ },
+ {
+  "file": "input/04-preceding-real-word-same-shadow.png",
+  "background": "ground-truth/04-preceding-real-word-same-shadow.background.png",
+  "sha256": "f3ea4adf3fd80561e67adfd1f23b40cde144f3da9729249768ad57409bde87bc",
+  "word": "項目選択",
+  "bbox_xyxy": [
+   44,
+   14,
+   76,
+   22
+  ],
+  "expected": "forbid_partial",
+  "condition": "preceding",
+  "source_shadow_index": 2,
+  "source_main_ink_index": 1
+ }
+]

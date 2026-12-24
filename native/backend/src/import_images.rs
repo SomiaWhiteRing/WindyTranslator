@@ -107,6 +107,12 @@ impl Plan {
                         if a.placements[k].is_object() {
                             let after = raster::rect(r, &a.placements[k])
                                 .map(|v| v * raster::num(&r["scale"]).max(1));
+                            for area in list(&a.decisions[name]["protected"]) {
+                                ensure!(
+                                    !overlap(after, serde_json::from_value(area.clone())?),
+                                    "译文触及保护区"
+                                );
+                            }
                             for other in ids {
                                 if other != k {
                                     ensure!(

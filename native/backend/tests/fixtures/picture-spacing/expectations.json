@@ -1,0 +1,158 @@
+[
+ {
+  "file": "input/gap1.png",
+  "background": "ground-truth/gap1.background.png",
+  "sha256": "c2c20aaf61dc2b6e17eab4fafbff75c3ac61176deff3e823332c34a616437834",
+  "word": "準備 完了",
+  "bbox_xyxy": [
+   42,
+   14,
+   75,
+   22
+  ],
+  "expected": "whole_field_or_uncertain",
+  "gap_pixels": 1,
+  "note": "Single semantic status phrase intentionally has spacing; pixel input alone contains neither UI usage nor explicit column labels. Do not present true fragments as complete automatic fields."
+ },
+ {
+  "file": "input/gap2.png",
+  "background": "ground-truth/gap2.background.png",
+  "sha256": "023a4c4bf1c8f7c7e1912cc87fc82d04e4b3676bfa318d19801656a285a10ab0",
+  "word": "準備 完了",
+  "bbox_xyxy": [
+   42,
+   14,
+   76,
+   22
+  ],
+  "expected": "whole_field_or_uncertain",
+  "gap_pixels": 2,
+  "note": "Single semantic status phrase intentionally has spacing; pixel input alone contains neither UI usage nor explicit column labels. Do not present true fragments as complete automatic fields."
+ },
+ {
+  "file": "input/gap4.png",
+  "background": "ground-truth/gap4.background.png",
+  "sha256": "70724b79f03ab18db66b250bb412984f7e8f62291793ff20fce933c0a855fe7c",
+  "word": "準備 完了",
+  "bbox_xyxy": [
+   42,
+   14,
+   78,
+   22
+  ],
+  "expected": "whole_field_or_uncertain",
+  "gap_pixels": 4,
+  "note": "Single semantic status phrase intentionally has spacing; pixel input alone contains neither UI usage nor explicit column labels. Do not present true fragments as complete automatic fields."
+ },
+ {
+  "file": "input/gap8.png",
+  "background": "ground-truth/gap8.background.png",
+  "sha256": "8a8d61b9e0c931056f05b034f8fed93e614575b63133f304d5fa6af334fea441",
+  "word": "準備 完了",
+  "bbox_xyxy": [
+   42,
+   14,
+   82,
+   22
+  ],
+  "expected": "whole_field_or_uncertain",
+  "gap_pixels": 8,
+  "note": "Single semantic status phrase intentionally has spacing; pixel input alone contains neither UI usage nor explicit column labels. Do not present true fragments as complete automatic fields."
+ },
+ {
+  "file": "input/divider.png",
+  "background": "ground-truth/divider.background.png",
+  "sha256": "ae7044e8feabe227c98af753c5ac87de0c58ebc6ec6e964f4a15ec1479547f05",
+  "word": "準備 ／ 完了",
+  "expected": "two_independent_fields_with_visual_separator",
+  "expected_fields": [
+   {
+    "text": "準備",
+    "bbox_xyxy": [
+     42,
+     14,
+     58,
+     22
+    ]
+   },
+   {
+    "text": "完了",
+    "bbox_xyxy": [
+     66,
+     14,
+     82,
+     22
+    ]
+   }
+  ],
+  "independent_separator_bbox": [
+   62,
+   8,
+   63,
+   31
+  ],
+  "gap_pixels": 8
+ },
+ {
+  "file": "input/independent-paper.png",
+  "background": "ground-truth/independent-paper.background.png",
+  "sha256": "78ba5d5b82aa5f504e9f43d38cb0bfcb31fa4fc6cf05c694eea3cdbb9f774135",
+  "word": "準備 ／ 完了",
+  "expected": "two_independent_fields_with_visual_separator",
+  "expected_fields": [
+   {
+    "text": "準備",
+    "bbox_xyxy": [
+     42,
+     14,
+     58,
+     22
+    ]
+   },
+   {
+    "text": "完了",
+    "bbox_xyxy": [
+     66,
+     14,
+     82,
+     22
+    ]
+   }
+  ],
+  "independent_separator_bbox": [
+   63,
+   8,
+   97,
+   31
+  ],
+  "gap_pixels": 8
+ },
+ {
+  "file": "input/tracking1.png",
+  "background": "ground-truth/tracking1.background.png",
+  "sha256": "c481a48220ca4a05b71854fbc2e0afde194b2744b805fab67a855cab1f385b4d",
+  "word": "準備完了",
+  "expected": "whole_field_with_constant_tracking",
+  "bbox_xyxy": [
+   42,
+   14,
+   77,
+   22
+  ],
+  "source_tracking_pixels": 1
+ },
+ {
+  "file": "input/tracking2.png",
+  "background": "ground-truth/tracking2.background.png",
+  "sha256": "c5d27a4f62b16373f58ef177ad11a5b51242298921240f61713a4b2a280d7b7a",
+  "word": "準備完了",
+  "expected": "whole_field_with_constant_tracking",
+  "bbox_xyxy": [
+   42,
+   14,
+   80,
+   22
+  ],
+  "source_tracking_pixels": 2
+ }
+]
