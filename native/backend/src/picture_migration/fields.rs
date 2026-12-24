@@ -1240,14 +1240,83 @@ fn panel_runs(
 /// that rule to swallow an independently proposed pair of complete
 /// adjacent multi-line sentences: the whole band must be accounted for,
 /// and every physical cut must follow an actual observed sentence mark.
-fn fully_partitioned_sentences(band: &[usize], groups: &[Vec<usize>], words: &[String]) -> bool {
+fn terminal_cut(im: &ScanImage, p: &ProvedLine, word: &str) -> bool {
+    if !finish(word) {
+        return false;
+    }
+    let Some(g) = p.line.letters.last() else {
+        return false;
+    };
+    let ends = |c: char| matches!(c, '。' | '｡' | '！' | '？' | '!' | '?');
+    if !g.ch().is_some_and(ends)
+        || g.hit.shape.area == 0
+        || g.hit.shape.clipped
+        || (g.unresolved && !g.hit.shape.variants.iter().all(|v| ends(v.ch)))
+        || p.line.unread.iter().any(|r| r.right > g.hit.left)
+    {
+        return false;
+    }
+    if p.paper.is_some() {
+        return complete_side(im, p, &[], false);
+    }
+    // Another unknown character in the row can prevent the complete
+    // plate proof. A cut is still observable if the actual terminal
+    // glyph and its independent exposed tail prove their own boundary.
+    let Ok(y0) = usize::try_from(p.line.top) else {
+        return false;
+    };
+    let Ok(start) = usize::try_from(g.origin()) else {
+        return false;
+    };
+    let Ok(x) = usize::try_from(g.end().max(g.hit.right as i32)) else {
+        return false;
+    };
+    let size = usize::from(p.line.size);
+    let y1 = (y0 + size).min(im.height);
+    let limit = p.line.column_end.unwrap_or(im.width).min(im.width);
+    if y1 - y0 != size || x > limit || start >= x {
+        return false;
+    }
+    if x == limit {
+        return limit == im.width || p.line.column_end.is_some();
+    }
+    let right = (x + size).min(limit);
+    let ink = |u: usize, v: usize| {
+        let dy = v as i32 - g.hit.top;
+        g.hit.left <= u
+            && u < g.hit.right
+            && dy >= 0
+            && dy < i32::from(g.hit.shape.height)
+            && g.hit.shape.columns[u - g.hit.left] & (1u16 << dy) != 0
+    };
+    (y0..y1).all(|v| {
+        im.pixel(x, v).is_some_and(|c| {
+            (x..right).all(|u| im.pixel(u, v) == Some(c))
+                && (start..x).any(|u| {
+                    im.pixel(u, v) == Some(c)
+                        && !ink(u, v)
+                        && !(u > 0 && v > 0 && ink(u - 1, v - 1))
+                })
+        })
+    })
+}
+fn fully_partitioned_sentences(
+    im: &ScanImage,
+    rows: &[ProvedLine],
+    band: &[usize],
+    groups: &[Vec<usize>],
+    words: &[String],
+) -> bool {
     let mut k = 0;
     let mut parts = 0;
     while k < band.len() {
         let Some(g) = groups
             .iter()
             .filter(|g| g.len() >= 2 && g.len() < band.len() && band[k..].starts_with(g.as_slice()))
-            .filter(|g| k + g.len() == band.len() || finish(&words[*g.last().unwrap()]))
+            .filter(|g| {
+                k + g.len() == band.len()
+                    || terminal_cut(im, &rows[*g.last().unwrap()], &words[*g.last().unwrap()])
+            })
             .max_by_key(|g| g.len())
         else {
             return false;
@@ -1325,7 +1394,7 @@ fn field_groups(
                     >= 2
                 && band.iter().any(|&i| words[i].chars().count() >= 4)
             {
-                if !fully_partitioned_sentences(band, groups, words) {
+                if !fully_partitioned_sentences(im, rows, band, groups, words) {
                     groups.push(band.clone());
                 }
             }
@@ -2408,6 +2477,42 @@ mod pipeline_regressions {
                 .map(|f| (&f.text, f.status, &f.issues))
                 .collect::<Vec<_>>()
         );
+        let mut cells = cat.cells.clone();
+        let original = cells.iter().find(|g| g.ch == '｡').unwrap().clone();
+        cells.push(GlyphCell {
+            ch: '丸',
+            ..original
+        });
+        let ambiguous = GlyphCatalog::from_cells(cells, vec![]);
+        let fs = scan(&im, &ambiguous);
+        assert!(
+            !fs.iter().any(|f| f.status == FieldStatus::Confirmed
+                && (f.text.starts_with(a) || f.text.starts_with(c))),
+            "an actual non-terminal competing codepoint cannot authorize the cut: {:?}",
+            fs.iter()
+                .map(|f| (&f.text, f.status, &f.issues))
+                .collect::<Vec<_>>()
+        );
+        // The very same terminator may still have unaccounted original
+        // ink beside it. Neither its chosen reading nor the intact later
+        // rows can supply the missing ownership proof.
+        let hit = locator::locate(&im, &cat).unwrap();
+        let lines = joining::join(&im, &hit, &cat).unwrap();
+        let terminal = lines.iter().find(|l| l.top == 17 && l.text() == b).unwrap();
+        let proved = paper::prove_line(
+            &im,
+            terminal,
+            &SystemTables::default(),
+            "terminal source tail fixture",
+        );
+        assert!(super::terminal_cut(&im, &proved, b));
+        let mut unread = proved.clone();
+        let x = unread.line.letters.last().unwrap().hit.right;
+        unread
+            .line
+            .unread
+            .push(Rect::new(x, 18, (x + 3).min(im.width), 22));
+        assert!(!super::terminal_cut(&im, &unread, b));
         let b2 = "静かな月の光が山に落ちる";
         let (im, cat) = twelve_source(
             &[(8, 1, a), (8, 17, b2), (8, 33, c), (8, 49, d), (8, 65, e)],
