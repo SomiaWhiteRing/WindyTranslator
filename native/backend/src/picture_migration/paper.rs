@@ -1132,14 +1132,31 @@ pub(crate) fn prove_line(
             results.append(&mut p)
         }
     }
-    if results.is_empty() {
-        // A real nominal cell sometimes contains the entire actual cast,
-        // including its last row/column. Do not needlessly claim the next
-        // packed cell as paper. Only try the tight rectangle when even the
-        // translated complete primary footprint physically fits it.
-        if actual.iter().all(|&(x, y)| base.contains(x + 1, y + 1)) {
-            if let Ok(mut p) = with_layers(image, line, base, &actual, 1, tables, identity) {
-                results.append(&mut p);
+    {
+        // The nominal typographic band includes blank bearings/scanlines.
+        // The physical cast or rim may extend one axis but already fit the
+        // other. A coupled +1 width/+1 height incorrectly makes the next
+        // independent source row or panel part of the proposed paper.
+        //
+        // The alternative domain is the union of the nominal cell and the
+        // complete actual ink's effect envelope, not an arbitrary erosion.
+        // In-frame effect points are never truncated to obtain a proof.
+        for (shape, exp) in [
+            (1, (0, 0, 1, 1)),
+            (2, (1, 1, 1, 1)),
+            (3, (1, 1, 1, 1)),
+            (4, (2, 2, 2, 2)),
+            (5, (1, 1, 2, 2)),
+        ] {
+            let r = base.union(expanded(known, image, exp.0, exp.1, exp.2, exp.3));
+            if r == expanded(base, image, exp.0, exp.1, exp.2, exp.3)
+                || r.left < line.column_start
+                || line.column_end.is_some_and(|x| r.right > x)
+            {
+                continue;
+            }
+            if let Ok(mut proved) = with_layers(image, line, r, &actual, shape, tables, identity) {
+                results.append(&mut proved);
             }
         }
     }
@@ -1190,6 +1207,119 @@ mod tests {
         )
         .unwrap()
     }
+    #[test]
+    fn measured_effect_envelope_extends_width_without_claiming_next_physical_row() {
+        use std::sync::Arc;
+        let (w, h) = (38, 24);
+        let bg = [37, 60, 82, 255];
+        let pen = [233, 241, 250, 255];
+        let cast = [19, 19, 20, 255];
+        let foreign = [144, 19, 43, 255];
+        let cols = vec![
+            0b001111111110,
+            0b000100010010,
+            0b001101011110,
+            0b000100010000,
+            0b000111110010,
+            0b000101011100,
+            0b000100010000,
+            0b000111110010,
+            0b001101111110,
+            0b000101001000,
+            0b000100011110,
+            0b001111111110,
+        ];
+        let variants = vec![GlyphVariant {
+            face: 0,
+            ch: '界',
+            bearing: 0,
+            advance: 12,
+            bold: false,
+            cropped_bottom: vec![],
+            missing_column: 0,
+            kind: VariantKind::Exact,
+        }];
+        let shape = Arc::new(GlyphShape {
+            height: 12,
+            area: cols.iter().map(|v: &u16| v.count_ones() as usize).sum(),
+            columns: cols.clone(),
+            variants: variants.clone(),
+            anchor: true,
+            clipped: false,
+        });
+        let letters = (0..2)
+            .map(|i| Letter {
+                hit: GlyphHit {
+                    top: 4,
+                    left: 4 + i * 12,
+                    right: 16 + i * 12,
+                    shape: shape.clone(),
+                    planes: vec![],
+                    baseline: 4,
+                    line_size: 12,
+                },
+                variant: Some(variants[0].clone()),
+                dy: 0,
+                unresolved: false,
+            })
+            .collect::<Vec<_>>();
+        let line = Line {
+            top: 4,
+            size: 12,
+            letters,
+            column_end: None,
+            column_start: 0,
+            strip: false,
+            unread: vec![],
+        };
+        let mut raw = vec![bg; w * h];
+        let ink = raw_ink(&image(w, h, raw.clone()), &line).unwrap();
+        let set = ink.iter().copied().collect::<HashSet<_>>();
+        for &(x, y) in &ink {
+            raw[(y + 1) * w + x + 1] = cast;
+        }
+        for &(x, y) in &ink {
+            raw[y * w + x] = pen
+        }
+        // Separate panel below the nominal row. Its original pixels must
+        // not be included in the recovered paper or erased.
+        for x in 0..w {
+            raw[16 * w + x] = foreign
+        }
+        let im = image(w, h, raw.clone());
+        let p = prove_line(&im, &line, &SystemTables::default(), "source");
+        assert!(p.issue.is_none(), "{:?}", p.issue);
+        assert_eq!(p.rect, Rect::new(4, 4, 29, 16));
+        assert_eq!(p.ink.count(), ink.len());
+        let shadow = p
+            .layers
+            .iter()
+            .find(|l| l.kind == LayerKind::Shadow)
+            .unwrap();
+        assert_eq!(
+            shadow.mask.count(),
+            ink.iter()
+                .filter(|&&(x, y)| !set.contains(&(x + 1, y + 1)))
+                .count()
+        );
+        let paper = p.paper.unwrap();
+        let mut paint = PixelMask::zeros(p.rect).unwrap();
+        for layer in &p.layers {
+            for (i, &v) in layer.mask.bits.iter().enumerate() {
+                paint.bits[i] |= v
+            }
+        }
+        revalidate_paper(&im, &paint, &paper, &SystemTables::default(), "source").unwrap();
+        assert!(paper.pixels.iter().all(|p| p.rgba == bg));
+        // An unexplained source pixel inside the actual effect domain must
+        // still invalidate the same proposed source.
+        raw[4 * w + 4] = foreign;
+        let bad = image(w, h, raw);
+        assert!(prove_line(&bad, &line, &SystemTables::default(), "source")
+            .issue
+            .is_some());
+    }
+
     #[test]
     fn phases_require_exact_independent_pixels() {
         let bg = |x: usize, y: usize| {
