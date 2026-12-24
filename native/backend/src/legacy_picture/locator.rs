@@ -471,10 +471,19 @@ mod tests {
         let file = std::env::var_os("WINDY_LEGACY_LOCATOR_ORACLE").context("old locator oracle")?;
         let all: Value = serde_json::from_slice(&std::fs::read(file)?)?;
         let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
+        let all_faces = all["font_mode"] == "all";
         let cells = super::super::font::glyph_cells(&modules, None)?
             .into_iter()
-            .filter(|g| g.face == 0)
+            .filter(|g| all_faces || g.face == 0)
             .collect::<Vec<_>>();
+        if all_faces {
+            for face in 0..5 {
+                ensure!(
+                    cells.iter().any(|g| g.face == face),
+                    "actual source font profile {face} missing"
+                );
+            }
+        }
         let idx = LegacyFontIndex::from_cells(&cells);
         for a in all["argsorts"].as_array().unwrap() {
             let x = serde_json::from_value::<Vec<i64>>(a["int"].clone())?;
