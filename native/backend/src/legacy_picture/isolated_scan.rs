@@ -53,6 +53,7 @@ struct ScanConfig {
     output: PathBuf,
     encoding: String,
     japanese: bool,
+    catalog: bool,
 }
 fn sha(b: &[u8]) -> String {
     format!("{:x}", Sha256::digest(b))
@@ -384,7 +385,8 @@ fn run(cfg: ScanConfig) -> Result<Value> {
     );
     let mut count = 0usize;
     let mut stage_counts = BTreeMap::<String, usize>::new();
-    let result = scan_project_with_context(
+    let mut excluded_roles = BTreeMap::<String, Vec<super::native_source_types::Rect>>::new();
+    let mut result = scan_project_with_context(
         &inputs,
         &original_path,
         &cfg.encoding,
@@ -392,8 +394,32 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         true,
         || Ok(()),
         |im, call| {
-            let (returned, mut pending, review, trace) =
-                trace_with_result(im, &tables, &index, call.sheet, call.pending, call.review)?;
+            let reader =
+                || trace_with_result(im, &tables, &index, call.sheet, call.pending, call.review);
+            let (traced, exclusions) = if cfg.catalog {
+                super::joining::capture_original_exclusions(reader)
+            } else {
+                (reader(), vec![])
+            };
+            let (returned, mut pending, review, trace) = traced?;
+            if !matches!(call.kind, super::project_scan::CallKind::GridDiagnostic) {
+                for b in exclusions {
+                    if b[0] >= 0 && b[1] >= 0 && b[2] > b[0] && b[3] > b[1] {
+                        let r = super::native_source_types::Rect::new(
+                            call.rect[0] + b[0] as usize,
+                            call.rect[1] + b[1] as usize,
+                            call.rect[0] + b[2] as usize,
+                            call.rect[1] + b[3] as usize,
+                        );
+                        if r.right <= call.rect[2] && r.bottom <= call.rect[3] {
+                            excluded_roles
+                                .entry(call.source.to_owned())
+                                .or_default()
+                                .push(r);
+                        }
+                    }
+                }
+            }
             count += 1;
             let kind = match call.kind {
                 super::project_scan::CallKind::Whole => "whole",
@@ -443,6 +469,12 @@ fn run(cfg: ScanConfig) -> Result<Value> {
     )?;
     stages.flush()?;
     drop(stages);
+    for (name, mut rows) in excluded_roles {
+        let out = result.protected_roles.entry(name).or_default();
+        out.append(&mut rows);
+        out.sort();
+        out.dedup();
+    }
     ensure!(
         !original_path.exists(),
         "scan-only operation created original backups"
@@ -490,7 +522,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         hash_file(&font)?.0 == manifest.misaki_sha256,
         "font source changed during scan"
     );
-    let names = [
+    let mut names = vec![
         "metadata.json",
         "stages.jsonl",
         "inventory.json",
@@ -499,6 +531,87 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         "diagnostics.json",
         "program-roles.json",
     ];
+    let mut catalog_summary = Value::Null;
+    if cfg.catalog {
+        // Optional *same* fresh original reader result, exact production native
+        // authority and protected original exclusions. No second recognition,
+        // translation, original backup staging, or source write is performed.
+        let protected = super::runtime::blocking_review_rects(&result);
+        let catalog = super::catalog_export::build_catalog(
+            &inputs,
+            &result,
+            &tables,
+            &original_path,
+            &cfg.encoding,
+            cfg.japanese,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            &protected,
+        )?;
+        let old_formal = result.regions.values().map(Vec::len).sum::<usize>();
+        let authorized = catalog.layout["assets"]
+            .as_object()
+            .context("missing actual schema3 assets")?
+            .len();
+        let mut pending_fields = 0usize;
+        let mut pending_reviews = 0usize;
+        let mut reasons = BTreeMap::<String, usize>::new();
+        let mut per_resource = BTreeMap::<String, Value>::new();
+        for (name, rows) in &catalog.pending {
+            let mut f = 0;
+            let mut r = 0;
+            for row in rows {
+                if row["kind"] == "fresh-reader-field-without-native-write-proof" {
+                    f += 1;
+                    *reasons
+                        .entry(
+                            row["reason"]
+                                .as_str()
+                                .unwrap_or("unknown native proof refusal")
+                                .to_owned(),
+                        )
+                        .or_default() += 1;
+                } else {
+                    r += 1;
+                }
+            }
+            pending_fields += f;
+            pending_reviews += r;
+            per_resource.insert(name.clone(), json!({"write_pending":f,"reader_review":r}));
+        }
+        ensure!(
+            old_formal == authorized + pending_fields,
+            "fresh original reader accounting differs from actual catalog"
+        );
+        catalog_summary = json!({"schema":3,"scope":"actual independent native source write authority after unmodified f788 reader; no translated target write attempted","reader_formal":old_formal,"write_authorized":authorized,"write_pending":pending_fields,"reader_review":pending_reviews,"pending_reasons":reasons,"pending_by_resource":per_resource,"block_key_count":catalog.blocks.len(),"source_roles_count":result.protected_roles.values().map(Vec::len).sum::<usize>(),"blocking_review_rect_count":protected.values().map(Vec::len).sum::<usize>()});
+        write_new(&output.join("fresh-catalog-layout.json"), &catalog.layout)?;
+        write_new(&output.join("fresh-catalog-blocks.json"), &catalog.blocks)?;
+        write_new(&output.join("fresh-catalog-pending.json"), &catalog.pending)?;
+        write_new(
+            &output.join("fresh-catalog-inventory.json"),
+            &catalog.inventory,
+        )?;
+        write_new(&output.join("fresh-catalog-summary.json"), &catalog_summary)?;
+        names.extend([
+            "fresh-catalog-layout.json",
+            "fresh-catalog-blocks.json",
+            "fresh-catalog-pending.json",
+            "fresh-catalog-inventory.json",
+            "fresh-catalog-summary.json",
+        ]);
+        ensure!(
+            !original_path.exists(),
+            "scan-only catalog created an original backup"
+        );
+        ensure!(
+            verify_source(&game, &manifest)? == sources,
+            "original source changed during catalog proof"
+        );
+        ensure!(
+            sha(&fs::read(&frames)?) == manifest.frame_sha256,
+            "actual frame index changed during catalog proof"
+        );
+    }
     let files = names
         .into_iter()
         .map(|name| Ok((name.to_owned(), hash_file(&output.join(name))?.0)))
@@ -509,10 +622,13 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         .values()
         .map(|v| v["candidates"].as_array().map_or(0, Vec::len))
         .sum::<usize>();
-    let receipt = json!({"schema":1,"ok":true,"source_unchanged":true,"source_manifest_sha256":manifest_sha,"frame_sha256":manifest.frame_sha256,"compiled_test_sha256":binary,"revision":manifest.revision,
+    let mut receipt = json!({"schema":1,"ok":true,"source_unchanged":true,"source_manifest_sha256":manifest_sha,"frame_sha256":manifest.frame_sha256,"compiled_test_sha256":binary,"revision":manifest.revision,
         "source_count":sources.len(),"native_count":inputs.files.len(),"formal":formal,"review":review_count,
         "natural_calls":count,"call_kinds":stage_counts,"diagnostic_count":result.diagnostics.len(),"derived_files_sha256":files,
         "elapsed_seconds":started.elapsed().as_secs_f64()});
+    if cfg.catalog {
+        receipt["catalog"] = catalog_summary;
+    }
     let tmp = output.join(".receipt.tmp");
     write_new(&tmp, &receipt)?;
     fs::rename(&tmp, output.join("receipt.json"))?;
@@ -522,7 +638,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
 /// Build and run the ordinary Windows backend test executable explicitly:
 /// --ignored --exact legacy_picture::isolated_scan::actual_legacy_scan_only
 /// Required env: GAME, MODULES, FRAMES, MANIFEST, OUTPUT, ENCODING, JAPANESE
-/// prefixed by WINDY_LEGACY_SCAN_. The operator authorizes the isolated input
+/// prefixed by WINDY_LEGACY_SCAN_. Optional CATALOG=1 derives actual schema3 write authority in the same attempt. The operator authorizes the isolated input
 /// root and supplies the exact verified Rewriter frame JSON and manifest.
 /// No credentials, browser, game process or network is needed.
 #[test]
@@ -539,6 +655,11 @@ fn actual_legacy_scan_only() -> Result<()> {
         manifest: var("MANIFEST")?.into(),
         output: var("OUTPUT")?.into(),
         encoding: var("ENCODING")?,
+        catalog: match std::env::var("WINDY_LEGACY_SCAN_CATALOG").ok().as_deref() {
+            None | Some("0") => false,
+            Some("1") => true,
+            _ => anyhow::bail!("CATALOG must be 0 or 1"),
+        },
         japanese: match var("JAPANESE")?.as_str() {
             "1" => true,
             "0" => false,
