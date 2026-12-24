@@ -1,6 +1,7 @@
 //! Lossless image source and immutable absolute-coordinate patch planning.
 //! The original raster is never quantized. Indexed pixels retain their
 //! physical palette identities, including duplicate RGBA entries.
+use super::types::MAX_SOURCE_PIXELS;
 use super::types::{
     FrameTransform, PixelColor, PixelEdit, Rect, Rgba, ScanImage, SourceFormat, SourceIdentity,
 };
