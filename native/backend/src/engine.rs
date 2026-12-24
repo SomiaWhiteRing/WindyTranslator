@@ -466,6 +466,37 @@ fn rename(p: &Paths, modules: &Path, code: &str, out: &Events) -> Result<()> {
     let dir = tempfile::tempdir_in(&p.game)?;
     let stage = dir.path();
     let files = lcf_copy(&p.game, stage)?;
+    // RPGRewriter -F enumerates physical resource directories, not just
+    // the LCF references. Match the original flow by staging those files
+    // before asking for its actual filename list.
+    let mut resources = vec![];
+    for folder in [
+        "Backdrop",
+        "Battle",
+        "Battle2",
+        "BattleCharSet",
+        "BattleWeapon",
+        "CharSet",
+        "ChipSet",
+        "FaceSet",
+        "Frame",
+        "GameOver",
+        "Monster",
+        "Movie",
+        "Music",
+        "Panorama",
+        "Picture",
+        "Sound",
+        "System",
+        "System2",
+        "Title",
+    ] {
+        let src = p.game.join(folder);
+        if src.is_dir() {
+            scripts::copy_tree(&src, &stage.join(folder))?;
+            resources.push(folder);
+        }
+    }
     rewrite(
         modules,
         stage,
@@ -501,34 +532,6 @@ fn rename(p: &Paths, modules: &Path, code: &str, out: &Events) -> Result<()> {
         input.push_str("\r\n");
     }
     fs::write(stage.join("input.txt"), input.as_bytes())?;
-    let mut resources = vec![];
-    for folder in [
-        "Backdrop",
-        "Battle",
-        "Battle2",
-        "BattleCharSet",
-        "BattleWeapon",
-        "CharSet",
-        "ChipSet",
-        "FaceSet",
-        "Frame",
-        "GameOver",
-        "Monster",
-        "Movie",
-        "Music",
-        "Panorama",
-        "Picture",
-        "Sound",
-        "System",
-        "System2",
-        "Title",
-    ] {
-        let src = p.game.join(folder);
-        if src.is_dir() {
-            scripts::copy_tree(&src, &stage.join(folder))?;
-            resources.push(folder);
-        }
-    }
     rewrite(
         modules,
         stage,
