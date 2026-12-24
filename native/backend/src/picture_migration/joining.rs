@@ -2668,12 +2668,240 @@ pub(crate) fn reserved_control(i: usize, rows: &[super::types::ProvedLine]) -> b
             && q.line.size == l.size
             && q.line.column_end.is_some()
             && q.line.letters.len() == 1
-            && q.line.letters[0].ch() == Some(paired(chars[0]))
+            && q.line.letters[0].ch().is_some_and(|c| {
+                let expected = paired(chars[0]);
+                c == expected
+                    || matches!(
+                        (c, expected),
+                        ('<', '＜') | ('＜', '<') | ('>', '＞') | ('＞', '>')
+                    )
+            })
     }) && rows.iter().any(|q| {
         q.line.top == l.top
             && q.line.column_end.is_some()
             && q.line.text().chars().any(char::is_alphanumeric)
     })
+}
+/// Literal bracket variants can disagree in codepoint while depicting
+/// the same physical *kind* of control boundary. Folding these classes
+/// proposes owners only: each Letter and its unresolved state is retained.
+fn fence_kind(c: char) -> Option<(u8, bool)> {
+    Some(match c {
+        '[' | '［' => (0, true),
+        ']' | '］' => (0, false),
+        '【' => (1, true),
+        '】' => (1, false),
+        '(' | '（' => (2, true),
+        ')' | '）' => (2, false),
+        _ => return None,
+    })
+}
+fn full_paper_gutter(im: &ScanImage, l: &Line, a: &Letter, b: &Letter) -> Option<(usize, usize)> {
+    let n = usize::from(l.size);
+    let y = usize::try_from(l.top).ok()?;
+    if a.hit.right >= b.hit.left
+        || b.hit.left > im.width
+        || y + n > im.height
+        || b.hit.left - a.hit.right < n
+    {
+        return None;
+    }
+    let bottom = (y + n + 1).min(im.height);
+    // A row-varying paper is possible, but the entire actual interval
+    // must contain identical source columns, beyond the preceding cast.
+    let mut start = a.hit.right;
+    let mut best = None;
+    for x in a.hit.right + 1..=b.hit.left {
+        if x == b.hit.left || (y..bottom).any(|yy| im.pixel(x, yy) != im.pixel(start, yy)) {
+            if x - start >= n && best.is_none_or(|(p, q)| x - start > q - p) {
+                best = Some((start, x))
+            }
+            start = x;
+        }
+    }
+    best.filter(|&(x, r)| {
+        if l.unread.iter().any(|q| q.left < r && x < q.right) {
+            return false;
+        }
+        // Equal columns can also be a painted rule or a long horizontal
+        // stroke. At each source row, the gutter's actual colour must be
+        // witnessed independently in uninked bearings on both sides.
+        let left = x.saturating_sub(n);
+        let right = (r + n).min(im.width);
+        let sample = |lo: usize, hi: usize, yy: usize, c: super::types::PixelColor| {
+            (lo..hi).any(|u| {
+                im.pixel(u, yy) == Some(c)
+                    && !l.unread.iter().any(|q| q.contains(u, yy))
+                    && !l.letters.iter().any(|g| {
+                        glyph_ink_at(&g.hit, u, yy)
+                            || (u > 0 && yy > 0 && glyph_ink_at(&g.hit, u - 1, yy - 1))
+                    })
+            })
+        };
+        (y..bottom).all(|yy| {
+            im.pixel(x, yy)
+                .is_some_and(|c| sample(left, x, yy, c) && sample(r, right, yy, c))
+        })
+    })
+}
+/// Recover independent measured button/selector slots before trying the
+/// older literal paired-mark shortcut. A wide gap alone could be a space
+/// in prose: require visible repeated closed units or the symmetric
+/// physical selector frame around three separate actual portions.
+fn raster_control_slots(im: &ScanImage, line: &Line) -> Option<Vec<Line>> {
+    if line.strip {
+        return None;
+    }
+    let letters = &line.letters;
+    let glyphs = letters
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.hit.shape.area != 0)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    if glyphs.len() < 5 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut cuts = Vec::new();
+    let mut start = glyphs[0];
+    for w in glyphs.windows(2) {
+        if let Some((l, r)) = full_paper_gutter(im, line, &letters[w[0]], &letters[w[1]]) {
+            parts.push((start, w[0] + 1));
+            cuts.push(l + (r - l) / 2);
+            start = w[1];
+        }
+    }
+    parts.push((start, glyphs.last()? + 1));
+    if parts.len() < 2 {
+        return None;
+    }
+    let closed = |a: usize, b: usize| {
+        if b - a < 3 {
+            return None;
+        }
+        let (kind, opening) = fence_kind(letters[a].ch()?)?;
+        let (k, closing) = fence_kind(letters[b - 1].ch()?)?;
+        (opening
+            && !closing
+            && kind == k
+            && letters[a + 1..b - 1]
+                .iter()
+                .any(|g| g.hit.shape.area > 0 && g.ch().is_some_and(char::is_alphanumeric)))
+        .then_some(kind)
+    };
+    let kinds = parts.iter().map(|&(a, b)| closed(a, b)).collect::<Vec<_>>();
+    let independent_small = |a: usize, b: usize| {
+        let cs = letters[a..b]
+            .iter()
+            .filter(|g| g.hit.shape.area > 0)
+            .collect::<Vec<_>>();
+        !cs.is_empty()
+            && cs.len() <= 4
+            && cs.iter().all(|g| g.ch().is_some_and(char::is_alphanumeric))
+    };
+    let n = i32::from(line.size);
+    let repeated = kinds.iter().flatten().count() >= 2
+        && kinds.windows(2).any(|v| v[0].is_some() && v[0] == v[1])
+        && parts
+            .iter()
+            .enumerate()
+            .all(|(i, &(a, b))| kinds[i].is_some() || independent_small(a, b));
+    let left_arrow = |c: char| matches!(c, '<' | '＜');
+    let right_arrow = |c: char| matches!(c, '>' | '＞');
+    let selector = if parts.len() == 3 && kinds[1].is_some() {
+        let (a, b) = parts[0];
+        let (c, d) = parts[2];
+        let x = letters[a].origin();
+        let r = letters[d - 1].end();
+        b - a >= 2
+            && d - c >= 2
+            && letters[a].ch().is_some_and(left_arrow)
+            && letters[d - 1].ch().is_some_and(right_arrow)
+            && x >= 0
+            && x <= n / 2
+            && r <= im.width as i32
+            && r >= im.width as i32 - n / 2
+            && independent_small(a + 1, b)
+            && independent_small(c, d - 1)
+            && letters[a].hit.right <= letters[a + 1].hit.left
+            && letters[d - 2].hit.right <= letters[d - 1].hit.left
+            && letters[a].end() <= letters[a + 1].origin() + 1
+            && letters[d - 2].end() <= letters[d - 1].origin() + 1
+    } else {
+        false
+    };
+    if !repeated && !selector {
+        return None;
+    }
+    // One real row containing multiple independently separated owners. A
+    // cell may remain ambiguous/pending, but ambiguity is not a reason
+    // to merge its raw pixels with the adjacent actual button.
+    let mut spans = Vec::new();
+    for (i, &(a, b)) in parts.iter().enumerate() {
+        let l = if i == 0 {
+            line.column_start
+        } else {
+            cuts[i - 1]
+        };
+        let r = if i + 1 == parts.len() {
+            line.column_end
+        } else {
+            Some(cuts[i])
+        };
+        if selector && i == 0 {
+            let end = letters[a + 1]
+                .origin()
+                .max(letters[a].hit.right as i32)
+                .max(0) as usize;
+            spans.push((a, a + 1, l, Some(end)));
+            spans.push((a + 1, b, end, r));
+        } else if selector && i + 1 == parts.len() {
+            let start = letters[b - 1]
+                .origin()
+                .max(letters[b - 2].hit.right as i32)
+                .max(0) as usize;
+            spans.push((a, b - 1, l, Some(start)));
+            spans.push((b - 1, b, start, Some(im.width)));
+        } else {
+            spans.push((a, b, l, r))
+        }
+    }
+    let mut output = Vec::new();
+    for (a, b, l, r) in spans {
+        let mut v = line.clone();
+        v.letters = letters[a..b].to_vec();
+        // Inter-control metric spacer letters are not user text and own
+        // no original ink. Only trim them at the witnessed cut itself.
+        while v.letters.first().is_some_and(|g| g.hit.shape.area == 0) {
+            v.letters.remove(0);
+        }
+        while v.letters.last().is_some_and(|g| g.hit.shape.area == 0) {
+            v.letters.pop();
+        }
+        if v.letters.is_empty() {
+            return None;
+        }
+        let limit = r.unwrap_or(im.width);
+        if v.letters
+            .iter()
+            .any(|g| g.hit.shape.area != 0 && (g.hit.left < l || g.hit.right > limit))
+        {
+            return None;
+        }
+        if line
+            .unread
+            .iter()
+            .any(|u| u.left < limit && l < u.right && (u.left < l || u.right > limit))
+        {
+            return None;
+        }
+        v.column_start = l;
+        v.column_end = r;
+        v.unread.retain(|u| u.left < limit && l < u.right);
+        output.push(v);
+    }
+    Some(output)
 }
 fn closed_buttons(line: &Line) -> Option<Vec<Line>> {
     let mut i = 0;
@@ -2973,7 +3201,11 @@ pub(crate) fn join(
         ),
     )
     .into_iter()
-    .flat_map(|l| closed_buttons(&l).unwrap_or_else(|| vec![l]))
+    .flat_map(|l| {
+        raster_control_slots(im, &l)
+            .or_else(|| closed_buttons(&l))
+            .unwrap_or_else(|| vec![l])
+    })
     .collect();
     if lines.len() == 1 && !lines[0].strip && lines[0].column_end.is_none() {
         let source = &lines[0];
@@ -3036,6 +3268,247 @@ mod initial_tests {
             ch,
             height: 12,
             columns: cols,
+        }
+    }
+    #[test]
+    fn independent_button_owners_use_full_paper_gutters_not_raw_bracket_spelling() {
+        use super::super::{fields, paper};
+        let mut cells = "赤青山川海雪重さ文中"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| test_cell(c, i + 2))
+            .collect::<Vec<_>>();
+        // Deliberately distinct raw bracket codepoints have wide bearings.
+        // Their physically large gap is not a distance between nominal
+        // glyph origins; the older literal pairing would keep them joined.
+        for (ch, left, bits) in [
+            ('[', 8, 0b0111111110u16),
+            ('［', 8, 0b0111111100),
+            (']', 1, 0b0111111110),
+            ('］', 1, 0b0111111100),
+        ] {
+            let mut cols = vec![0; 12];
+            cols[left] = bits;
+            cols[left + 1] = bits & 0b0100000010;
+            cols[left + 2] = 0b0100000010;
+            cells.push(GlyphCell {
+                face: 2,
+                ch,
+                height: 12,
+                columns: cols,
+            });
+        }
+        for mode in 0..3 {
+            let mut fonts = cells.clone();
+            if mode == 2 {
+                let open = fonts.iter().find(|g| g.ch == '[').unwrap().columns.clone();
+                let close = fonts.iter().find(|g| g.ch == ']').unwrap().columns.clone();
+                fonts.iter_mut().find(|g| g.ch == '［').unwrap().columns = open;
+                fonts.iter_mut().find(|g| g.ch == '］').unwrap().columns = close;
+            }
+            let cat = GlyphCatalog::from_cells(fonts.clone(), vec![]);
+            let (w, h) = (204usize, 16usize);
+            let y = 2;
+            let texts = ["[赤青］", "［山川]", "[海雪］"];
+            let starts = [8usize, 60, 112];
+            let mut mask = vec![false; w * h];
+            for (x, text) in starts.into_iter().zip(texts) {
+                for (i, ch) in text.chars().enumerate() {
+                    let g = fonts.iter().find(|g| g.ch == ch).unwrap();
+                    for (dx, &bits) in g.columns.iter().enumerate() {
+                        for dy in 0..12 {
+                            if bits & (1 << dy) != 0 {
+                                mask[(y + dy) * w + x + 12 * i + dx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if mode == 1 {
+                for y in 3..11 {
+                    for x in 51..60 {
+                        mask[y * w + x] = (x + y) % 3 != 0;
+                    }
+                }
+            }
+            let pal = vec![[18, 22, 30, 255], [230, 220, 190, 255], [48, 49, 52, 255]];
+            let ix = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    if mask[y * w + x] {
+                        1
+                    } else if x > 0 && y > 0 && mask[(y - 1) * w + x - 1] {
+                        2
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<u8>>();
+            let im = ScanImage::new(
+                w,
+                h,
+                ix.iter().map(|&i| pal[i as usize]).collect(),
+                Some(ix),
+                pal,
+                true,
+                FrameTransform {
+                    origin_x: 0,
+                    origin_y: 0,
+                    scale: 1,
+                },
+            )
+            .unwrap();
+            let hits = locator::locate(&im, &cat).unwrap();
+            let rows = join(&im, &hits, &cat).unwrap();
+            if mode == 0 {
+                assert_eq!(
+                    rows.len(),
+                    3,
+                    "{:?}",
+                    rows.iter().map(|l| l.text()).collect::<Vec<_>>()
+                );
+                assert!(
+                    rows.iter().zip(texts).all(|(r, t)| r.text() == t),
+                    "no bracket normalization {:?}",
+                    rows.iter().map(|l| l.text()).collect::<Vec<_>>()
+                );
+            } else if mode == 2 {
+                assert_eq!(
+                    rows.len(),
+                    3,
+                    "one codepoint ambiguity must not merge physical owners"
+                );
+                assert!(
+                    rows.iter().any(|r| r.letters.iter().any(|g| g.unresolved)),
+                    "do not guess same-shape spelling"
+                );
+            }
+            let proved = rows
+                .iter()
+                .map(|l| {
+                    paper::prove_line(&im, l, &SystemTables::default(), "separate buttons fixture")
+                })
+                .collect();
+            let fs = fields::fields(&im, proved, &[]).unwrap();
+            if mode == 0 {
+                assert_eq!(fs.len(), 3);
+                assert!(
+                    fs.iter().all(|f| f.status == FieldStatus::Confirmed),
+                    "{:?}",
+                    fs.iter()
+                        .map(|p| (&p.text, p.status, &p.issues))
+                        .collect::<Vec<_>>()
+                );
+            } else if mode == 1 {
+                assert!(!fs
+                    .iter()
+                    .any(|f| f.status == FieldStatus::Confirmed && f.text == texts[0]));
+            } else {
+                assert!(fs.iter().any(|f| f.status == FieldStatus::Pending));
+            }
+        }
+    }
+    #[test]
+    fn the_physical_selector_edges_own_arrows_separately_from_three_labels() {
+        use super::super::{fields, paper};
+        let mut cells = "赤青山川海雪<>＜＞"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| test_cell(c, i + 2))
+            .collect::<Vec<_>>();
+        for (ch, left, bits) in [('[', 8, 0b0111111110u16), ('］', 1, 0b0111111100)] {
+            let mut cols = vec![0; 12];
+            cols[left] = bits;
+            cols[left + 1] = bits & 0b0100000010;
+            cols[left + 2] = 0b0100000010;
+            cells.push(GlyphCell {
+                face: 2,
+                ch,
+                height: 12,
+                columns: cols,
+            });
+        }
+        let cat = GlyphCatalog::from_cells(cells.clone(), vec![]);
+        let (w, h) = (200usize, 16usize);
+        let y = 2;
+        let middle = "[海雪赤青山川海雪］";
+        for paired in [true, false] {
+            let mut ink = vec![false; w * h];
+            let tail = if paired { "山川＞" } else { "山川青" };
+            for (x, text) in [(0, "<赤青"), (40, middle), (164, tail)] {
+                for (i, ch) in text.chars().enumerate() {
+                    let g = cells.iter().find(|g| g.ch == ch).unwrap();
+                    for (dx, &bits) in g.columns.iter().enumerate() {
+                        for dy in 0..12 {
+                            if bits & (1 << dy) != 0 {
+                                ink[(y + dy) * w + x + 12 * i + dx] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let pal = vec![[18, 22, 30, 255], [230, 220, 190, 255], [48, 49, 52, 255]];
+            let ix = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    if ink[y * w + x] {
+                        1
+                    } else if x > 0 && y > 0 && ink[(y - 1) * w + x - 1] {
+                        2
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<u8>>();
+            let im = ScanImage::new(
+                w,
+                h,
+                ix.iter().map(|&i| pal[i as usize]).collect(),
+                Some(ix),
+                pal,
+                true,
+                FrameTransform {
+                    origin_x: 0,
+                    origin_y: 0,
+                    scale: 1,
+                },
+            )
+            .unwrap();
+            let hs = locator::locate(&im, &cat).unwrap();
+            let ls = join(&im, &hs, &cat).unwrap();
+            let ps = ls
+                .iter()
+                .map(|l| {
+                    paper::prove_line(
+                        &im,
+                        l,
+                        &SystemTables::default(),
+                        "physical selector fixture",
+                    )
+                })
+                .collect();
+            let fs = fields::fields(&im, ps, &[]).unwrap();
+            if paired {
+                for t in ["赤青", middle, "山川"] {
+                    assert!(
+                        fs.iter()
+                            .any(|f| f.text == t && f.status == FieldStatus::Confirmed),
+                        "{t} {:?}",
+                        fs.iter()
+                            .map(|f| (&f.text, f.status, &f.issues))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                for t in ["<", "＞"] {
+                    assert!(fs
+                        .iter()
+                        .any(|f| f.text == t && f.status == FieldStatus::Protected));
+                }
+            } else {
+                assert!(!fs
+                    .iter()
+                    .any(|f| f.text == "<" && f.status == FieldStatus::Protected));
+            }
         }
     }
     #[test]
