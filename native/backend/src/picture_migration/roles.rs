@@ -1208,6 +1208,33 @@ impl ResourceCatalog {
         })
     }
 }
+fn separated_selector_cells(cells: &[Rect]) -> bool {
+    if cells.is_empty() {
+        return false;
+    }
+    if cells.len() == 1 {
+        return true;
+    }
+    let mut horizontal = cells.to_vec();
+    horizontal.sort_by_key(|v| (v.left, v.top));
+    let horizontal = horizontal.windows(2).all(|v| {
+        // The old selector proof split visible ink on >6 columns of
+        // distance. A contiguous prose field with ordinary glyph bearings
+        // is never a selectable-character row, even if all shapes are in
+        // a real runtime bank.
+        v[1].left.saturating_sub(v[0].right) >= 6
+            && v[0].top < v[1].bottom
+            && v[1].top < v[0].bottom
+    });
+    let mut vertical = cells.to_vec();
+    vertical.sort_by_key(|v| (v.top, v.left));
+    let vertical = vertical.windows(2).all(|v| {
+        v[1].top.saturating_sub(v[0].bottom) >= 2
+            && v[0].left < v[1].right
+            && v[1].left < v[0].right
+    });
+    horizontal || vertical
+}
 impl RuntimeBanks {
     /// A keyboard is not inferred from the word "keyboard" or a filename.
     /// Evidence is 48 distinct silhouettes independently witnessed in the
@@ -1235,7 +1262,7 @@ impl RuntimeBanks {
         let mut distinct = BTreeSet::new();
         for (region, cells) in groups {
             if !region.within(source.width, source.height)
-                || cells.is_empty()
+                || !separated_selector_cells(cells)
                 || cells.iter().any(|r| !region.contains_rect(*r))
             {
                 continue;
@@ -1692,5 +1719,66 @@ mod tests {
                 "only engine alias selects BMP"
             );
         }
+    }
+
+    #[test]
+    fn actual_runtime_silhouettes_do_not_protect_dense_prose() {
+        let draw = |gap: usize, damage: bool| {
+            let (w, h) = (96usize, 84usize);
+            let mut raw = vec![0u8; w * h];
+            let mut groups = vec![];
+            let mut bank = RuntimeBanks::default();
+            for row in 0..8 {
+                let mut cells = vec![];
+                for col in 0..6 {
+                    let id = row * 6 + col;
+                    let l = 2 + col * (4 + gap);
+                    let t = 3 + row * 10;
+                    let mut pts = vec![(0usize, 0usize), (3, 0), (0, 5), (3, 5)];
+                    for bit in 0..6 {
+                        if id & (1 << bit) != 0 {
+                            pts.push((1 + bit % 2, 1 + bit / 2));
+                        }
+                    }
+                    let g = shape(&pts).unwrap();
+                    bank.shapes.insert(g);
+                    for &(x, y) in &pts {
+                        raw[(t + y) * w + l + x] = 1;
+                    }
+                    if damage && id == 47 {
+                        raw[(t + 4) * w + l + 2] = 1;
+                    }
+                    cells.push(Rect::new(l, t, l + 4, t + 6));
+                }
+                groups.push((
+                    Rect::new(cells[0].left, cells[0].top, cells[5].right, cells[5].bottom),
+                    cells,
+                ));
+            }
+            let mut png = vec![];
+            let mut e = png::Encoder::new(&mut png, w as u32, h as u32);
+            e.set_color(png::ColorType::Indexed);
+            e.set_depth(png::BitDepth::Eight);
+            e.set_palette(vec![240, 240, 240, 16, 16, 16]);
+            e.write_header().unwrap().write_image_data(&raw).unwrap();
+            (SourceRaster::from_bytes(png).unwrap(), bank, groups)
+        };
+        let (src, bank, groups) = draw(1, false);
+        assert_eq!(bank.shapes.len(), 48);
+        assert!(
+            bank.protect_keyboard(&src, &groups).is_empty(),
+            "ordinary dense text must not be classified as keyboard"
+        );
+        let (src, bank, groups) = draw(7, false);
+        assert_eq!(
+            bank.protect_keyboard(&src, &groups).len(),
+            8,
+            "actual separated selector rows were lost"
+        );
+        let (src, bank, groups) = draw(7, true);
+        assert!(
+            bank.protect_keyboard(&src, &groups).is_empty(),
+            "one unexplained glyph cannot complete a 48-shape selector proof"
+        );
     }
 }
