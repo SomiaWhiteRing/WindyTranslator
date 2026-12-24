@@ -157,8 +157,9 @@ fn scan_source_in_context(
         out.candidates.push(json!({"source":plan.identity.fingerprint,"file":resource.name,"status":FieldStatus::Protected,"roles":plan.roles}));
         return Ok(out);
     }
+    let verified = source.verified()?;
     for &frame in &plan.frames {
-        let image = source.view(frame.rect, frame.grid.is_none())?;
+        let image = verified.view(frame.rect, frame.grid.is_none())?;
         let hits = locator::locate(&image, glyphs)?;
         let lines = joining::join(&image, &hits, glyphs)?;
         let mut roles = plan.roles.clone();

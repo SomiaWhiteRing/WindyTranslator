@@ -10,3 +10,6 @@ pub(crate) mod fields;
 pub(crate) mod paper;
 pub(crate) mod render;
 pub(crate) mod pipeline;
+
+#[cfg(test)]
+mod pipeline_source_fixture;
