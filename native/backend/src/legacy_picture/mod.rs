@@ -22,3 +22,5 @@ pub(crate) mod region;
 
 #[cfg(test)]
 pub(crate) mod stage_oracle;
+
+pub(crate) mod layout;
