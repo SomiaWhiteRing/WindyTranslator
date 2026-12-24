@@ -89,6 +89,94 @@ pub(crate) fn parse_glyphs(
     });
     Ok(result)
 }
+// Python's original pathlib.resolve() supplied a normal absolute DOS/UNC
+// project argument. Windows Rust canonicalize() instead uses the Win32
+// verbatim namespace (the actual Windows Kai test failed with that argv).
+// Change only the subprocess presentation, not the canonical source identity.
+#[cfg(any(windows, test))]
+fn windows_project_units(path: &[u16]) -> Option<Vec<u16>> {
+    let slash = u16::from(b'\\');
+    let drive = |s: &[u16]| {
+        s.len() >= 3
+            && matches!(s[0], 65..=90 | 97..=122)
+            && s[1] == u16::from(b':')
+            && s[2] == slash
+    };
+    let verbatim = [slash, slash, u16::from(b'?'), slash];
+    let device = [slash, slash, u16::from(b'.'), slash];
+    if let Some(tail) = path.strip_prefix(&verbatim) {
+        if drive(tail) {
+            return Some(tail.to_vec());
+        }
+        if tail.len() > 4
+            && matches!(tail[0], 85 | 117)
+            && matches!(tail[1], 78 | 110)
+            && matches!(tail[2], 67 | 99)
+            && tail[3] == slash
+        {
+            let mut unc = vec![slash, slash];
+            unc.extend_from_slice(&tail[4..]);
+            return Some(unc);
+        }
+        return None; // A device/volume name is not an ordinary DOS/UNC path.
+    }
+    if drive(path) || (path.starts_with(&[slash, slash]) && !path.starts_with(&device)) {
+        Some(path.to_vec())
+    } else {
+        None
+    }
+}
+
+fn kai_project_path(game: &Path) -> Result<std::path::PathBuf> {
+    let canonical = game.canonicalize().context("Resolve actual Kai project")?;
+    #[cfg(windows)]
+    {
+        use std::{
+            ffi::OsString,
+            os::windows::ffi::{OsStrExt, OsStringExt},
+            path::PathBuf,
+        };
+        let units = canonical.as_os_str().encode_wide().collect::<Vec<_>>();
+        let ordinary = windows_project_units(&units)
+            .context("Actual Kai project has no ordinary DOS/UNC path")?;
+        let argument = PathBuf::from(OsString::from_wide(&ordinary));
+        ensure!(
+            argument.is_absolute() && argument.canonicalize()? == canonical,
+            "Ordinary Kai project path does not resolve to the original source"
+        );
+        return Ok(argument);
+    }
+    #[cfg(not(windows))]
+    Ok(canonical)
+}
+
+// This is an actionable local query failure, not a raw process-log dump.
+// Retain the exit status and a bounded diagnostic, without the project or
+// executable path in the returned message.
+fn kai_stderr_summary(stderr: &[u8], project: &Path, player: &Path) -> String {
+    let mut diagnostic = String::from_utf8_lossy(stderr).into_owned();
+    for (path, label) in [(project, "<project>"), (player, "<player>")] {
+        let text = path.to_string_lossy();
+        if !text.is_empty() {
+            diagnostic = diagnostic.replace(text.as_ref(), label);
+            diagnostic = diagnostic.replace(&text.replace('\\', "/"), label);
+        }
+    }
+    let summary = diagnostic
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(512)
+        .collect::<String>();
+    if summary.is_empty() {
+        "no stderr".to_owned()
+    } else {
+        summary
+    }
+}
+
 // Original query_glyphs' one-shot execution path. It is also its fallback for
 // unsupported editor streams. Every request includes the actual missing glyph.
 pub(crate) fn query_glyphs(
@@ -108,9 +196,10 @@ pub(crate) fn query_glyphs(
         .map(|i| i.to_string())
         .collect::<Vec<_>>()
         .join(" ");
+    let project = kai_project_path(game)?;
     let mut cmd = crate::engine::command(player);
     cmd.args(["--measure-widths", encoding, "--project-path"])
-        .arg(game.canonicalize()?)
+        .arg(&project)
         .args(["--glyph-masks", "default"]);
     if size != 12 {
         cmd.arg("--glyph-size").arg(size.to_string());
@@ -131,7 +220,9 @@ pub(crate) fn query_glyphs(
     let output = child.wait_with_output()?;
     ensure!(
         output.status.success(),
-        "Actual EasyRPG Kai glyph query failed"
+        "Actual EasyRPG Kai glyph query failed ({}): {}",
+        output.status,
+        kai_stderr_summary(&output.stderr, &project, player)
     );
     let raw = std::str::from_utf8(&output.stdout)?;
     #[cfg(test)]
@@ -176,8 +267,62 @@ pub(crate) fn query_picture_glyphs(
 mod tests {
     use super::*;
     #[test]
+    fn original_kai_path_namespace_and_diagnostic() -> Result<()> {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        for (canonical, old) in [
+            (
+                r"\\?\D:\a\_temp\新字形 fixture",
+                r"D:\a\_temp\新字形 fixture",
+            ),
+            (
+                r"\\?\UNC\server\share\新字形 fixture",
+                r"\\server\share\新字形 fixture",
+            ),
+            (r"\\?\unc\server\share\a", r"\\server\share\a"),
+            (r"C:\literal\game", r"C:\literal\game"),
+        ] {
+            assert_eq!(windows_project_units(&wide(canonical)), Some(wide(old)));
+        }
+        for invalid in [
+            r"\\?\Volume{abc}\game",
+            r"\\.\PhysicalDrive0",
+            r"drive\game",
+        ] {
+            assert_eq!(windows_project_units(&wide(invalid)), None);
+        }
+        // The Windows conversion retains exact OS UTF-16, not a lossy
+        // replacement string. Other platforms still use their actual realpath.
+        let mut unusual = wide(r"\\?\C:\");
+        unusual.push(0xd800);
+        assert_eq!(windows_project_units(&unusual), Some(unusual[4..].to_vec()));
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("新字形 fixture");
+        std::fs::create_dir(&game)?;
+        let argument = kai_project_path(&game)?;
+        assert!(argument.is_absolute());
+        assert_eq!(argument.canonicalize()?, game.canonicalize()?);
+        let player = temp.path().join("Player.exe");
+        let err = format!(
+            "Cannot load {} near {}",
+            argument.display(),
+            player.display()
+        );
+        assert_eq!(
+            kai_stderr_summary(err.as_bytes(), &argument, &player),
+            "Cannot load <project> near <player>"
+        );
+        assert_eq!(kai_stderr_summary(b"", &argument, &player), "no stderr");
+        assert_eq!(
+            kai_stderr_summary(b"a".repeat(1024).as_slice(), &argument, &player)
+                .chars()
+                .count(),
+            512
+        );
+        Ok(())
+    }
+    #[test]
     fn original_full_tuple_and_missing_glyph_parse() {
-        let table="KAI-GLYPHS-2 936 1 8\r\n32 4 0 0 0 0 \r\n33 4 0 0 0 0 \r\n65 8 -1 2 3 3 001011100\r\n66 8 -1 2 3 3 001011100\r\n67 8 -1 2 4 3 001000110001\r\n1114111 8 -1 2 3 3 001011100\r\n";
+        let table = "KAI-GLYPHS-2 936 1 8\r\n32 4 0 0 0 0 \r\n33 4 0 0 0 0 \r\n65 8 -1 2 3 3 001011100\r\n66 8 -1 2 3 3 001011100\r\n67 8 -1 2 4 3 001000110001\r\n1114111 8 -1 2 3 3 001011100\r\n";
         let got = parse_glyphs(table, "936", 8).unwrap();
         assert_eq!(got.keys().copied().collect::<Vec<_>>(), vec![' ', 'C']);
         assert_eq!(
@@ -214,6 +359,16 @@ mod tests {
         ensure!(cfg!(windows), "actual Windows Kai comparison only");
         let player = Path::new(receipt["player"].as_str().context("actual Player")?);
         let game = Path::new(receipt["game"].as_str().context("actual silent fixture")?);
+        let old_argument = Path::new(
+            receipt["original_resolved_path"]
+                .as_str()
+                .context("actual original resolved project path")?,
+        );
+        assert_eq!(
+            kai_project_path(game)?.as_os_str(),
+            old_argument.as_os_str(),
+            "direct external project argv must equal the actual original Python spelling"
+        );
         let actual_sha =
             |p: &Path| -> Result<String> { Ok(format!("{:x}", Sha256::digest(std::fs::read(p)?))) };
         ensure!(
@@ -286,8 +441,11 @@ mod tests {
             let new_raw = ACTUAL_KAI_RAW
                 .with(|r| r.borrow_mut().take())
                 .context("actual direct Kai raw response")?;
-            assert_eq!(new_raw.lines().collect::<Vec<_>>(),old_raw.lines().collect::<Vec<_>>(),
-               "actual sentinel, complete raw glyph tuples, width protocol header and row order {encoding}/{language:?}/{size}");
+            assert_eq!(
+                new_raw.lines().collect::<Vec<_>>(),
+                old_raw.lines().collect::<Vec<_>>(),
+                "actual sentinel, complete raw glyph tuples, width protocol header and row order {encoding}/{language:?}/{size}"
+            );
             let without = chars
                 .iter()
                 .filter(|x| !new.contains_key(*x))
@@ -309,7 +467,9 @@ mod tests {
         }
         verify_profile()?;
         ensure!(n == 18 && total > 0, "incomplete actual Kai case coverage");
-        eprintln!("actual original/new Kai {n} cases, {total} complete ordered six tuples, {negative} negative bearings, {whitespace} empty whitespace, {missing} missing requests; source profile unchanged");
+        eprintln!(
+            "actual original/new Kai {n} cases, {total} complete ordered six tuples, {negative} negative bearings, {whitespace} empty whitespace, {missing} missing requests; source profile unchanged"
+        );
         Ok(())
     }
 }
