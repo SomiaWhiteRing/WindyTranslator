@@ -370,6 +370,24 @@ fn sections(text: &str) -> Result<BTreeMap<Address, Section<'_>>> {
     Ok(result)
 }
 fn insert_blocks(raw: &str, fresh: &BTreeMap<Address, Section<'_>>) -> Result<String> {
+    insert_selected_blocks(raw, fresh, None)
+}
+/// Manual new source owners are inserted only at the actual fresh
+/// RPGRewriter event/page/frame reference. Keep all existing other owners
+/// and ordinary translated commands.
+pub(crate) fn insert_manual_blocks(
+    raw: &str,
+    fresh_raw: &str,
+    ids: &HashSet<String>,
+) -> Result<String> {
+    let fresh = sections(fresh_raw)?;
+    insert_selected_blocks(raw, &fresh, Some(ids))
+}
+fn insert_selected_blocks(
+    raw: &str,
+    fresh: &BTreeMap<Address, Section<'_>>,
+    selected: Option<&HashSet<String>>,
+) -> Result<String> {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let old = sections(text)?;
     let mut events: HashSet<_> = old.keys().map(|p| p.0).collect();
@@ -391,7 +409,9 @@ fn insert_blocks(raw: &str, fresh: &BTreeMap<Address, Section<'_>>) -> Result<St
             if let Some(&i) = spans.get(&key) {
                 at = i;
             } else if let Some(block) = block {
-                pending.push((at, block));
+                if selected.is_none_or(|ids| ids.contains(key.0)) {
+                    pending.push((at, block));
+                }
             }
         }
         if pending.is_empty() {

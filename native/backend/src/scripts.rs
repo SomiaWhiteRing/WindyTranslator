@@ -505,6 +505,11 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
                     ensure!(receipt.as_str() == Some(provided), "图片译文原像凭据不符");
                 }
                 if let Some(v) = entry["text"].as_str().filter(|s| *s != b.text) {
+                    ensure!(
+                        entry["picture_id"].as_str() == Some(id)
+                            && entry["picture_source_receipt"].as_str() == receipt.as_str(),
+                        "图片译文缺少本次完整真实原像/字段身份凭据"
+                    );
                     if let Some(prev) = pics.insert(id.into(), v.to_owned()) {
                         ensure!(prev == v, "{name}: conflicting PictureText translations");
                     }

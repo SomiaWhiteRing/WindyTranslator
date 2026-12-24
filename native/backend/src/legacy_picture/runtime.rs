@@ -2,14 +2,14 @@
 //! original reader remains distinct from independent physical write authority.
 use super::{
     background::ExposedBand,
-    font::{glyph_cells, LegacyFontIndex},
+    font::{LegacyFontIndex, glyph_cells},
     project::ProjectInputs,
     project_scan::{self, FreshProject, FreshRecognition},
     recognition::{self, PendingField},
     system_tables::system_tables,
     types::SystemTables,
 };
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use std::{collections::BTreeSet, path::Path};
 
 pub(crate) const SCHEMA: i64 = 3;
@@ -31,7 +31,12 @@ pub(crate) fn read_fresh(
     code: &str,
     japanese: bool,
     mut progress: impl FnMut(usize, usize) -> Result<()>,
-) -> Result<(FreshProject, SystemTables, serde_json::Value)> {
+) -> Result<(
+    FreshProject,
+    SystemTables,
+    serde_json::Value,
+    LegacyFontIndex,
+)> {
     let tables = system_tables(&inputs.game, modules, code)?;
     let cells = glyph_cells(modules, None)?;
     #[cfg(windows)]
@@ -129,7 +134,7 @@ pub(crate) fn read_fresh(
         out.sort();
         out.dedup();
     }
-    Ok((result, tables, profiles))
+    Ok((result, tables, profiles, index))
 }
 
 #[cfg(test)]
@@ -344,6 +349,7 @@ pub(crate) fn blocking_review_rects(fresh: &FreshProject) -> BTreeMap<String, Ve
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SourceSnapshot {
     names: IndexMap<String, String>,
+    manual_sha: Option<String>,
     current: BTreeMap<PathBuf, String>,
     backup: BTreeMap<PathBuf, String>,
     system: String,
@@ -378,7 +384,7 @@ fn system_digest(tables: &SystemTables) -> String {
     }
     format!("{:x}", h.finalize())
 }
-fn font_sources(modules: &Path) -> Result<BTreeMap<PathBuf, String>> {
+pub(crate) fn font_sources(modules: &Path) -> Result<BTreeMap<PathBuf, String>> {
     let misaki = modules.join("PictureFonts/misaki-gothic.zip");
     owned(modules, &misaki)?;
     let mut result = BTreeMap::from([(
@@ -401,6 +407,13 @@ fn font_sources(modules: &Path) -> Result<BTreeMap<PathBuf, String>> {
 impl SourceSnapshot {
     pub(crate) fn capture(p: &Paths, modules: &Path, code: &str) -> Result<Self> {
         let lcf = lcf_identity(p)?;
+        let action_path = p.pictures.join("manual_actions_v3.json");
+        let manual_sha = if action_path.try_exists()? {
+            owned(&p.pictures, &action_path)?;
+            Some(crate::raster::fingerprint(&fs::read(action_path)?))
+        } else {
+            None
+        };
         let names = stable_names(p)?;
         let inputs = ProjectInputs::discover(&p.game, names.clone(), BTreeMap::new())?;
         let mut current = BTreeMap::new();
@@ -451,6 +464,7 @@ impl SourceSnapshot {
         let tables = system_tables(&p.game, modules, code)?;
         Ok(Self {
             names,
+            manual_sha,
             current,
             backup,
             system: system_digest(&tables),
@@ -467,7 +481,142 @@ impl SourceSnapshot {
     }
 }
 
-fn source_environment(
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ManualRecord {
+    pub source: String,
+    pub base_read_sha256: String,
+    pub actions: Vec<super::manual::ManualAction>,
+}
+pub(crate) fn manual_records(p: &Paths) -> Result<BTreeMap<String, ManualRecord>> {
+    let cfg = crate::object(&p.settings())?;
+    if cfg["game_paths"][&p.key]["picture_text_scan_schema"].as_i64() != Some(SCHEMA) {
+        return Ok(BTreeMap::new());
+    }
+    let path = p.pictures.join("manual_actions_v3.json");
+    if path.try_exists()? {
+        owned(&p.pictures, &path)?;
+    }
+    Ok(serde_json::from_value(crate::object(&path)?)?)
+}
+fn json_sha(v: &Value) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(v)?)))
+}
+pub(crate) fn apply_manual_records(
+    raw: &FreshProject,
+    records: &mut BTreeMap<String, ManualRecord>,
+    bind_new: Option<&str>,
+    tables: &SystemTables,
+    index: &LegacyFontIndex,
+    modules: &Path,
+) -> Result<FreshProject> {
+    let mut edited = raw.clone();
+    for (name, record) in records.iter_mut() {
+        ensure!(!record.actions.is_empty(), "空校正记录");
+        let info = raw
+            .inventory
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("校正原图资源不存在"))?;
+        let path = raw
+            .source_paths
+            .get(name)
+            .ok_or_else(|| anyhow::anyhow!("校正原图未成功真实解码"))?;
+        let original = fs::read(path)?;
+        let source = crate::raster::fingerprint(&original);
+        ensure!(
+            info["source"].as_str() == Some(&source),
+            "手工校正所用实际原图已变化"
+        );
+        let rows = raw.regions.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        let ordinals = raw
+            .region_ordinals
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let roles = raw
+            .protected_roles
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let base = json_sha(
+            &serde_json::json!({"inventory":info,"original_rows":rows,"original_ordinals":ordinals,"original_roles":roles}),
+        )?;
+        if bind_new == Some(name.as_str()) && record.base_read_sha256.is_empty() {
+            ensure!(
+                record.source.is_empty() || record.source == source,
+                "用户所选原图已变化"
+            );
+            record.source = source.clone();
+            record.base_read_sha256 = base.clone();
+        }
+        ensure!(
+            record.source == source && record.base_read_sha256 == base,
+            "手工校正对应的原始读取/原图证已变化：{name}，请重新校对"
+        );
+        let im = super::decode::load_image(&original)?;
+        let actual_roles = roles
+            .iter()
+            .map(|r| r.xyxy().map(|v| v as i32))
+            .collect::<Vec<_>>();
+        let replay = super::manual::replay(
+            name,
+            &im,
+            info,
+            rows,
+            ordinals,
+            &record.actions,
+            tables,
+            index,
+            modules,
+            &actual_roles,
+        )?;
+        let mut new_rows = replay.rows;
+        for (row, ordinal) in new_rows.iter_mut().zip(&replay.ordinals) {
+            if replay.manual_ordinals.contains(ordinal) {
+                row["manual_explicit"] = true.into();
+            }
+        }
+        super::layout::verify_file_spaces(&mut new_rows, &im, None)?;
+        edited.regions.insert(name.clone(), new_rows);
+        edited.region_ordinals.insert(name.clone(), replay.ordinals);
+        edited.inventory.insert(name.clone(), replay.inventory);
+        let mut protected = vec![];
+        for b in replay.protected {
+            ensure!(
+                b[0] >= 0 && b[1] >= 0 && b[2] > b[0] && b[3] > b[1],
+                "手工校正保护区非法"
+            );
+            let r = Rect::new(b[0] as usize, b[1] as usize, b[2] as usize, b[3] as usize);
+            ensure!(
+                r.within(im.rgba.width, im.rgba.height),
+                "手工校正保护区越界"
+            );
+            protected.push(r);
+        }
+        protected.sort();
+        protected.dedup();
+        edited.protected_roles.insert(name.clone(), protected);
+        // An explicit corrected source is a complex manual resource, not
+        // implicitly a newly inferred resizable whole-banner family.
+        edited.picture_types.insert(name.clone(), "complex".into());
+    }
+    Ok(edited)
+}
+fn bind_manual_receipts(
+    layout: &mut Value,
+    records: &BTreeMap<String, ManualRecord>,
+) -> Result<()> {
+    if !records.is_empty() {
+        let values = records
+            .iter()
+            .map(|(name, r)| Ok((name.clone(), json_sha(&serde_json::to_value(r)?)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        layout["manual_action_receipts"] = serde_json::to_value(values)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn source_environment(
     profiles: Value,
     tables: &SystemTables,
     fonts: &BTreeMap<PathBuf, String>,
@@ -483,13 +632,26 @@ pub(crate) fn fresh_catalog(
     usages: project::Usages,
     out: &Events,
 ) -> Result<(FreshCatalog, SourceSnapshot)> {
+    let (catalog, snapshot, _) =
+        fresh_catalog_with_manual(p, modules, code, japanese, usages, out, None)?;
+    Ok((catalog, snapshot))
+}
+fn fresh_catalog_with_manual(
+    p: &Paths,
+    modules: &Path,
+    code: &str,
+    japanese: bool,
+    usages: project::Usages,
+    out: &Events,
+    action: Option<(&str, Vec<super::manual::ManualAction>, &Value)>,
+) -> Result<(FreshCatalog, SourceSnapshot, BTreeMap<String, ManualRecord>)> {
     let snapshot = SourceSnapshot::capture(p, modules, code)?;
     let inputs = ProjectInputs::discover(&p.game, stable_names(p)?, usages)?;
     let originals = p.pictures.join("original");
     let receipts = source_receipts(p)?;
     let known = known_rendered(p, &receipts)?;
     catalog_export::verify_project_originals(&inputs, &originals, &known, &receipts)?;
-    let (fresh, tables, profiles) =
+    let (raw, tables, profiles, index) =
         read_fresh(&inputs, &originals, modules, code, japanese, |i, n| {
             if i % 64 == 0 {
                 out.running()?;
@@ -501,8 +663,8 @@ pub(crate) fn fresh_catalog(
         system_digest(&tables) == snapshot.system,
         "实际读取所用System表与本次活源证不一致"
     );
-    for (name, path) in &fresh.source_paths {
-        if let Some(hash) = fresh.inventory[name]["source"].as_str() {
+    for (name, path) in &raw.source_paths {
+        if let Some(hash) = raw.inventory[name]["source"].as_str() {
             let orig = snapshot
                 .backup
                 .get(path)
@@ -513,6 +675,59 @@ pub(crate) fn fresh_catalog(
             );
         }
     }
+    let mut records = manual_records(p)?;
+    if let Some((name, actions, saved)) = &action {
+        let edited_before = if records.is_empty() {
+            None
+        } else {
+            Some(apply_manual_records(
+                &raw,
+                &mut records,
+                None,
+                &tables,
+                &index,
+                modules,
+            )?)
+        };
+        let before = edited_before.as_ref().unwrap_or(&raw);
+        let mut baseline = catalog_export::build_catalog(
+            &inputs,
+            before,
+            &tables,
+            &originals,
+            code,
+            japanese,
+            &known,
+            &receipts,
+            &blocking_review_rects(before),
+        )?;
+        baseline.layout["source_environment"] =
+            source_environment(profiles.clone(), &tables, &snapshot.fonts);
+        bind_manual_receipts(&mut baseline.layout, &records)?;
+        ensure!(&baseline.layout == *saved, "校正前的实际完整原图布局已变化");
+        if actions.is_empty() {
+            records.remove(*name);
+        } else {
+            let rec = records.entry((*name).to_owned()).or_insert(ManualRecord {
+                source: String::new(),
+                base_read_sha256: String::new(),
+                actions: vec![],
+            });
+            rec.actions = actions.clone();
+        }
+    }
+    let fresh = if records.is_empty() {
+        raw
+    } else {
+        apply_manual_records(
+            &raw,
+            &mut records,
+            action.as_ref().map(|(name, _, _)| *name),
+            &tables,
+            &index,
+            modules,
+        )?
+    };
     let protected = blocking_review_rects(&fresh);
     let mut catalog = catalog_export::build_catalog(
         &inputs, &fresh, &tables, &originals, code, japanese, &known, &receipts, &protected,
@@ -520,8 +735,39 @@ pub(crate) fn fresh_catalog(
     // Actual loaded raw cells and ordered System content, not provider
     // names alone. No font file or individual glyph is exported.
     catalog.layout["source_environment"] = source_environment(profiles, &tables, &snapshot.fonts);
+    bind_manual_receipts(&mut catalog.layout, &records)?;
     snapshot.verify(p, modules, code)?;
-    Ok((catalog, snapshot))
+    if let Some((name, _, _)) = &action {
+        // A user action may change the read candidate, but if its complete
+        // new field cannot pass physical native certification do not
+        // pretend the manual edit was saved as a writable source.
+        let expected = fresh
+            .regions
+            .get(*name)
+            .into_iter()
+            .flatten()
+            .filter(|r| r["manual_explicit"] == true)
+            .count();
+        let allowed = catalog
+            .assets_by_resource
+            .get(*name)
+            .into_iter()
+            .flatten()
+            .filter(|id| catalog.layout["assets"][*id]["manual_explicit"] == true)
+            .count();
+        if expected > allowed {
+            let reasons = catalog
+                .pending
+                .get(*name)
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["reason"].as_str())
+                .collect::<Vec<_>>()
+                .join("；");
+            anyhow::bail!("校正后存在尚无法通过独立原图写权的字段：{reasons}");
+        }
+    }
+    Ok((catalog, snapshot, records))
 }
 
 /// Independently verified originals are copied, never overwritten. The
@@ -575,6 +821,36 @@ pub(crate) fn publish_original_backups(p: &Paths, catalog: &FreshCatalog) -> Res
     }
     Ok(())
 }
+pub(crate) fn verify_after_backups(
+    before: &SourceSnapshot,
+    p: &Paths,
+    modules: &Path,
+    code: &str,
+    catalog: &FreshCatalog,
+) -> Result<SourceSnapshot> {
+    let after = SourceSnapshot::capture(p, modules, code)?;
+    ensure!(
+        before.names == after.names
+            && before.manual_sha == after.manual_sha
+            && before.current == after.current
+            && before.system == after.system
+            && before.fonts == after.fonts
+            && before.lcf == after.lcf
+            && before
+                .backup
+                .iter()
+                .all(|(path, hash)| after.backup.get(path) == Some(hash)),
+        "实际源在原图备份阶段已变化"
+    );
+    for source in &catalog.backup_sources {
+        let target = crate::child(&p.pictures.join("original"), &source.resource)?;
+        ensure!(
+            after.backup.get(&target) == Some(&source.source_fingerprint),
+            "新原图备份与实际原源凭据不一致"
+        );
+    }
+    Ok(after)
+}
 pub(crate) fn prepare(
     p: &Paths,
     modules: &Path,
@@ -586,19 +862,7 @@ pub(crate) fn prepare(
 ) -> Result<(Value, SourceSnapshot)> {
     let (catalog, before) = fresh_catalog(p, modules, code, japanese, usages, out)?;
     publish_original_backups(p, &catalog)?;
-    let after = SourceSnapshot::capture(p, modules, code)?;
-    ensure!(
-        before.names == after.names
-            && before.current == after.current
-            && before.system == after.system
-            && before.fonts == after.fonts
-            && before.lcf == after.lcf
-            && before
-                .backup
-                .iter()
-                .all(|(path, hash)| after.backup.get(path) == Some(hash)),
-        "实际源在原图备份阶段已变化"
-    );
+    let after = verify_after_backups(&before, p, modules, code, &catalog)?;
     crate::save(&folder.join("layout.json"), &catalog.layout)?;
     crate::save(&folder.join("blocks.json"), &catalog.blocks)?;
     crate::save(&folder.join("pending.json"), &catalog.pending)?;
@@ -700,6 +964,64 @@ pub(crate) fn verify_live_catalog(
         snapshot,
         code,
     })
+}
+pub(crate) fn manual_preview(
+    p: &Paths,
+    modules: &Path,
+    saved: &Value,
+    name: &str,
+    actions: Vec<super::manual::ManualAction>,
+    out: &Events,
+) -> Result<(
+    FreshCatalog,
+    SourceSnapshot,
+    BTreeMap<String, ManualRecord>,
+    String,
+)> {
+    ensure!(active_layout(saved), "旧图片布局不可校正");
+    let code = current_code(p, modules)?;
+    let japanese = crate::object(&p.settings())?["game_paths"][&p.key]["picture_source_japanese"]
+        .as_bool()
+        .ok_or_else(|| anyhow::anyhow!("缺少原始读取语言凭据"))?;
+    let before = lcf_identity(p)?;
+    let usages = actual_frame_usages(p, modules, &code)?;
+    let (catalog, snapshot, records) = fresh_catalog_with_manual(
+        p,
+        modules,
+        &code,
+        japanese,
+        usages,
+        out,
+        Some((name, actions, saved)),
+    )?;
+    ensure!(lcf_identity(p)? == before, "实际校正来源帧数据已变化");
+    // User protection is an independently source-bound write limit, not
+    // recognition. Never publish a newly selected manual owner into it.
+    let decisions = crate::object(&p.pictures.join("decisions_v3.json"))?;
+    let d = &decisions[name];
+    if let Some(rects) = d["protected"].as_array() {
+        let info = &catalog.inventory[name];
+        ensure!(
+            ["source", "grid", "frames", "numbers"]
+                .iter()
+                .all(|k| d["base"].get(k) == info.get(k)),
+            "用户保护区的原像/实际帧凭据已变化"
+        );
+        let protected = rects.iter().map(rect).collect::<Result<Vec<_>>>()?;
+        for id in catalog.assets_by_resource.get(name).into_iter().flatten() {
+            if saved["assets"].get(id).is_some()
+                || catalog.layout["assets"][id]["manual_explicit"] != true
+            {
+                continue;
+            }
+            let bounds = rect(&catalog.layout["source_proofs"][id]["bounds_px"])?;
+            ensure!(
+                !protected.iter().any(|r| r.intersect(bounds).is_some()),
+                "实际手工选区触及用户已保护的原图区域"
+            );
+        }
+    }
+    Ok((catalog, snapshot, records, code))
 }
 pub(crate) fn atlases(layout: &Value) -> Result<Vec<Vec<Matrix<Rgb>>>> {
     let mut out = vec![];
@@ -936,10 +1258,12 @@ mod exclusion_observer_tests {
         for b in &boxes {
             assert!(b[0] >= 7 && b[0] <= 8 && b[2] <= 17 && b[2] > b[0]);
         }
-        assert!(observed
-            .iter()
-            .filter(|l| l.text().contains("確認"))
-            .all(|l| !l.text().starts_with('○')));
+        assert!(
+            observed
+                .iter()
+                .filter(|l| l.text().contains("確認"))
+                .all(|l| !l.text().starts_with('○'))
+        );
         let tables = SystemTables::default();
         let a = recognition::recognize(&im, &tables, false, None, None, &index)?;
         let (b, roles) = joining::capture_original_exclusions(|| {
@@ -1067,7 +1391,7 @@ pub(crate) fn stage_rename_catalog(
         .as_bool()
         .ok_or_else(|| anyhow::anyhow!("缺少原识别语言凭据"))?;
     catalog_export::verify_project_originals(&inputs, &originals, &known, &receipts)?;
-    let (fresh, tables, profiles) =
+    let (raw, tables, profiles, index) =
         read_fresh(&inputs, &originals, modules, code, japanese, |i, n| {
             if i % 64 == 0 {
                 out.running()?;
@@ -1075,6 +1399,12 @@ pub(crate) fn stage_rename_catalog(
             }
             Ok(())
         })?;
+    let mut manuals = manual_records(p)?;
+    let fresh = if manuals.is_empty() {
+        raw
+    } else {
+        apply_manual_records(&raw, &mut manuals, None, &tables, &index, modules)?
+    };
     let mut catalog = catalog_export::build_catalog(
         &inputs,
         &fresh,
@@ -1086,6 +1416,7 @@ pub(crate) fn stage_rename_catalog(
         &receipts,
         &blocking_review_rects(&fresh),
     )?;
+    bind_manual_receipts(&mut catalog.layout, &manuals)?;
     catalog.layout["source_environment"] =
         source_environment(profiles, &tables, &font_sources(modules)?);
     let mut expected = saved.clone();

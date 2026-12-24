@@ -84,6 +84,7 @@ impl Plan {
             p.paths.pictures.join("source_receipts_v3.json"),
             p.paths.pictures.join("filenames_v3.json"),
             p.paths.pictures.join("renamed_sources_v3.json"),
+            p.paths.pictures.join("manual_actions_v3.json"),
             p.paths.pictures.join("decisions_v3.json"),
             p.paths.scripts.join("PictureText/layout.json"),
             p.paths.scripts.join("PictureText/placements.json"),
@@ -194,7 +195,12 @@ impl Plan {
                 if matches!(state, "changed" | "decode" | "invalid-grid" | "grid-size") {
                     return Ok(("skip", state.into()));
                 }
-                if state == "replaced"
+                let changed = !restore
+                    && ids
+                        .iter()
+                        .any(|k| a.live.contains_key(k) || a.placements[k].is_object());
+                if changed
+                    && state == "replaced"
                     && choice != "use-source"
                     && list(&a.decisions[name]["awaiting"])
                         .iter()
@@ -202,13 +208,9 @@ impl Plan {
                 {
                     return Ok(("skip", state.into()));
                 }
-                if ids.iter().any(|k| a.conflicts.contains(k)) {
+                if changed && ids.iter().any(|k| a.conflicts.contains(k)) {
                     return Ok(("skip", "conflict".into()));
                 }
-                let changed = !restore
-                    && ids
-                        .iter()
-                        .any(|k| a.live.contains_key(k) || a.placements[k].is_object());
                 if !changed && rendered.get(name).is_none() {
                     return Ok(("none", String::new()));
                 }

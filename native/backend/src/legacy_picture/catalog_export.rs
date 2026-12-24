@@ -835,6 +835,7 @@ mod tests {
     fn fresh_native_catalog_actual_reader_frame_blocks_pending_and_original_staging() -> Result<()>
     {
         let d = tempfile::tempdir()?;
+        let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
         let game = d.path().join("game");
         let pics = game.join("Picture");
         fs::create_dir_all(&pics)?;
@@ -987,6 +988,70 @@ mod tests {
             )
             .is_err());
         }
+        // The actual product manual replay is a distinct certified layer:
+        // explicit user reading on the same original physical cells gets a
+        // new bound owner; the original automatic raw remains unchanged.
+        let auto = fresh.regions["fresh.png"].clone();
+        let mut manual = BTreeMap::from([(
+            "fresh.png".to_owned(),
+            runtime::ManualRecord {
+                source: String::new(),
+                base_read_sha256: String::new(),
+                actions: vec![super::super::manual::ManualAction {
+                    op: "correct".into(),
+                    retire_ordinals: vec![0],
+                    box_px: None,
+                    text: Some("文字確定".into()),
+                    split: None,
+                }],
+            },
+        )]);
+        let corrected = runtime::apply_manual_records(
+            &fresh,
+            &mut manual,
+            Some("fresh.png"),
+            &tables,
+            &index,
+            &modules,
+        )?;
+        assert_eq!(fresh.regions["fresh.png"], auto);
+        assert!(corrected.regions["fresh.png"][0]["manual_explicit"] == true);
+        assert!(corrected.regions["fresh.png"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("文字確定"));
+        let edited = build_catalog(
+            &inputs,
+            &corrected,
+            &tables,
+            &originals,
+            "932",
+            true,
+            &known,
+            &receipts,
+            &BTreeMap::new(),
+        )?;
+        assert_eq!(
+            edited.assets_by_resource["sheet.png"],
+            cat.assets_by_resource["sheet.png"]
+        );
+        assert_ne!(
+            edited.assets_by_resource["fresh.png"],
+            cat.assets_by_resource["fresh.png"]
+        );
+        let second =
+            runtime::apply_manual_records(&fresh, &mut manual, None, &tables, &index, &modules)?;
+        assert_eq!(second.regions, corrected.regions);
+        manual.get_mut("fresh.png").unwrap().base_read_sha256 = "wrong-proof".into();
+        assert!(runtime::apply_manual_records(
+            &fresh,
+            &mut manual,
+            None,
+            &tables,
+            &index,
+            &modules
+        )
+        .is_err());
         let protected = physical_rect(&fresh.regions["fresh.png"][0])?;
         let blocked = export(&BTreeMap::from([("fresh.png".into(), vec![protected])]))?;
         assert!(blocked.layout["assets"].get(&a).is_none());

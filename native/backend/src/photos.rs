@@ -157,7 +157,7 @@ pub struct Editor {
     errors: HashMap<String, String>,
     pending: usize,
     modules: PathBuf,
-    edits: Vec<correction::Regions>,
+    edits: Vec<correction::ManualEdit>,
     original_text: String,
 }
 impl Editor {
@@ -453,7 +453,12 @@ impl Editor {
                 .iter()
                 .map(|k| {
                     let r = &a.layout["assets"][k];
-                    (k.clone(), bounds(r), raster::strip_colors(s(&r["text"])))
+                    (
+                        k.clone(),
+                        bounds(r),
+                        crate::legacy_picture::selection::reading(r)
+                            .unwrap_or_else(|_| raster::strip_colors(s(&r["text"]))),
+                    )
                 })
                 .collect();
             for hint in list(&a.records[name]["candidates"]) {
@@ -744,7 +749,7 @@ impl Editor {
         if op == "undo" {
             self.edits.pop();
         } else {
-            let previous = self.edits.last().unwrap_or(&initial);
+            let previous = self.edits.last().map(|e| &e.rows).unwrap_or(&initial);
             let keys = self
                 .selected
                 .iter()
@@ -763,21 +768,30 @@ impl Editor {
                 p,
                 &self.name,
                 previous,
+                self.edits.last(),
                 op,
                 &keys,
                 area,
                 &self.text,
                 cursor,
                 &self.modules,
+                out,
             )?;
-            if &next != previous {
+            if &next.rows != previous || op == "rescan" {
                 self.edits.push(next);
             }
         }
-        let next = self.edits.last().unwrap_or(&initial);
+        let next = self.edits.last().map(|e| &e.rows).unwrap_or(&initial);
         self.fields = next
             .iter()
-            .map(|(k, r)| (k.clone(), bounds(r), raster::strip_colors(s(&r["text"]))))
+            .map(|(k, r)| {
+                (
+                    k.clone(),
+                    bounds(r),
+                    crate::legacy_picture::selection::reading(r)
+                        .unwrap_or_else(|_| raster::strip_colors(s(&r["text"]))),
+                )
+            })
             .collect();
         self.fields.sort_by_key(|f| (f.1[1], f.1[0]));
         self.selection = None;
@@ -978,7 +992,7 @@ impl Editor {
                     )?;
                 }
                 if let Some(changes) = self.edits.last() {
-                    correction::publish(p, &n, changes)?;
+                    correction::publish(p, &n, changes, &self.modules, out)?;
                 }
                 self.edits.clear();
                 if m["advance"] == true {

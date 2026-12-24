@@ -7,7 +7,7 @@ pub mod dictionary;
 mod engine;
 mod fonts;
 mod import_images;
-// Direct f788 recognition port: development oracle only until stage parity.
+// Original f788 direct reader/renderer with independent physical write authority.
 #[allow(dead_code)]
 pub(crate) mod legacy_picture;
 mod marshal;
@@ -17,7 +17,6 @@ mod photos;
 mod picture_upgrade;
 pub mod project;
 mod raster;
-mod recognition;
 pub mod scripts;
 mod settings;
 pub mod storage;

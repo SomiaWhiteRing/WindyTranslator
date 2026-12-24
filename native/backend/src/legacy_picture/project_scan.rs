@@ -35,7 +35,7 @@ impl<P> Default for FreshRecognition<P> {
         }
     }
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct FreshProject {
     pub regions: IndexMap<String, Vec<Value>>,
     pub inventory: IndexMap<String, Value>,
