@@ -345,6 +345,11 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         )
     }
     let tables = system_tables(&game, &modules, &cfg.encoding)?;
+    // Exactly the production measured provider receipt; only hashes are kept.
+    let original_font_sources = cfg
+        .catalog
+        .then(|| super::runtime::font_sources(&modules))
+        .transpose()?;
     let cells = glyph_cells(&modules, None)?;
     let actual_faces = cells.iter().map(|c| c.face).collect::<BTreeSet<_>>();
     ensure!(
@@ -537,7 +542,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         // authority and protected original exclusions. No second recognition,
         // translation, original backup staging, or source write is performed.
         let protected = super::runtime::blocking_review_rects(&result);
-        let catalog = super::catalog_export::build_catalog(
+        let mut catalog = super::catalog_export::build_catalog(
             &inputs,
             &result,
             &tables,
@@ -548,6 +553,14 @@ fn run(cfg: ScanConfig) -> Result<Value> {
             &BTreeMap::new(),
             &protected,
         )?;
+        let environment = super::runtime::source_environment(
+            metadata["fonts"].clone(),
+            &tables,
+            original_font_sources
+                .as_ref()
+                .context("missing actual provider source receipt")?,
+        );
+        catalog.layout["source_environment"] = environment.clone();
         let old_formal = result.regions.values().map(Vec::len).sum::<usize>();
         let authorized = catalog.layout["assets"]
             .as_object()
@@ -584,6 +597,40 @@ fn run(cfg: ScanConfig) -> Result<Value> {
             "fresh original reader accounting differs from actual catalog"
         );
         catalog_summary = json!({"schema":3,"scope":"actual independent native source write authority after unmodified f788 reader; no translated target write attempted","reader_formal":old_formal,"write_authorized":authorized,"write_pending":pending_fields,"reader_review":pending_reviews,"pending_reasons":reasons,"pending_by_resource":per_resource,"block_key_count":catalog.blocks.len(),"source_roles_count":result.protected_roles.values().map(Vec::len).sum::<usize>(),"blocking_review_rect_count":protected.values().map(Vec::len).sum::<usize>()});
+        // Every actual resource/formal/pending count can be reconciled with
+        // the raw scanner. Keep this list separately from the short receipt.
+        let mut resource_counts = BTreeMap::<String, [usize; 4]>::new();
+        for (name, rows) in &result.regions {
+            resource_counts.entry(name.clone()).or_default()[0] = rows.len();
+        }
+        for row in catalog.layout["assets"]
+            .as_object()
+            .context("missing authorized catalog rows")?
+            .values()
+        {
+            let name = row["file"]
+                .as_str()
+                .context("authorized row missing resource")?;
+            resource_counts.entry(name.into()).or_default()[1] += 1;
+        }
+        for (name, rows) in &catalog.pending {
+            for row in rows {
+                let i = if row["kind"] == "fresh-reader-field-without-native-write-proof" {
+                    2
+                } else {
+                    3
+                };
+                resource_counts.entry(name.clone()).or_default()[i] += 1;
+            }
+        }
+        ensure!(
+            resource_counts.values().all(|r| r[0] == r[1] + r[2]),
+            "raw field/source authority count differs within resource"
+        );
+        write_new(
+            &output.join("fresh-catalog-resource-counts.json"),
+            &json!({"columns":["reader_formal","write_authorized","write_pending","reader_review"],"resources":resource_counts}),
+        )?;
         write_new(&output.join("fresh-catalog-layout.json"), &catalog.layout)?;
         write_new(&output.join("fresh-catalog-blocks.json"), &catalog.blocks)?;
         write_new(&output.join("fresh-catalog-pending.json"), &catalog.pending)?;
@@ -598,6 +645,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
             "fresh-catalog-pending.json",
             "fresh-catalog-inventory.json",
             "fresh-catalog-summary.json",
+            "fresh-catalog-resource-counts.json",
         ]);
         ensure!(
             !original_path.exists(),
@@ -610,6 +658,22 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         ensure!(
             sha(&fs::read(&frames)?) == manifest.frame_sha256,
             "actual frame index changed during catalog proof"
+        );
+        let final_font_sources = super::runtime::font_sources(&modules)?;
+        let final_tables = system_tables(&game, &modules, &cfg.encoding)?;
+        ensure!(
+            environment
+                == super::runtime::source_environment(
+                    metadata["fonts"].clone(),
+                    &final_tables,
+                    &final_font_sources
+                ),
+            "actual original provider/System source changed during catalog proof"
+        );
+        ensure!(
+            hash_file(&manifest_path)?.0 == manifest_sha
+                && hash_file(&font)?.0 == manifest.misaki_sha256,
+            "actual authorized manifest/font changed during catalog proof"
         );
     }
     let files = names
