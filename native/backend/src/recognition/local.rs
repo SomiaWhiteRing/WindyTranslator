@@ -21,6 +21,7 @@ struct Line {
     ink: Vec<u32>,
     size: usize,
     tracking: usize,
+    window: Option<[usize; 2]>,
 }
 impl Line {
     fn layout(self, img: &Raster, name: &str) -> Result<Value> {
@@ -73,6 +74,9 @@ impl Line {
             "limits":self.area,"placement":{"align":"left","bounds":self.area},
             "exact_local":true
         });
+        if let Some(domain) = self.window {
+            result["source_window"] = json!(domain);
+        }
         if let Some(colors) = local {
             result["local_colors"] = json!(colors);
         }
@@ -142,33 +146,129 @@ fn candidate(
     advances: Vec<usize>,
     tracking: usize,
 ) -> Option<Line> {
+    let need_bottom =
+        shadow.is_some() && (start..end).any(|x| mask[x - base_x] & (1 << (size - 1)) != 0);
+    let need_right = usize::from(shadow.is_some() && mask[end - 1 - base_x] != 0);
+    // A source glyph may not use the last raster row, but its replacement
+    // can. Prefer a single additional independently proven paper row/column
+    // for its shadow; fall back atomically if the source contains anything else.
+    let variants = if shadow.is_some() {
+        vec![
+            (true, 1),
+            (true, need_right),
+            (need_bottom, 1),
+            (need_bottom, need_right),
+        ]
+    } else {
+        vec![(false, 0)]
+    };
+    let mut tried = Vec::new();
+    for (bottom, right) in variants {
+        if tried.contains(&(bottom, right)) {
+            continue;
+        }
+        tried.push((bottom, right));
+        if let Some(line) = candidate_extent(
+            img,
+            source,
+            w,
+            y,
+            size,
+            start,
+            end,
+            paper,
+            mask,
+            base_x,
+            shadow,
+            text.clone(),
+            advances.clone(),
+            tracking,
+            bottom,
+            right,
+        ) {
+            return Some(line);
+        }
+    }
+    None
+}
+fn candidate_extent(
+    img: &Raster,
+    source: &[u32],
+    w: usize,
+    y: usize,
+    size: usize,
+    start: usize,
+    end: usize,
+    paper: &Paper,
+    mask: &[u16],
+    base_x: usize,
+    shadow: Option<u32>,
+    text: String,
+    advances: Vec<usize>,
+    tracking: usize,
+    extends: bool,
+    extra_x: usize,
+) -> Option<Line> {
     let h = img.image.height() as usize;
     // The full inferred paper must be visible on both sides, not just in
     // gaps selected by a guessed glyph. Shadow is geometrically checked.
-    let extends =
-        shadow.is_some() && (start..end).any(|x| mask[x - base_x] & (1 << (size - 1)) != 0);
-    let extra_x = usize::from(shadow.is_some() && mask[end - 1 - base_x] != 0);
     let (r, b) = (end + extra_x, y + size + usize::from(extends));
-    if start < MARGIN || r + MARGIN > w || b > h {
+    if r > w || b > h {
         return None;
     }
-    let mut row_paper = paper[..size].to_vec();
-    if extends {
-        row_paper.push(source[(b - 1) * w + start - 1]);
-    }
+    let pixel = |xx: usize, yy: usize| -> Option<u32> {
+        (xx < w && yy < h && opaque(img, xx, yy)).then(|| source[yy * w + xx])
+    };
     let height = b - y;
-    for x in start - MARGIN..start {
-        for j in 0..height {
-            if source[(y + j) * w + x] != row_paper[j] || !opaque(img, x, y + j) {
-                return None;
-            }
+    let mut row_paper = paper[..size].to_vec();
+    let mut window = None;
+    let bilateral = if start >= MARGIN && r + MARGIN <= w {
+        let mut v = row_paper.clone();
+        if extends {
+            v.push(source[(b - 1) * w + start - 1]);
         }
-    }
-    for x in r..r + MARGIN {
-        for j in 0..height {
-            if source[(y + j) * w + x] != row_paper[j] || !opaque(img, x, y + j) {
+        if (start - MARGIN..start)
+            .chain(r..r + MARGIN)
+            .all(|xx| (0..height).all(|j| pixel(xx, y + j) == Some(v[j])))
+        {
+            row_paper = v;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !bilateral {
+        if extends {
+            let [dl, dr] = window_top(pixel, w, y, start, paper[0])?;
+            // Bottom colour is learned only from a raw blank column pair
+            // continuing the pre-existing full-height paper vector.
+            let mut possible = Vec::new();
+            for x in dl..dr.saturating_sub(1) {
+                if (0..size).all(|j| {
+                    pixel(x, y + j) == Some(paper[j]) && pixel(x + 1, y + j) == Some(paper[j])
+                }) {
+                    if let Some(c) = pixel(x, b - 1).filter(|c| pixel(x + 1, b - 1) == Some(*c)) {
+                        if !possible.contains(&c) {
+                            possible.push(c);
+                        }
+                    }
+                }
+            }
+            let mut proven = possible.into_iter().filter_map(|c| {
+                let mut v = row_paper.clone();
+                v.push(c);
+                window_paper(pixel, w, [start, y, r, b], &v, size).map(|domain| (v, domain))
+            });
+            let (v, domain) = proven.next()?;
+            if proven.next().is_some() {
                 return None;
             }
+            row_paper = v;
+            window = Some(domain);
+        } else {
+            window = Some(window_paper(pixel, w, [start, y, r, b], &row_paper, size)?);
         }
     }
     let width = r - start;
@@ -214,6 +314,12 @@ fn candidate(
     if ink.is_empty() || (shadow.is_some() && !shadow_seen) {
         return None;
     }
+    if window.is_some_and(|domain| {
+        !window_boundary_not_ink(pixel, w, [start, y, r, b], domain, &ink, shadow)
+    }) {
+        return None;
+    }
+
     // A nearby same-style mark is unresolved continuation, not a proven
     // independent field. Whitespace up to a cell width can occur within a
     // sentence. Known tracking is parsed before this check.
@@ -224,6 +330,9 @@ fn candidate(
         (r..(r + size + 2).min(w)).collect(),
     ] {
         for xx in adjacent {
+            if window.is_some_and(|[l, r]| xx < l || xx >= r) {
+                break;
+            }
             let mut same_style = false;
             let mut nonpaper = 0;
             let first = source[y * w + xx];
@@ -233,13 +342,33 @@ fn candidate(
                 constant &= v == first;
                 if v != row_paper[j] {
                     nonpaper += 1;
-                    same_style |=
-                        shadow == Some(v) || foreground.get(j).copied().flatten() == Some(v);
+                    let main = foreground.get(j).copied().flatten() == Some(v);
+                    // A shared shadow colour alone is not evidence of a
+                    // neighbouring word. Verify the actual +1,+1 source
+                    // of the shadow uses this row's original foreground.
+                    let source_shadow = shadow == Some(v)
+                        && j > 0
+                        && xx > 0
+                        && foreground.get(j - 1).copied().flatten()
+                            == Some(source[(y + j - 1) * w + xx - 1]);
+                    same_style |= main || source_shadow;
                 }
             }
-            // A full-height wall/solid divider bounds a separate visual field.
-            if nonpaper == height && constant && !same_style {
-                break;
+            if nonpaper == height && constant {
+                // A genuine column wall extends past this font band. A
+                // same-colour vertical glyph stroke within the band is not
+                // enough to establish a separate visual field.
+                let mut t = y;
+                let mut b = y + height;
+                while t > 0 && source[(t - 1) * w + xx] == first {
+                    t -= 1;
+                }
+                while b < h && source[b * w + xx] == first {
+                    b += 1;
+                }
+                if !same_style || b - t >= 2 * size {
+                    break;
+                }
             }
             if same_style {
                 return None;
@@ -277,6 +406,7 @@ fn candidate(
         ink,
         size,
         tracking,
+        window,
     })
 }
 fn columns(
@@ -297,6 +427,37 @@ fn columns(
             })
         })
         .collect()
+}
+fn unresolved_adjacent_glyph(
+    cols: &[u16],
+    start: usize,
+    end: usize,
+    size: usize,
+    widths: &GlyphWidths<'_>,
+) -> bool {
+    let semantic = |c: char| {
+        c == '\0'
+            || c.is_alphanumeric()
+            || matches!(c,'ぁ'..='ゖ'|'ァ'..='ヺ'|'一'..='鿿'|'ｦ'..='ﾝ')
+    };
+    let adjacent = |at: usize, width: usize, gap: usize, font: &HashMap<Vec<u16>, char>| {
+        cols.get(at..at + width)
+            .and_then(|m| font.get(m))
+            .is_some_and(|&c| semantic(c) || gap == 0)
+    };
+    for gap in 0..=size / 2 {
+        for (width, font) in widths {
+            if adjacent(end + gap, *width, gap, font) {
+                return true;
+            }
+            if let Some(at) = start.checked_sub(gap + width) {
+                if adjacent(at, *width, gap, font) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 fn read_mask(
     img: &Raster,
@@ -355,7 +516,10 @@ fn read_mask(
                     text.push(c);
                     advances.push(advance);
                 }
-                if !valid_japanese(&text) || tracking != 0 && advances.len() < 3 {
+                if !valid_japanese(&text)
+                    || tracking != 0 && advances.len() < 3
+                    || unresolved_adjacent_glyph(&cols, start, x, size, widths)
+                {
                     continue;
                 }
                 if let Some(line) = candidate(
@@ -472,7 +636,15 @@ pub(super) fn scan(
                 continue;
             }
             let mut here = vec![];
-            for (paper, left, right) in papers(&source, w, y, size) {
+            for (paper, mut left, mut right) in papers(&source, w, y, size) {
+                if let Some([l, r]) =
+                    window_top(|x, j| Some(source[j * w + x]), w, y, left, paper[0])
+                {
+                    if l <= left && r >= right {
+                        left = l;
+                        right = r;
+                    }
+                }
                 // Flat uncontaminated source fields first. Optional shadow
                 // trials are constrained by observed nonpaper colours.
                 let mut freq: HashMap<u32, usize> = HashMap::new();
@@ -642,7 +814,7 @@ mod tests {
             .iter()
             .find(|v| v["text"] == "通常")
             .expect("missing exact gradient/shadow run");
-        assert_eq!(r["limits"], json!([29, 7, 41, 19]));
+        assert_eq!(r["limits"], json!([29, 7, 42, 20]));
         assert_eq!(r["shadow"], 4);
         assert_eq!(r["source_ink_rows"].as_array().unwrap().len(), 12);
     }

@@ -239,3 +239,144 @@ fn unknown_nearby_word_spacing_is_not_independent_by_default() {
         }
     }
 }
+
+#[test]
+fn independently_proven_windows_and_neighbour_components() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let modules = root.join("../../modules");
+    for category in ["picture-neighbor", "picture-window"] {
+        let dir = root.join("tests/fixtures").join(category);
+        let specifications: Vec<Value> =
+            serde_json::from_slice(&fs::read(dir.join("expectations.json")).unwrap()).unwrap();
+        for spec in specifications {
+            let name = spec["file"].as_str().unwrap();
+            let f = dir.join(name);
+            let source = Raster::read(&f).unwrap();
+            let rows = recognition::recognize(&source, name, &modules).unwrap();
+            let positive =
+                name.contains("01-") || category == "picture-neighbor" && name.contains("02-");
+            if !positive {
+                assert!(rows.is_empty(), "{name}: {rows:?}");
+                continue;
+            }
+            assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+            let r = &rows[0];
+            assert_eq!(r["text"], spec["word"], "{name}");
+            let a = [
+                num(&r["x"]),
+                num(&r["y"]),
+                num(&r["x"]) + num(&r["width"]),
+                num(&r["y"]) + num(&r["height"]),
+            ];
+            let g = Raster::read(&dir.join(spec["background"].as_str().unwrap())).unwrap();
+            let mut glyphs = misaki(&modules);
+            let mut canvas = Raster::read(&f).unwrap();
+            canvas
+                .draw(r, "", &Value::Null, &mut glyphs, true, false)
+                .unwrap();
+            assert_eq!(
+                difference(&canvas.image, &g.image, None),
+                0,
+                "{name}: background"
+            );
+            let mut canvas = Raster::read(&f).unwrap();
+            canvas
+                .draw(
+                    r,
+                    r["text"].as_str().unwrap(),
+                    &Value::Null,
+                    &mut glyphs,
+                    false,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                difference(&canvas.image, &source.image, None),
+                0,
+                "{name}: same"
+            );
+            let mut canvas = Raster::read(&f).unwrap();
+            canvas
+                .draw(r, "項目", &Value::Null, &mut glyphs, false, false)
+                .unwrap();
+            assert_eq!(
+                difference(&canvas.image, &source.image, Some(a)),
+                0,
+                "{name}: outside box"
+            );
+            if r.get("source_window").is_some() {
+                let mut wrong = r.clone();
+                wrong["source_window"] = json!([0, source.image.width()]);
+                let mut untouched = Raster::read(&f).unwrap();
+                assert!(untouched
+                    .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, false)
+                    .is_err());
+                assert_eq!(
+                    difference(&untouched.image, &source.image, None),
+                    0,
+                    "{name}: altered evidence"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn no_partial_rewrite_of_contiguous_mixed_style_fields() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let modules = root.join("../../modules");
+    let dir = root.join("tests/fixtures/picture-mixed-style");
+    let cases: Vec<Value> =
+        serde_json::from_slice(&fs::read(dir.join("expectations.json")).unwrap()).unwrap();
+    for spec in cases {
+        let name = spec["file"].as_str().unwrap();
+        let f = dir.join(name);
+        let original = Raster::read(&f).unwrap();
+        let found = recognition::recognize(&original, name, &modules).unwrap();
+        let words: Vec<_> = found.iter().map(|r| r["text"].as_str().unwrap()).collect();
+        if name.contains("01-")
+            || name.contains("02-")
+            || name.contains("05-")
+            || name.contains("06-")
+        {
+            assert!(words.is_empty(), "{name}: {words:?}");
+            continue;
+        }
+        if name.contains("03-") {
+            assert_eq!(words, ["項目", "選択"], "{name}");
+        } else {
+            assert_eq!(words, ["項目選択"], "{name}");
+        }
+        let ground = Raster::read(&dir.join(spec["background"].as_str().unwrap())).unwrap();
+        let mut glyphs = misaki(&modules);
+        let mut canvas = Raster::read(&f).unwrap();
+        for r in &found {
+            canvas
+                .draw(r, "", &Value::Null, &mut glyphs, true, false)
+                .unwrap();
+        }
+        assert_eq!(
+            difference(&canvas.image, &ground.image, None),
+            0,
+            "{name}: all safe backgrounds"
+        );
+        let mut canvas = Raster::read(&f).unwrap();
+        for r in &found {
+            canvas
+                .draw(
+                    r,
+                    r["text"].as_str().unwrap(),
+                    &Value::Null,
+                    &mut glyphs,
+                    false,
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            difference(&canvas.image, &original.image, None),
+            0,
+            "{name}: exact same paint"
+        );
+    }
+}

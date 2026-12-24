@@ -501,7 +501,43 @@ impl Raster {
                             == index
                     }
             };
-            if region["manual_solid"] == true {
+            let font_size = region["font_size"].as_u64().context("缺少局部字高")? as usize;
+            ensure!(font_size > 0 && font_size <= h as usize, "局部字高无效");
+            if let Some(domain) = region.get("source_window") {
+                let domain: [usize; 2] = serde_json::from_value(domain.clone())?;
+                let code = |v: u8| -> Option<u32> {
+                    if let Some(colors) = local.as_ref() {
+                        colors.get(v as usize).map(|v| u32::from_le_bytes(*v))
+                    } else {
+                        Some(v as u32)
+                    }
+                };
+                let p: Vec<u32> = paper
+                    .chunks_exact(row_size)
+                    .map(|r| code(r[0]).context("缺少局部底色"))
+                    .collect::<Result<_>>()?;
+                let pixel = |xx: usize, yy: usize| -> Option<u32> {
+                    let actual = self.image.get_pixel_checked(xx as u32, yy as u32)?;
+                    if actual[3] != 255 {
+                        return None;
+                    }
+                    Some(if self.direct_color() {
+                        u32::from_le_bytes(actual.0)
+                    } else {
+                        self.indices[yy * self.image.width() as usize + xx] as u32
+                    })
+                };
+                ensure!(
+                    crate::recognition::window_paper(
+                        pixel,
+                        self.image.width() as usize,
+                        [x as usize, y as usize, (x + w) as usize, (y + h) as usize],
+                        &p,
+                        font_size
+                    ) == Some(domain),
+                    "窗口边界或独立纸面留出已改变"
+                );
+            } else if region["manual_solid"] == true {
                 ensure!(
                     paper.iter().all(|v| *v == paper[0])
                         && (0..w).all(|i| source_color(x + i, y, paper[0]))
@@ -520,8 +556,7 @@ impl Raster {
                     );
                 }
             }
-            let font_size = region["font_size"].as_u64().context("缺少局部字高")? as usize;
-            ensure!(font_size > 0 && font_size <= h as usize, "局部字高无效");
+
             let declared_rows: Vec<u8> = serde_json::from_value(region["source_ink_rows"].clone())?;
             let mut observed_rows = vec![None; font_size];
             let mut used = 0;
@@ -553,7 +588,47 @@ impl Raster {
                 }
             }
             ensure!(used == ink.len(), "原字颜色记录不匹配");
-            if let Some(spacing) = region["source_tracking"].as_u64() {
+            if let Some(domain) = region.get("source_window") {
+                let domain: [usize; 2] = serde_json::from_value(domain.clone())?;
+                let code = |v: u8| -> Result<u32> {
+                    if let Some(colors) = local.as_ref() {
+                        Ok(u32::from_le_bytes(
+                            *colors.get(v as usize).context("缺少局部墨色")?,
+                        ))
+                    } else {
+                        Ok(v as u32)
+                    }
+                };
+                let ink_colors = ink.iter().copied().map(code).collect::<Result<Vec<_>>>()?;
+                let shade = shadow.map(code).transpose()?;
+                let pixel = |xx: usize, yy: usize| -> Option<u32> {
+                    let actual = self.image.get_pixel_checked(xx as u32, yy as u32)?;
+                    if actual[3] != 255 {
+                        return None;
+                    }
+                    Some(if self.direct_color() {
+                        u32::from_le_bytes(actual.0)
+                    } else {
+                        self.indices[yy * self.image.width() as usize + xx] as u32
+                    })
+                };
+                ensure!(
+                    crate::recognition::window_boundary_not_ink(
+                        pixel,
+                        self.image.width() as usize,
+                        [x as usize, y as usize, (x + w) as usize, (y + h) as usize],
+                        domain,
+                        &ink_colors,
+                        shade
+                    ),
+                    "窗口外缘不是独立底色"
+                );
+            }
+
+            if region["manual_solid"] != true || region.get("source_tracking").is_some() {
+                let spacing = region["source_tracking"]
+                    .as_u64()
+                    .context("缺少有效的原字间距证据")?;
                 ensure!(spacing <= 2, "未支持的字符间距");
                 let advances: Vec<usize> = serde_json::from_value(region["advances"][0].clone())?;
                 let mut cursor = 0;

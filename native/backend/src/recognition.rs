@@ -190,6 +190,118 @@ pub fn packed(raw: &[u8]) -> Result<String> {
     enc.write_all(raw)?;
     Ok(enc.finish()?.iter().map(|b| format!("{b:02x}")).collect())
 }
+fn window_top(
+    pixel: impl Fn(usize, usize) -> Option<u32>,
+    width: usize,
+    y: usize,
+    x: usize,
+    color: u32,
+) -> Option<[usize; 2]> {
+    if x >= width || pixel(x, y) != Some(color) {
+        return None;
+    }
+    let mut l = x;
+    let mut r = x + 1;
+    while l > 0 && pixel(l - 1, y) == Some(color) {
+        l -= 1;
+    }
+    while r < width && pixel(r, y) == Some(color) {
+        r += 1;
+    }
+    (r - l <= 514).then_some([l, r])
+}
+// For a field abutting a visible coloured window wall, independent internal
+// columns can establish the same paper without a fictional blank outside.
+pub(crate) fn window_paper(
+    pixel: impl Fn(usize, usize) -> Option<u32>,
+    width: usize,
+    area: [usize; 4],
+    paper: &[u32],
+    font_size: usize,
+) -> Option<[usize; 2]> {
+    let [l, t, r, b] = area;
+    if r <= l || b <= t || paper.len() != b - t || r > width {
+        return None;
+    }
+    let domain = window_top(&pixel, width, t, l, paper[0])?;
+    let [dl, dr] = domain;
+    if r > dr || l - dl >= 2 && dr - r >= 2 {
+        return None;
+    }
+    // If a side is not independently inside the same top stripe, it has to
+    // meet an actual image edge or two full-height non-paper wall columns.
+    for (edge, side) in [(dl, false), (dr, true)] {
+        let abuts = if side { dr - r < 2 } else { l - dl < 2 };
+        if !abuts {
+            continue;
+        }
+        let outer: Vec<_> = if side {
+            (edge..(edge + 2).min(width)).collect()
+        } else {
+            (edge.saturating_sub(2)..edge).collect()
+        };
+        if !outer.is_empty()
+            && outer
+                .iter()
+                .any(|x| (t..b).any(|y| pixel(*x, y) == Some(paper[y - t])))
+        {
+            return None;
+        }
+    }
+    let pairs: Vec<_> = (dl..dr.saturating_sub(1))
+        .filter(|x| {
+            (t..b).all(|y| {
+                pixel(*x, y) == Some(paper[y - t]) && pixel(x + 1, y) == Some(paper[y - t])
+            })
+        })
+        .collect();
+    let (&a, &z) = (pairs.first()?, pairs.last()?);
+    // Hold-out paper positions are raw full columns, chosen before any glyph
+    // fitting. At least one lies within the proposed field, and widely
+    // separated evidence is required instead of a tiny coincidental gap.
+    if z - a < font_size
+        || !pairs.iter().any(|x| *x >= l && *x + 1 < r)
+        || a >= dl + (dr - dl) / 2
+        || z < dl + (dr - dl) / 2
+    {
+        return None;
+    }
+    Some(domain)
+}
+pub(crate) fn window_boundary_not_ink(
+    pixel: impl Fn(usize, usize) -> Option<u32>,
+    width: usize,
+    area: [usize; 4],
+    domain: [usize; 2],
+    ink: &[u32],
+    shadow: Option<u32>,
+) -> bool {
+    let [l, t, r, b] = area;
+    let [dl, dr] = domain;
+    if dl > l || dr < r || dr > width {
+        return false;
+    }
+    for (edge, side) in [(dl, false), (dr, true)] {
+        let abuts = if side { dr - r < 2 } else { l - dl < 2 };
+        if abuts {
+            // Only the immediately adjacent wall column must be free of
+            // this field's ink; farther pixels may belong to a protected
+            // neighbouring icon. window_paper independently checks both
+            // exterior columns against the proposed paper.
+            let outer: Vec<_> = if side {
+                (edge..(edge + 1).min(width)).collect()
+            } else {
+                (edge.saturating_sub(1)..edge).collect()
+            };
+            if outer.iter().any(|x| {
+                (t..b).any(|y| pixel(*x, y).is_some_and(|c| shadow == Some(c) || ink.contains(&c)))
+            }) {
+                return false;
+            }
+        }
+    }
+    true
+}
 fn dominant(data: &[u8]) -> u8 {
     let mut bins = [0usize; 256];
     for c in data {
@@ -385,10 +497,8 @@ fn scan_with_local(
                         line.push(c);
                     }
                     if local::valid_japanese(&line)
-                        && !cols[start.saturating_sub(size + 2)..start]
-                            .iter()
-                            .any(|m| *m != 0)
-                        && !cols[x..(x + size + 2).min(w)].iter().any(|m| *m != 0)
+                        && !cols[start.saturating_sub(3)..start].iter().any(|m| *m != 0)
+                        && !cols[x..(x + 3).min(w)].iter().any(|m| *m != 0)
                     {
                         let area = [start as i32, y as i32, x as i32, (y + size) as i32];
                         let source: Vec<_> = (y..y + size)
@@ -536,7 +646,7 @@ pub fn prepare(p: &Paths, modules: &Path, folder: &Path, out: &Events) -> Result
                     us.iter().any(|u| {
                         u["Item1"].as_i64() != Some(0)
                             || u["Item2"].as_i64() != Some(0)
-                            || u.get("Item3").is_none()
+                            || u["Item3"].as_i64().is_none()
                     })
                 })
         })
