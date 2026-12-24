@@ -17,7 +17,7 @@ permissions:
 
 concurrency:
   group: legacy-f788-parity-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   original-reader:
@@ -102,4 +102,9 @@ jobs:
           $env:WINDY_LEGACY_REGION_ORACLE = Join-Path $out 'regions.json'
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_f788_region_fields_and_sources -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Original region field or source plane differs.' }
+          python scripts/test_legacy_picture_layout_oracle.py --legacy-root $root --output (Join-Path $out 'layout.json') --font-mode all
+          if ($LASTEXITCODE -ne 0) { throw 'Original fresh layout metadata oracle failed.' }
+          $env:WINDY_LEGACY_LAYOUT_ORACLE = Join-Path $out 'layout.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_f788_layout_metadata_oracle -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Original fresh layout metadata differs.' }
       # Deliberately no package, publish, deployment, or system-font upload.
