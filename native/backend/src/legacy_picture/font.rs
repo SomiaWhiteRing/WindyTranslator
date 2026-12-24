@@ -1075,6 +1075,141 @@ mod tests {
         }
     }
     #[test]
+    fn original_non_misaki_variant_rules_synthetic_oracle() {
+        // Original f788 reference consumed these entirely synthetic cells;
+        // no system-font pixels or candidate-produced expectation. In addition
+        // to basic shapes, exercises clipped/raised voicing, crossbars,
+        // overprint/double-face initials, proportional forms and half digits.
+        let rows: &[(u8, char, usize, &[u16])] = &[
+            (1, 'か', 10, &[0, 0, 36, 126, 32, 508, 164, 260, 0, 0]),
+            (1, 'が', 10, &[0, 0, 36, 126, 32, 508, 164, 261, 5, 2]),
+            (1, 'は', 10, &[0, 28, 162, 62, 196, 884, 324, 232, 0, 0]),
+            (1, 'ば', 10, &[0, 28, 162, 62, 196, 884, 324, 232, 3, 5]),
+            (1, 'ぱ', 10, &[0, 28, 162, 62, 196, 884, 324, 232, 5, 2]),
+            (1, 'X', 10, &[0, 257, 36, 16, 36]),
+            (1, '7', 10, &[1, 3, 24, 96, 384]),
+            (1, 'ア', 10, &[0, 129, 129, 510, 4, 64, 64, 16, 0, 0]),
+            (
+                2,
+                '日',
+                12,
+                &[0, 0, 4095, 513, 513, 513, 513, 513, 513, 513, 4095, 0],
+            ),
+            (
+                2,
+                '本',
+                12,
+                &[0, 64, 64, 96, 64, 4095, 64, 96, 64, 64, 64, 0],
+            ),
+            (
+                2,
+                '学',
+                12,
+                &[0, 4, 32, 80, 272, 160, 512, 1024, 0, 3, 1536, 0],
+            ),
+            (
+                2,
+                '０',
+                12,
+                &[0, 240, 258, 258, 258, 258, 258, 258, 258, 240, 0, 0],
+            ),
+            (
+                2,
+                '１',
+                12,
+                &[0, 0, 16, 16, 252, 252, 252, 252, 252, 128, 0, 0],
+            ),
+            (2, 'ー', 12, &[0, 32, 64, 64, 64, 64, 64, 64, 64, 64, 64, 0]),
+            (2, '。', 12, &[0, 512, 1024, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (2, '、', 12, &[0, 256, 512, 1024, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (2, '×', 12, &[0, 1, 8, 16, 8, 1, 0, 0, 0, 0, 0, 0]),
+            (
+                2,
+                'Ａ',
+                12,
+                &[0, 0, 129, 64, 32, 4095, 32, 64, 129, 0, 0, 0],
+            ),
+            (3, 'a', 12, &[0, 32, 80, 80, 256, 0]),
+            (3, 'α', 12, &[0, 96, 144, 144, 256, 0]),
+            (3, ':', 12, &[0, 136, 0, 0]),
+            (3, '2', 12, &[0, 1, 129, 64, 24, 7]),
+            (
+                4,
+                '日',
+                12,
+                &[0, 0, 4095, 513, 513, 257, 513, 513, 513, 513, 4095, 0],
+            ),
+            (
+                4,
+                '本',
+                12,
+                &[0, 64, 64, 96, 64, 4095, 64, 96, 64, 64, 64, 0],
+            ),
+            (
+                4,
+                '学',
+                12,
+                &[0, 4, 32, 80, 272, 160, 512, 1024, 0, 3, 1536, 0],
+            ),
+            (
+                4,
+                '月',
+                12,
+                &[0, 129, 64, 32, 4095, 32, 64, 129, 0, 0, 0, 0],
+            ),
+        ];
+        let cells = rows
+            .iter()
+            .map(|&(face, ch, h, cols)| LegacyGlyphCell {
+                face,
+                ch,
+                cell: Matrix {
+                    width: cols.len(),
+                    height: h,
+                    data: (0..h)
+                        .flat_map(|y| cols.iter().map(move |c| ((c >> y) & 1) as u8))
+                        .collect(),
+                },
+            })
+            .collect::<Vec<_>>();
+        let parts = oracle(&cells, &LegacyFontIndex::from_cells(&cells));
+        for (k, n, digest) in [
+            (
+                "cells",
+                26,
+                "445f00c905ef8ace1e72cbc511f9849968f72acf3cd7dd885f6c3c50f5432bc5",
+            ),
+            (
+                "shapes",
+                132,
+                "31eb0323c6577512281907a61747f85d1846c6246d067934a85c9545ff7e72fb",
+            ),
+            (
+                "seeds",
+                83,
+                "1cd56cbe9e14fb2cca1aa8777d97cf60bd36871ba74b9c647cb255ceddd74864",
+            ),
+            (
+                "initials",
+                12,
+                "00fa2a3c8ac91a26257b8a2bec8b0ee1bd4e03f9eb27b844f911f3b592ef3b68",
+            ),
+            (
+                "runs",
+                13,
+                "dd71f159068a96cc78ede4a13cbfb230ef0f60416da11cb52df8a9e8b8a43776",
+            ),
+            (
+                "digits",
+                9,
+                "01d1e008ad4fe2e74e982073d96413b35698b2254cb4a808aeb775c1d5202230",
+            ),
+        ] {
+            assert_eq!(parts[k].as_array().unwrap().len(), n, "{k} count");
+            assert_eq!(hash(&parts[k]), digest, "{k} content and order");
+        }
+    }
+    #[test]
     #[ignore = "requires fixed f788 Python oracle and actual installed Windows TTC fonts"]
     fn original_windows_complete_font_inventory_oracle() {
         let path = std::env::var_os("WINDY_LEGACY_FONT_ORACLE").expect("WINDY_LEGACY_FONT_ORACLE");
