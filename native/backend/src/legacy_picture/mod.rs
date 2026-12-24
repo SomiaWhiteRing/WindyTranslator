@@ -34,3 +34,4 @@ pub(crate) mod native_source_types;
 
 
 pub(crate) mod indexed_canvas;
+pub(crate) mod render_helpers;
