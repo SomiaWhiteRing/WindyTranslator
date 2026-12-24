@@ -505,6 +505,13 @@ def validate_scan(game,work,before,fixture,selected_frame,receipt):
     layout=read_json(layout_path);blocks_data=read_json(blocks_path)
     require(layout.get("schema")==2 and isinstance(layout.get("assets"),dict),"official package did not emit migrated layout")
     assets=layout["assets"]
+    active_fonts=read_json(scripts/"font-sources.json")
+    expected_faces={(1,10),(2,12),(3,12),(4,12)}
+    loaded={(p.get("face"),p.get("height")) for p in active_fonts
+            if p.get("loaded") is True and p.get("cells",0)>0 and re.fullmatch(r"[0-9a-f]{64}",p.get("sha256",""))}
+    require(expected_faces<=loaded, f"actual packaged recognizer did not load every historical Windows font: {active_fonts}")
+    receipt["actual_runtime_font_sources"]=active_fonts
+    receipt["synthetic_source_glyph_family"]="Misaki 8px; Windows provider inventory separately verified in the same live scan"
     require(len(assets)==2,f"expected two complete ordinary/frame fields; found {[(image_name(v['file']),v['text']) for v in assets.values()]}")
     ordinary=[(k,v) for k,v in assets.items() if image_name(v["file"])=="ordinary.png"]
     framed=[(k,v) for k,v in assets.items() if image_name(v["file"])=="framesheet.png"]

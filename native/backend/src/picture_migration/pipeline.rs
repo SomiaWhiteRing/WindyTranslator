@@ -466,6 +466,9 @@ pub(crate) fn prepare(
     let program = ProgramRoles::from_game(&p.game, code);
     let tables = SystemTables::load(&p.game, modules, code)?;
     let glyphs = GlyphCatalog::build(modules)?;
+    // Report the actual recognizer's live providers, not a separate font probe.
+    // Only identities/counts are persisted, never font files or glyph pixels.
+    save(&folder.join("font-sources.json"), &glyphs.sources)?;
     let originals = p.pictures.join("original");
     let load = |r: &Resource| -> Result<SourceRaster> {
         let raw = ResourceCatalog::source_bytes(r, &originals, &rendered)?;

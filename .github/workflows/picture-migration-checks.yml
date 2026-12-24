@@ -1,0 +1,87 @@
+name: Native picture acceptance (PR only)
+
+on:
+  pull_request:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: picture-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Resolve locked static native dependencies
+        run: python scripts/native_build_environment.py
+      - name: Compile isolated scan-only comparison test
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = "$PWD/build/windy-desktop"
+          $messages = cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw "Isolated scan-only test build failed." }
+          $tests = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq "compiler-artifact" -and $_.target.name -eq "windy_backend" -and $_.profile.test -eq $true -and $_.executable })
+          if ($tests.Count -ne 1) { throw "Expected exactly one backend test executable." }
+          $dir = Join-Path $env:RUNNER_TEMP "isolated-picture-test"
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $exe = Join-Path $dir "windy-picture-scan-test.exe"
+          Copy-Item -LiteralPath $tests[0].executable -Destination $exe
+          $record = @{revision=$env:GITHUB_SHA;tree=(git rev-parse "HEAD^{tree}");length=(Get-Item $exe).Length;sha256=(Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant();entry="recognition::actual_isolated_picture_scan"}
+          $record | ConvertTo-Json | Set-Content -Path (Join-Path $dir "manifest.json") -Encoding utf8
+      - name: Upload only the isolated scan-only test and build identity
+        uses: actions/upload-artifact@v4
+        with:
+          name: isolated-picture-test
+          path: ${{ runner.temp }}/isolated-picture-test
+          if-no-files-found: error
+      - name: Validate native recognition and exact historical Windows glyphs
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = "$PWD/build/windy-desktop"
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) {
+            $cap = Get-WindowsCapability -Online | Where-Object Name -like "Language.Fonts.Jpan*"
+            if (!$cap) { throw "Japanese Windows font capability is unavailable." }
+            $cap | Where-Object State -ne Installed | Add-WindowsCapability -Online
+          }
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) { throw "Actual Japanese font sources missing; no font substitution permitted." }
+          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib
+          if ($LASTEXITCODE -ne 0) { throw "Native picture regressions failed." }
+          python -m pip install "Pillow==10.4.0"
+          if ($LASTEXITCODE -ne 0) { throw "Pillow oracle dependency failed." }
+          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib real_pillow_cell_oracle -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Actual Windows font pixels differ from legacy provider." }
+          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib actual_windows_rewriter_frame_idx -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Actual RPGRewriter frame contract failed." }
+      - name: Build actual desktop executable and isolated picture test ZIP
+        shell: pwsh
+        run: |
+          python scripts/compile_desktop.py
+          if ($LASTEXITCODE -ne 0) { throw "Desktop build failed." }
+          python scripts/generate_build_info.py
+          if ($LASTEXITCODE -ne 0) { throw "Build identity failed." }
+          python scripts/build_picture_test_package.py "$env:RUNNER_TEMP/picture-test.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Picture-test package assembly failed." }
+      - name: Run actual packaged synthetic export and writeback
+        shell: pwsh
+        run: |
+          python scripts/test_picture_migration_package.py "$env:RUNNER_TEMP/picture-test.zip" --expect-commit $env:GITHUB_SHA --output "$env:RUNNER_TEMP/picture-migration-receipt.json"
+          if ($LASTEXITCODE -ne 0) { throw "Actual packaged native picture workflow failed." }
+      - name: Upload only synthetic acceptance receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: picture-migration-acceptance
+          path: ${{ runner.temp }}/picture-migration-receipt.json
+          if-no-files-found: ignore

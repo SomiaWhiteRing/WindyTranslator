@@ -32,7 +32,7 @@ pub(crate) struct GlyphCell {
     pub columns: Vec<u16>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct FontSource {
     pub face: u8,
     pub height: usize,
@@ -40,6 +40,7 @@ pub(crate) struct FontSource {
     pub provider: String,
     pub sha256: String,
     pub loaded: bool,
+    pub cells: usize,
 }
 
 /// Separate full-mask, central-byte seed, constrained initial, measured-cell and
@@ -133,14 +134,16 @@ fn read_misaki(
         if bytes.len() % 13 != 0 {
             bail!("invalid Misaki column file {edition}");
         }
-        sources.push(FontSource {
+        let before = cells.len();
+        let mut source = FontSource {
             face: 0,
             height: 8,
             edition: format!("Misaki Gothic {edition}"),
             provider: "installed bitmap columns".into(),
             sha256: format!("{:x}", Sha256::digest(&bytes)),
             loaded: true,
-        });
+            cells: 0,
+        };
         for row in bytes.chunks_exact(13) {
             let ch = char::from_u32(u32::from_le_bytes(row[..4].try_into()?))
                 .ok_or_else(|| anyhow!("invalid Unicode scalar in Misaki {edition}"))?;
@@ -161,6 +164,8 @@ fn read_misaki(
                     .collect(),
             });
         }
+        source.cells = cells.len() - before;
+        sources.push(source);
     }
     Ok(())
 }
@@ -342,6 +347,7 @@ fn read_windows_faces(cells: &mut Vec<GlyphCell>, sources: &mut Vec<FontSource>)
             provider: provider.clone(),
             sha256: String::new(),
             loaded: false,
+            cells: 0,
         };
         if cfg!(windows) && path.is_file() {
             source.sha256 = format!("{:x}", Sha256::digest(fs::read(&path)?));
@@ -356,6 +362,7 @@ fn read_windows_faces(cells: &mut Vec<GlyphCell>, sources: &mut Vec<FontSource>)
             face.set_pixel_sizes(0, height as u32)
                 .map_err(|e| anyhow!("set bitmap cell size: {e:?}"))?;
             source.loaded = true;
+            let before = cells.len();
             for &ch in &chars {
                 if let Some(columns) = freetype_cell(&face, height, ch)? {
                     cells.push(GlyphCell {
@@ -366,6 +373,7 @@ fn read_windows_faces(cells: &mut Vec<GlyphCell>, sources: &mut Vec<FontSource>)
                     });
                 }
             }
+            source.cells = cells.len() - before;
         }
         sources.push(source);
     }
