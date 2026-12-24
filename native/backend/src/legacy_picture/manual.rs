@@ -170,6 +170,16 @@ pub(crate) fn replay(
         !present(&info["issue"]) || actions.is_empty(),
         "这张图片暂时无法添加文字"
     );
+    // Preserve the complete original review evidence separately from the old
+    // UI list. The old list deliberately removes overlapping hints after
+    // manual selection; that overlap alone is not a new physical owner.
+    let blocking_reviews = info["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|v| v["blocking"] == true)
+        .filter_map(|v| box_of(v).ok().filter(|&b| valid(b, image)))
+        .collect::<Vec<_>>();
     let mut active = raw_ordinals
         .iter()
         .copied()
@@ -324,6 +334,18 @@ pub(crate) fn replay(
             }
             _ => anyhow::bail!("不支持的手工操作"),
         };
+        if matches!(action.op.as_str(), "remove" | "delete") {
+            // Retired original source pixels are no longer owned by a
+            // translation. Keep their entire measured slots protected from
+            // another field's destination overflow. Regroup/split replace
+            // an owner with newly proven owners, so do not reserve them here.
+            for old in &prior {
+                let b = selection::bounds(old)?;
+                if !protected.contains(&b) {
+                    protected.push(b);
+                }
+            }
+        }
         // Transaction remains local until all actual source proposals satisfy
         // these original edit/role conditions. No neighboring field is retired
         // implicitly and the selection rectangle never authorizes a pixel.
@@ -382,6 +404,22 @@ pub(crate) fn replay(
             );
         }
     }
+    // Only a currently active, freshly proved manual rectangle which
+    // completely contains the original blocking review can discharge that
+    // review's post-reader protection. A partial overlap (including two
+    // separate split fields) may change the old UI list but proves no
+    // independent ownership of the still unresolved original area. Removing
+    // the manual owner on a later replay automatically restores protection.
+    let manual_bounds = active
+        .iter()
+        .filter(|(i, _)| manual.contains(i))
+        .map(|(_, r)| selection::bounds(r))
+        .collect::<Result<Vec<_>>>()?;
+    for b in blocking_reviews {
+        if !manual_bounds.iter().any(|&m| contains(m, b)) && !protected.contains(&b) {
+            protected.push(b);
+        }
+    }
     let (ordinals, rows) = active.into_iter().unzip();
     Ok(ManualReplay {
         rows,
@@ -429,6 +467,48 @@ mod tests {
             palette,
             transparency: Transparency::None,
         }
+    }
+    fn native(image: &DecodedBitmap) -> Result<crate::legacy_picture::native_source::SourceRaster> {
+        let indices = image.indices.as_ref().context("actual indexed fixture")?;
+        let mut bytes = vec![];
+        {
+            let mut encoder =
+                png::Encoder::new(&mut bytes, indices.width as u32, indices.height as u32);
+            encoder.set_color(png::ColorType::Indexed);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_palette(image.palette.iter().flatten().copied().collect::<Vec<_>>());
+            encoder.write_header()?.write_image_data(&indices.data)?;
+        }
+        crate::legacy_picture::native_source::SourceRaster::from_bytes(bytes)
+    }
+    fn independent_native_proof(image: &DecodedBitmap, row: &Value) -> Result<()> {
+        use crate::legacy_picture::{
+            native_source_types::Rect,
+            write_gate,
+            write_proof::{self, FieldFrame},
+        };
+        let native = native(image)?;
+        let id = native.identity("fresh.png");
+        let proof = write_proof::verify_field_native(&native, &id, row, FieldFrame::Whole, &[])?;
+        write_gate::verify_source_effect_closure(&native, &proof, row)?;
+        assert!(
+            proof.primary.data.iter().any(|&v| v),
+            "physical manual source ink"
+        );
+        let b = proof.bounds;
+        let role = Rect::new(b.left, b.top, b.right, b.bottom);
+        // An independent actual protected owner can never become manual
+        // writeable simply because the original user selected the rectangle.
+        if let Ok(guarded) =
+            write_proof::verify_field_native(&native, &id, row, FieldFrame::Whole, &[role])
+        {
+            assert!(!guarded.allowed.data.iter().any(|&v| v));
+        }
+        let wrong = native.identity("another.png");
+        assert!(
+            write_proof::verify_field_native(&native, &wrong, row, FieldFrame::Whole, &[]).is_err()
+        );
+        Ok(())
     }
     fn action(
         op: &str,
@@ -497,8 +577,14 @@ mod tests {
         assert_eq!(actual.ordinals, vec![11]);
         assert_eq!(actual.retired_ordinals, BTreeSet::from([7, 8, 9, 10]));
         assert_eq!(actual.manual_ordinals, BTreeSet::from([11]));
+        assert!(
+            actual.protected.is_empty(),
+            "regroup must not protect its newly proved ownership"
+        );
+
         assert_eq!(selection::reading(&actual.rows[0])?, "確認項選");
         assert_eq!(selection::bounds(&actual.rows[0])?, b);
+        independent_native_proof(&image, &actual.rows[0])?;
         assert_eq!(raw, initial, "raw reader proposal modified");
         assert_eq!(
             actual,
@@ -535,6 +621,11 @@ mod tests {
             &blocked
         )
         .is_err());
+        let removed_only = run(&[action("remove", &[7], None, None, None)], &[], &info)?;
+        assert!(
+            removed_only.rows.is_empty() && removed_only.protected.contains(&b),
+            "unowned retired source slot remains protected"
+        );
         let removed = run(
             &[
                 action("remove", &[7], None, None, None),
@@ -555,14 +646,21 @@ mod tests {
             let c = cases.iter().find(|a| a["name"] == name).unwrap();
             let im = bitmap(c);
             let b: Bounds = serde_json::from_value(c["box"].clone())?;
-            let action = action("add", &[], Some(b), c["text"].as_str(), None);
+            let a = action("add", &[], Some(b), c["text"].as_str(), None);
+            let mut review = vec![];
+            let raw = recognition::recognize(&im, &tables, false, None, Some(&mut review), &idx)?;
+            assert!(
+                raw.is_none(),
+                "actual old damaged automatic recognition should remain pending"
+            );
+            let info = json!({"size":[im.rgba.width,im.rgba.height],"candidates":review});
             let out = replay(
                 "fresh.png",
                 &im,
-                &json!({"size":[im.rgba.width,im.rgba.height]}),
+                &info,
                 &[],
                 &[],
-                &[action],
+                &[a.clone()],
                 &tables,
                 &idx,
                 &modules,
@@ -572,6 +670,55 @@ mod tests {
             if let Ok(out) = out {
                 assert_eq!(out.manual_ordinals, BTreeSet::from([0]));
                 assert_eq!(selection::reading(&out.rows[0])?, "確認項選");
+                independent_native_proof(&im, &out.rows[0])?;
+                let old = info["candidates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v["blocking"] == true)
+                    .unwrap();
+                let old_box = box_of(old)?;
+                assert!(contains(selection::bounds(&out.rows[0])?, old_box));
+                assert!(
+                    !out.protected.contains(&old_box),
+                    "complete actual user proof discharges exact original review"
+                );
+                let split = action("add", &[], Some(b), c["text"].as_str(), Some(2));
+                let partial = replay(
+                    "fresh.png",
+                    &im,
+                    &info,
+                    &[],
+                    &[],
+                    &[split],
+                    &tables,
+                    &idx,
+                    &modules,
+                    &[],
+                )?;
+                assert_eq!(partial.rows.len(), 2);
+                assert!(partial
+                    .rows
+                    .iter()
+                    .all(|r| !contains(selection::bounds(r).unwrap(), old_box)));
+                assert!(partial.protected.contains(&old_box),"partial old review remains physically protected even after original UI list removed the hints");
+                assert!(partial.inventory["candidates"].is_null());
+                let deleted = replay(
+                    "fresh.png",
+                    &im,
+                    &info,
+                    &[],
+                    &[],
+                    &[a, action("remove", &[0], None, None, None)],
+                    &tables,
+                    &idx,
+                    &modules,
+                    &[],
+                )?;
+                assert!(
+                    deleted.rows.is_empty() && deleted.protected.contains(&old_box),
+                    "removing manual owner restores original unresolved review"
+                );
             }
         }
         Ok(())
