@@ -513,12 +513,28 @@ def json_sha(value):
     return sha(json.dumps(value,ensure_ascii=False,separators=(",",":"),allow_nan=False).encode("utf8"))
 
 
-def allowed_physical_pixels(row,proof,width,height):
-    # The short two-glyph targets fit inside the actual original source
-    # rectangle; no margin or resize authority is needed in this control.
+def allowed_physical_pixels(row,proof,source):
+    # This fixture has a single native index-zero backing and no art. A short
+    # target may use the old measured text-space, but outside the original
+    # field only independently exposed neighboring original paper qualifies.
+    # Do not count the entire text-space / frame rectangle as writable.
+    width,height,palette,trns,raw=source
     a,b,c,d=rect_tuple(proof["bounds_px"])
     require(0<=a<c<=width and 0<=b<d<=height,"stored independent native source proof exceeds source")
-    allowed={y*width+x for y in range(b,d) for x in range(a,c)}
+    ll,tt,rr,bb=rect_tuple(row["limits"]);scale=proof["scale"]
+    ll,tt,rr,bb=ll*scale,tt*scale,rr*scale,bb*scale
+    allowed={y*width+x for y in range(max(b,tt),min(d,bb)) for x in range(max(a,ll),min(c,rr))}
+    f0,f1,f2,f3=rect_tuple(proof["frame_px"])
+    if row.get("text_space"):
+        l,t,r,bot=(n*scale for n in rect_tuple(row["text_space"]))
+        require(f0<=l<r<=f2 and f1<=t<bot<=f3,"old independently measured text-space escaped actual frame")
+        for y in range(t,bot):
+            for x in range(l,r):
+                if a<=x<c and b<=y<d:continue
+                nearest_x=min(c-1,max(a,x));nearest_y=min(d-1,max(b,y))
+                # Both actual native source points must be identical exposed
+                # backing, not only an RGB approximation or hidden ink.
+                if raw[y*width+x]==raw[nearest_y*width+nearest_x]==0:allowed.add(y*width+x)
     for role in proof.get("protected_rects_px",[]):
         l,t,r,bot=rect_tuple(role)
         allowed.difference_update(y*width+x for y in range(max(0,t),min(height,bot)) for x in range(max(0,l),min(width,r)))
@@ -696,7 +712,7 @@ def check_actual_import(game,work,backend,targets,owners,inventory_path,before,f
         require(old[:4]==new[:4],f"source indexed palette/alpha/dimensions mutated {n}")
         require(previews[pid]==original_native_rgba_sha(new),f"actual independently decoded preview and real importer differ {n}")
         diff={i for i,(a,b) in enumerate(zip(raw,new[4])) if a!=b}
-        allowed=allowed_physical_pixels(row,proofs[pid],w,h)
+        allowed=allowed_physical_pixels(row,proofs[pid],old)
         require(diff and diff<=allowed,f"actual short target write absent or outside independently verified original field {n}: changed={len(diff)} outside={len(diff-allowed)}")
         if stable=="framesheet.png":
             frame=row["frame"]
