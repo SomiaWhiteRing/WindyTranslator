@@ -251,6 +251,8 @@ mod isolated_trace {
         locator_hits: &[GlyphHit],
         rows: Option<Vec<Value>>,
         attempts: Vec<Option<Vec<Value>>>,
+        prefix_veto: Vec<Option<Vec<Value>>>,
+        reading_rivals: Option<Value>,
         post_grid: Option<Vec<Value>>,
         final_exchange: Vec<Value>,
         grouped: Vec<Value>,
@@ -271,7 +273,7 @@ mod isolated_trace {
             "phase":if shared{"shared"}else{"initial"},"locator_hit_count":locator_hits.len(),
             "locator_hits_truncated":locator_hits.len()>20000,
             "locator_hits":locator_hits.iter().take(20000).map(hit).collect::<Vec<_>>(),
-            "chosen_lines":rows,"actual_proof_attempts":attempts,"post_grid_chosen_lines":post_grid,"groups":grouped,"final_exchange":final_exchange}),
+            "chosen_lines":rows,"actual_proof_attempts":attempts,"prefix_veto":prefix_veto,"reading_rivals":reading_rivals,"post_grid_chosen_lines":post_grid,"groups":grouped,"final_exchange":final_exchange}),
         )
     }
 }
@@ -316,7 +318,13 @@ fn scan_source_in_context(
     for &frame in &plan.frames {
         let image = verified.view(frame.rect, frame.grid.is_none())?;
         let hits = locator::locate(&image, glyphs)?;
+        #[cfg(test)]
+        let capture = isolated_trace::enabled(resource);
+        #[cfg(test)]
+        joining::start_reading_rivals_trace(capture);
         let lines = joining::join(&image, &hits, glyphs)?;
+        #[cfg(test)]
+        let trace_reading_rivals = joining::take_reading_rivals_trace();
         let mut roles = plan.roles.clone();
         // Independently discovered runtime glyph bank supplies the keyboard
         // geometry; source roles remain absolute until mapped to this frame.
@@ -358,7 +366,7 @@ fn scan_source_in_context(
         #[cfg(test)]
         let mut trace_attempts = Vec::new();
         #[cfg(test)]
-        let capture = isolated_trace::enabled(resource);
+        let mut trace_prefix_veto = Vec::new();
         for line in &lines {
             #[cfg(test)]
             paper::start_proof_trace(capture);
@@ -391,7 +399,13 @@ fn scan_source_in_context(
                     out.shared.extend(observations);
                 }
             }
+            #[cfg(test)]
+            joining::start_prefix_veto_trace(capture);
             let decorations = joining::edge_guards(&image, &p, glyphs);
+            #[cfg(test)]
+            if capture {
+                trace_prefix_veto.push(joining::take_prefix_veto_trace());
+            }
             p.protected.extend(decorations);
             proved.push(p);
         }
@@ -467,6 +481,8 @@ fn scan_source_in_context(
             &hits,
             trace_rows,
             trace_attempts,
+            trace_prefix_veto,
+            trace_reading_rivals,
             trace_post_grid,
             trace_final,
             trace_groups,
