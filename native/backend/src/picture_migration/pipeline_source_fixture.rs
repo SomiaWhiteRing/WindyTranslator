@@ -875,4 +875,701 @@ mod d_pipeline_source_fixture {
             fs::read(paths.pictures.join("original/two.png")).unwrap()
         );
     }
+
+    // Generate these scenes only from the real installed system providers.
+    // On Linux the bodies are still type-checked but are not registered as
+    // tests: a substitute system font would not be evidence for Windows.
+    #[allow(dead_code)]
+    mod e_windows_live_profiles {
+        use super::*;
+        use crate::picture_migration::{
+            glyph::GlyphCell,
+            render::{self, FieldRecord, TargetGlyph, TargetGlyphs},
+            types::{FrameTransform, LayerKind, PixelMask, Rect, VariantKind},
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        const PAPER: u8 = 2;
+        const INK: u8 = 1;
+        const SHADE: u8 = 3;
+        const RAIL: u8 = 6;
+        const ALIAS: u8 = 4;
+        const HALF: u8 = 5;
+        const OTHER: u8 = 7;
+        type Dots = BTreeSet<(usize, usize)>;
+
+        fn profile(face: u8) -> u8 {
+            let size = if face == 1 { 10 } else { 12 };
+            let source = glyphs()
+                .sources
+                .iter()
+                .find(|s| s.face == face && s.height == size)
+                .expect("an actual installed Windows provider, no fallback");
+            assert!(
+                source.loaded && source.cells > 0 && !source.sha256.is_empty(),
+                "missing installed provider: {source:?}"
+            );
+            println!(
+                "Windows natural fixture face={face}, size={size}, provider={}, edition={}, source_sha={}, cells={}",
+                source.provider, source.edition, source.sha256, source.cells
+            );
+            size as u8
+        }
+
+        fn cell(face: u8, size: u8, ch: char) -> Option<&'static GlyphCell> {
+            glyphs()
+                .cells
+                .iter()
+                .find(|g| g.face == face && g.height == usize::from(size) && g.ch == ch)
+        }
+
+        fn literal_cell(g: &GlyphCell, grid: bool) -> bool {
+            let Some(left) = g.columns.iter().position(|&v| v != 0) else {
+                return false;
+            };
+            let right = g.columns.iter().rposition(|&v| v != 0).unwrap() + 1;
+            if grid
+                && (g.columns.len() != g.height
+                    || right >= g.height
+                    || g.columns.iter().any(|&v| v >> (g.height - 1) != 0))
+            {
+                // In a closed cell there must be room for the real cast.
+                return false;
+            }
+            let shapes = glyphs().exact_shapes(g.height as u8, &g.columns[left..right]);
+            shapes.iter().any(|s| {
+                s.anchor
+                    && !s.clipped
+                    && s.variants.iter().any(|v| {
+                        v.kind == VariantKind::Exact
+                            && v.ch == g.ch
+                            && v.face == g.face
+                            && v.bearing == left as i16
+                            && v.advance == g.columns.len() as i16
+                    })
+                    // Equal complete geometry across different providers
+                    // is fine. An actual alternative reading is not.
+                    && s.variants.iter().filter(|v| {
+                        v.kind == VariantKind::Exact
+                            && v.bearing == left as i16
+                            && v.advance == g.columns.len() as i16
+                    }).all(|v| v.ch == g.ch)
+            })
+        }
+
+        // Choose only by installed literal advance/anchor geometry, before
+        // scanning or building a paper proof. Never select on recognition
+        // success or use a known game filename/word as a test override.
+        fn labels(face: u8, size: u8) -> Vec<String> {
+            let labels = [
+                "青葉通路",
+                "銀雪山道",
+                "木立水辺",
+                "朝霧森林",
+                "春風山路",
+                "白雲草原",
+                "深山湖畔",
+                "海辺野原",
+                "静寂庭園",
+                "月夜小径",
+                "秋色山景",
+                "風光明媚",
+                "遠方風景",
+                "雨天散策",
+                "夕暮灯火",
+            ]
+            .into_iter()
+            .filter(|w| {
+                w.chars()
+                    .all(|ch| cell(face, size, ch).is_some_and(|g| literal_cell(g, false)))
+            })
+            .take(2)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            assert_eq!(
+                labels.len(),
+                2,
+                "profile face={face}: not enough predeclared literal labels"
+            );
+            labels
+        }
+
+        fn grid_labels(face: u8, size: u8) -> Vec<String> {
+            let chars = "春夏秋冬海山森鳥草葉雪雲雨花風光明朝夕木水火土青白赤黄"
+                .chars()
+                .filter(|&ch| cell(face, size, ch).is_some_and(|g| literal_cell(g, true)))
+                .take(3)
+                .map(|ch| ch.to_string())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                chars.len(),
+                3,
+                "three complete, non-ambiguous physical cells"
+            );
+            chars
+        }
+
+        struct Target(u8);
+        impl TargetGlyphs for Target {
+            fn measure(&mut self, size: u8, ch: char) -> anyhow::Result<TargetGlyph> {
+                let g = cell(self.0, size, ch)
+                    .ok_or_else(|| anyhow::anyhow!("actual target cell unavailable: {ch}"))?;
+                Ok(TargetGlyph {
+                    advance: g.columns.len() as i32,
+                    dots: g
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(x, &bits)| {
+                            (0..size)
+                                .filter(move |&y| bits & (1 << y) != 0)
+                                .map(move |y| (x as i32, i32::from(y)))
+                        })
+                        .collect(),
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct Label {
+            text: String,
+            primary: Dots,
+            shadow: Dots,
+        }
+
+        struct Scene {
+            w: usize,
+            h: usize,
+            paper: Vec<u8>,
+            input: Vec<u8>,
+            labels: Vec<Label>,
+            transparent: bool,
+        }
+        impl Scene {
+            fn new(w: usize, h: usize, transparent: bool) -> Self {
+                let paper = vec![PAPER; w * h];
+                Self {
+                    w,
+                    h,
+                    input: paper.clone(),
+                    paper,
+                    labels: vec![],
+                    transparent,
+                }
+            }
+
+            fn rail(&mut self, r: Rect) {
+                assert!(r.within(self.w, self.h));
+                for y in r.top..r.bottom {
+                    for x in r.left..r.right {
+                        self.paper[y * self.w + x] = RAIL;
+                        self.input[y * self.w + x] = RAIL;
+                    }
+                }
+            }
+
+            fn label(
+                &mut self,
+                face: u8,
+                size: u8,
+                text: &str,
+                x: usize,
+                y: usize,
+                tracking: usize,
+            ) {
+                let mut primary = Dots::new();
+                let mut pen = x;
+                // Calculate the independent original primary and shadow
+                // from raw advance bits, not the locator or proof results.
+                for ch in text.chars() {
+                    let g = cell(face, size, ch).unwrap();
+                    for (dx, &col) in g.columns.iter().enumerate() {
+                        for dy in 0..usize::from(size) {
+                            if col >> dy & 1 == 1 {
+                                primary.insert((pen + dx, y + dy));
+                            }
+                        }
+                    }
+                    pen += g.columns.len() + tracking;
+                }
+                let shadow: Dots = primary
+                    .iter()
+                    .map(|&(x, y)| (x + 1, y + 1))
+                    .filter(|p| !primary.contains(p))
+                    .collect();
+                assert!(!primary.is_empty() && !shadow.is_empty());
+                for (&(x, y), c) in primary
+                    .iter()
+                    .map(|p| (p, INK))
+                    .chain(shadow.iter().map(|p| (p, SHADE)))
+                {
+                    assert!(x < self.w && y < self.h && self.input[y * self.w + x] == PAPER);
+                    self.input[y * self.w + x] = c;
+                }
+                self.labels.push(Label {
+                    text: text.into(),
+                    primary,
+                    shadow,
+                });
+            }
+
+            fn encode(&self) -> Vec<u8> {
+                let mut bytes = Vec::new();
+                {
+                    let mut e = png::Encoder::new(&mut bytes, self.w as u32, self.h as u32);
+                    e.set_color(png::ColorType::Indexed);
+                    e.set_depth(png::BitDepth::Eight);
+                    let mut palette = vec![
+                        93, 41, 125, // unused index zero; never the transparent key
+                        248, 242, 228, // actual ink
+                        37, 51, 69, // native paper, nonzero alpha key when transparent
+                        12, 8, 6, // independently exact +1,+1 cast
+                        62, 28, 71, // only the alias negative will duplicate paper RGB
+                        71, 31, 74, // only the half-alpha negative duplicates ink RGB
+                        121, 84, 32, // physical divider, not ink or cast
+                        197, 43, 83, // unexplained point control
+                    ];
+                    if self.input.contains(&ALIAS) {
+                        palette[12..15].copy_from_slice(&[37, 51, 69]);
+                    }
+                    if self.input.contains(&HALF) {
+                        palette[15..18].copy_from_slice(&[248, 242, 228]);
+                    }
+                    e.set_palette(palette);
+                    e.set_trns(vec![
+                        255,
+                        255,
+                        if self.transparent { 0 } else { 255 },
+                        255,
+                        if self.transparent && self.input.contains(&ALIAS) {
+                            0
+                        } else {
+                            255
+                        },
+                        if self.input.contains(&HALF) { 128 } else { 255 },
+                        255,
+                        255,
+                    ]);
+                    e.write_header()
+                        .unwrap()
+                        .write_image_data(&self.input)
+                        .unwrap();
+                }
+                bytes
+            }
+        }
+
+        fn scan_scene(scene: &Scene) -> (SourceRaster, AssetResult) {
+            let dir = tempfile::tempdir().unwrap();
+            fs::create_dir_all(dir.path().join("Picture")).unwrap();
+            let path = dir.path().join("Picture/live.png");
+            let original = scene.encode();
+            fs::write(&path, &original).unwrap();
+            let frames = frame_file(
+                dir.path(),
+                &json!({"live":[{"Item1":0,"Item2":0,"Item3":0}]}),
+            );
+            let (_, _, _, result) = scan(dir.path(), "live.png", &frames);
+            let sent = fs::read(&path).unwrap();
+            assert_eq!(sent, original, "natural scan never edits its source");
+            let source = SourceRaster::from_bytes(sent).unwrap();
+            assert_eq!(source.indices.as_ref().unwrap(), &scene.input);
+            assert_eq!(
+                source.palette[PAPER as usize][3],
+                if scene.transparent { 0 } else { 255 }
+            );
+            (source, result)
+        }
+
+        fn dots(mask: &PixelMask) -> Dots {
+            (mask.rect.top..mask.rect.bottom)
+                .flat_map(|y| {
+                    (mask.rect.left..mask.rect.right)
+                        .filter(move |&x| mask.get(x, y))
+                        .map(move |x| (x, y))
+                })
+                .collect()
+        }
+
+        fn verify_natural_scene(face: u8, size: u8, scene: &Scene) {
+            let (source, result) = scan_scene(scene);
+            let mut actual = BTreeMap::new();
+            for row in &result.rows {
+                let record: FieldRecord = serde_json::from_value(row["evidence"].clone()).unwrap();
+                assert_eq!(
+                    record.transform,
+                    FrameTransform {
+                        origin_x: 0,
+                        origin_y: 0,
+                        scale: 1
+                    }
+                );
+                let label = scene
+                    .labels
+                    .iter()
+                    .find(|l| l.text == record.text)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "unexpected confirmed natural field {:?}; expected {:?}",
+                            record.text,
+                            scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>()
+                        )
+                    });
+                assert!(
+                    actual.insert(record.text.clone(), ()).is_none(),
+                    "duplicate owner"
+                );
+                assert_eq!(
+                    record.lines.len(),
+                    1,
+                    "independent fields must not be joined"
+                );
+                let line = &record.lines[0];
+                assert_eq!(line.size, size);
+                assert!(record.inline_art.is_empty(), "rail must not become artwork");
+                assert!(line.grid.is_none(), "this fixture has no hidden foreground");
+
+                assert_eq!(
+                    dots(&line.ink),
+                    label.primary,
+                    "literal physical full primary"
+                );
+                let shadow: Dots = line
+                    .layers
+                    .iter()
+                    .filter(|l| l.kind == LayerKind::Shadow)
+                    .flat_map(|l| dots(&l.mask))
+                    .collect();
+                assert_eq!(shadow, label.shadow, "literal physical full +1,+1 shadow");
+                for y in line.paper.rect.top..line.paper.rect.bottom {
+                    for x in line.paper.rect.left..line.paper.rect.right {
+                        let i = (y - line.paper.rect.top) * line.paper.rect.width() + x
+                            - line.paper.rect.left;
+                        assert_eq!(
+                            line.paper.pixels[i].index,
+                            Some(scene.paper[y * scene.w + x]),
+                            "source native paper at {x},{y}"
+                        );
+                    }
+                }
+                let view = source.view(record.frame.rect, false).unwrap();
+                let tables = SystemTables::default();
+                let original = source.original_bytes().to_vec();
+                for clear in [true, false] {
+                    let texts = if clear { "" } else { &label.text };
+                    let edits = render::paint(
+                        &view,
+                        &record,
+                        texts,
+                        &mut Target(face),
+                        &tables,
+                        &[],
+                        clear,
+                    )
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "proof-checked painter face={face} {:?} clear={clear}: {err:#}",
+                            label.text
+                        )
+                    });
+                    let output =
+                        SourceRaster::from_bytes(source.encode_patch(&edits).unwrap()).unwrap();
+                    assert_eq!(
+                        output.palette, source.palette,
+                        "original palette/alpha/aliases"
+                    );
+                    let got = output.indices.as_ref().unwrap();
+                    for y in 0..scene.h {
+                        for x in 0..scene.w {
+                            let i = y * scene.w + x;
+                            let expected = if clear
+                                && (label.primary.contains(&(x, y))
+                                    || label.shadow.contains(&(x, y)))
+                            {
+                                scene.paper[i]
+                            } else {
+                                scene.input[i]
+                            };
+                            assert_eq!(
+                                got[i], expected,
+                                "native index face={face} {:?} clear={clear} at {x},{y}",
+                                label.text
+                            );
+                            assert_eq!(output.rgba[i], source.palette[expected as usize]);
+                        }
+                    }
+                    assert_eq!(source.original_bytes(), &original);
+                }
+            }
+            assert_eq!(
+                actual.len(),
+                scene.labels.len(),
+                "face={face} size={size} transparent={}, expected {:?}, got {:?}; pending {:?}",
+                scene.transparent,
+                scene.labels.iter().map(|l| &l.text).collect::<Vec<_>>(),
+                actual.keys().collect::<Vec<_>>(),
+                result.candidates
+            );
+        }
+
+        fn positive_body() {
+            for face in 1..=4 {
+                let size = profile(face);
+                let words = labels(face, size);
+                for transparent in [false, true] {
+                    for tracking in [0, 1] {
+                        let mut scene = Scene::new(100, 38, transparent);
+                        scene.label(face, size, &words[0], 9, 9, tracking);
+                        verify_natural_scene(face, size, &scene);
+                    }
+                }
+
+                // Independently generated labels on either side of a real
+                // divider spanning the complete source line height.
+                let mut columns = Scene::new(172, 36, false);
+                columns.rail(Rect::new(84, 2, 86, 34));
+                columns.label(face, size, &words[0], 9, 10, 0);
+                columns.label(face, size, &words[1], 104, 10, 0);
+                verify_natural_scene(face, size, &columns);
+
+                // Literal isolated full-cell Japanese label in its own short
+                // strip. The whole source supports a single independent owner.
+                let singles = grid_labels(face, size);
+                for label in &singles {
+                    let mut single =
+                        Scene::new(usize::from(size) + 12, usize::from(size) + 8, false);
+                    single.label(face, size, label, 5, 3, 0);
+                    verify_natural_scene(face, size, &single);
+                }
+
+                // Closed physical 3-cell corridor: provider duplicates of
+                // the same reading may not suppress the independent labels,
+                // and the original rails must not become words.
+                let n = usize::from(size);
+                let right = 2 + 3 * (n + 1);
+                let mut cells = Scene::new(right + 3, n + 6, false);
+                for x in [2, 2 + n + 1, 2 + 2 * (n + 1), right] {
+                    cells.rail(Rect::new(x, 2, x + 1, 2 + n + 2));
+                }
+                for y in [2, 2 + n + 1] {
+                    cells.rail(Rect::new(2, y, right + 1, y + 1));
+                }
+                for (i, label) in singles.iter().enumerate() {
+                    cells.label(face, size, label, 3 + i * (n + 1), 3, 0);
+                }
+                verify_natural_scene(face, size, &cells);
+            }
+        }
+
+        fn contains_none_of(result: &AssetResult, points: &Dots) {
+            for row in &result.rows {
+                let record: FieldRecord = serde_json::from_value(row["evidence"].clone()).unwrap();
+                assert!(
+                    !record.lines.iter().any(|l| points.iter().any(|&(x, y)| {
+                        l.ink.get(x, y) || l.layers.iter().any(|p| p.mask.get(x, y))
+                    })),
+                    "unsafe confirmed source effect {:?}",
+                    record.text
+                );
+            }
+        }
+
+        fn aliases(face: u8, size: u8) -> (char, char) {
+            let mut seen: BTreeMap<Vec<u16>, char> = BTreeMap::new();
+            for g in glyphs().cells.iter().filter(|g| {
+                g.face == face
+                    && g.height == usize::from(size)
+                    && g.columns.iter().any(|&v| v != 0)
+                    && (g.ch.is_alphanumeric())
+            }) {
+                let Some(left) = g.columns.iter().position(|&v| v != 0) else {
+                    continue;
+                };
+                let right = g.columns.iter().rposition(|&v| v != 0).unwrap() + 1;
+                if !glyphs()
+                    .exact_shapes(size, &g.columns[left..right])
+                    .iter()
+                    .any(|s| s.anchor)
+                {
+                    continue;
+                }
+                if let Some(&prior) = seen.get(&g.columns) {
+                    if prior != g.ch {
+                        return (prior, g.ch);
+                    }
+                } else {
+                    seen.insert(g.columns.clone(), g.ch);
+                }
+            }
+            panic!("actual provider lacks a literal same-cell unicode alias face={face}");
+        }
+
+        fn negative_body() {
+            for face in 1..=4 {
+                let size = profile(face);
+                let words = labels(face, size);
+                // Same visible RGB, different alpha for genuinely semi-
+                // transparent ink. It must not authorize an opaque rewrite.
+                let mut half = Scene::new(96, 32, false);
+                half.label(face, size, &words[0], 8, 8, 0);
+                for &(x, y) in &half.labels[0].primary {
+                    half.input[y * half.w + x] = HALF;
+                }
+                let (_, result) = scan_scene(&half);
+                contains_none_of(&result, &half.labels[0].primary);
+
+                // Distinct raw codepoints but identical complete advance cells
+                // of the same actual provider: no reading can be inferred.
+                let (a, b) = aliases(face, size);
+                println!(
+                    "same-cell source ambiguity face={face}: U+{:04X}/U+{:04X}",
+                    a as u32, b as u32
+                );
+                let outer = words[0].chars().next().unwrap();
+                let end = words[0].chars().last().unwrap();
+                let text = format!("{outer}{a}{end}");
+                let mut alias = Scene::new(96, 32, false);
+                let x = 8 + cell(face, size, outer).unwrap().columns.len();
+                let advance = cell(face, size, a).unwrap().columns.len();
+                alias.label(face, size, &text, 8, 8, 0);
+                let ambiguous: Dots = alias.labels[0]
+                    .primary
+                    .iter()
+                    .copied()
+                    .filter(|&(px, _)| (x..x + advance).contains(&px))
+                    .collect();
+                assert!(!ambiguous.is_empty());
+                let (_, result) = scan_scene(&alias);
+                contains_none_of(&result, &ambiguous);
+
+                // Native aliases with equal RGB and no observed law choosing
+                // which original index is below the text. A candidate may be
+                // reviewed, but it may not invent an original native index.
+                let mut native_alias = Scene::new(96, 32, false);
+                let mut seed = 0x73a2_25f1u32;
+                for i in 0..native_alias.paper.len() {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    if seed & 1 != 0 {
+                        native_alias.paper[i] = ALIAS;
+                        native_alias.input[i] = ALIAS;
+                    }
+                }
+                // Paint on a temporary ordinary-paper scene, then transfer
+                // only the independently measured original effect.
+                let mut literal = Scene::new(96, 32, false);
+                literal.label(face, size, &words[0], 8, 8, 0);
+                let label = literal.labels.pop().unwrap();
+                for &(x, y) in &label.primary {
+                    native_alias.input[y * 96 + x] = INK;
+                }
+                for &(x, y) in &label.shadow {
+                    native_alias.input[y * 96 + x] = SHADE;
+                }
+                let (_, result) = scan_scene(&native_alias);
+                contains_none_of(&result, &label.primary);
+
+                // An unexplained physical point next to the last source
+                // stroke is not permission to erase it, even if a separate
+                // nearby field is proved. Check the real clear path for any
+                // field which is still independently accepted.
+                let mut neighbor = Scene::new(96, 32, false);
+                neighbor.label(face, size, &words[0], 8, 8, 0);
+                let &(xx, yy) = neighbor.labels[0].primary.iter().next_back().unwrap();
+                let point = (xx + 2, yy);
+                assert!(
+                    !neighbor.labels[0].primary.contains(&point)
+                        && !neighbor.labels[0].shadow.contains(&point)
+                );
+                neighbor.input[point.1 * neighbor.w + point.0] = OTHER;
+                let (source, result) = scan_scene(&neighbor);
+                for row in &result.rows {
+                    let r: FieldRecord = serde_json::from_value(row["evidence"].clone()).unwrap();
+                    let view = source.view(r.frame.rect, false).unwrap();
+                    let edits = render::paint(
+                        &view,
+                        &r,
+                        "",
+                        &mut Target(face),
+                        &SystemTables::default(),
+                        &[],
+                        true,
+                    )
+                    .expect("accepted isolated field must support safe clear");
+                    let output =
+                        SourceRaster::from_bytes(source.encode_patch(&edits).unwrap()).unwrap();
+                    assert_eq!(
+                        output.indices.unwrap()[point.1 * neighbor.w + point.0],
+                        OTHER
+                    );
+                }
+            }
+        }
+
+        fn punctuation_alias_diagnostics() {
+            for face in 1..=4 {
+                profile(face);
+            }
+            for (a, b) in [('。', '｡'), ('、', '､')] {
+                let mut identical = BTreeMap::<(u8, u8, i16, bool), usize>::new();
+                let mut unequal_advance = BTreeMap::<(u8, u8, i16, i16, bool), usize>::new();
+                for (&height, shapes) in &glyphs().shapes {
+                    for shape in shapes {
+                        for x in shape
+                            .variants
+                            .iter()
+                            .filter(|v| v.ch == a && v.kind == VariantKind::Exact)
+                        {
+                            for y in shape
+                                .variants
+                                .iter()
+                                .filter(|v| v.ch == b && v.kind == VariantKind::Exact)
+                            {
+                                if x.face != y.face || x.bearing != y.bearing || x.bold != y.bold {
+                                    continue;
+                                }
+                                if x.advance == y.advance {
+                                    *identical
+                                        .entry((height, x.face, x.advance, x.bold))
+                                        .or_default() += 1;
+                                } else {
+                                    *unequal_advance
+                                        .entry((height, x.face, x.advance, y.advance, x.bold))
+                                        .or_default() += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                println!("punctuation U+{:04X}/U+{:04X}: identical physical shape, face, bearing, advance,bold={identical:?}; same shape,face,bearing,bold but different advance={unequal_advance:?}",a as u32,b as u32);
+            }
+        }
+
+        #[test]
+        fn generated_native_profile_scene_harness_uses_real_bundled_bitmap() {
+            let words = labels(0, 8);
+            let mut scene = Scene::new(76, 32, false);
+            scene.label(0, 8, &words[0], 8, 8, 0);
+            verify_natural_scene(0, 8, &scene);
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn actual_windows_literal_punctuation_alias_diagnostics() {
+            punctuation_alias_diagnostics();
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn actual_windows_profiles_natural_complete_fields_and_native_repaint() {
+            positive_body();
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn actual_windows_profiles_natural_ambiguous_native_alpha_neighbor_controls() {
+            negative_body();
+        }
+    }
 }
