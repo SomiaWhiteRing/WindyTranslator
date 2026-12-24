@@ -1,0 +1,192 @@
+//! Original query_glyphs protocol for the legacy renderer. The five source
+//! bitmap recognition faces are unrelated to the actual target Kai font.
+//! Preserve all six original glyph members, especially bearings and padded
+//! dimensions: equal visible point sets do not imply equal source style phase.
+use anyhow::{ensure, Context, Result};
+use indexmap::IndexMap;
+use std::{collections::BTreeSet, io::Write, path::Path, process::Stdio};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Glyph {
+    pub advance: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub width: usize,
+    pub height: usize,
+    /// Original ASCII bit rows from Kai; even an all-zero row is retained.
+    pub bits: Vec<u8>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum GlyphKey {
+    Default(char),
+    Sized(usize, char),
+}
+impl GlyphKey {
+    pub fn size_char(self) -> (usize, char) {
+        match self {
+            Self::Default(c) => (12, c),
+            Self::Sized(s, c) => (s, c),
+        }
+    }
+}
+
+pub(crate) type GlyphTable = IndexMap<GlyphKey, Glyph>;
+
+// core/utils/message_widths.py:109. Parse the original full tuple before
+// applying its exact missing-glyph sentinel and whitespace decision.
+pub(crate) fn parse_glyphs(
+    response: &str,
+    encoding: &str,
+    size: usize,
+) -> Result<IndexMap<char, Glyph>> {
+    let mut lines = response.lines();
+    let header = lines.next().context("Empty EasyRPG Kai glyph table")?;
+    let expected = |slot| {
+        if size == 12 {
+            format!("KAI-GLYPHS-1 {encoding} {slot}")
+        } else {
+            format!("KAI-GLYPHS-2 {encoding} {slot} {size}")
+        }
+    };
+    ensure!(
+        header == expected(0) || header == expected(1),
+        "Invalid EasyRPG Kai glyph table"
+    );
+    let mut result = IndexMap::new();
+    for row in lines {
+        let values: Vec<_> = row.split(' ').collect();
+        ensure!(values.len() == 7, "Invalid EasyRPG Kai glyph row");
+        let ch = char::from_u32(values[0].parse()?).context("Invalid EasyRPG Kai character")?;
+        let width: usize = values[4].parse()?;
+        let height: usize = values[5].parse()?;
+        ensure!(
+            width.checked_mul(height) == Some(values[6].len()),
+            "Incomplete EasyRPG Kai glyph"
+        );
+        let bits = values[6].as_bytes().to_vec();
+        ensure!(
+            bits.iter().all(|&b| matches!(b, b'0' | b'1')),
+            "Non-monochrome EasyRPG Kai glyph"
+        );
+        result.insert(
+            ch,
+            Glyph {
+                advance: values[1].parse()?,
+                dx: values[2].parse()?,
+                dy: values[3].parse()?,
+                width,
+                height,
+                bits,
+            },
+        );
+    }
+    let missing = result
+        .shift_remove(&'\u{10ffff}')
+        .context("Missing EasyRPG Kai sentinel")?;
+    result.retain(|&ch, g| {
+        *g != missing
+            && (!g.bits.is_empty() || ch.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&ch))
+    });
+    Ok(result)
+}
+// Original query_glyphs' one-shot execution path. It is also its fallback for
+// unsupported editor streams. Every request includes the actual missing glyph.
+pub(crate) fn query_glyphs(
+    player: &Path,
+    game: &Path,
+    encoding: &str,
+    font_language: Option<&str>,
+    size: usize,
+    chars: &BTreeSet<char>,
+) -> Result<IndexMap<char, Glyph>> {
+    let codes = chars
+        .iter()
+        .map(|&c| c as u32)
+        .chain([0x10ffff])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|i| i.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut cmd = crate::engine::command(player);
+    cmd.args(["--measure-widths", encoding, "--project-path"])
+        .arg(game.canonicalize()?)
+        .args(["--glyph-masks", "default"]);
+    if size != 12 {
+        cmd.arg("--glyph-size").arg(size.to_string());
+    }
+    if let Some(lang) = font_language.filter(|v| !v.is_empty()) {
+        cmd.args(["--font-language", lang]);
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Start actual EasyRPG Kai glyph protocol")?;
+    {
+        let mut stdin = child.stdin.take().context("Missing Kai input")?;
+        stdin.write_all(codes.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "Actual EasyRPG Kai glyph query failed"
+    );
+    parse_glyphs(std::str::from_utf8(&output.stdout)?, encoding, size)
+}
+// render.py:105. Group by the original requested size; a 12px bare key
+// remains 12 in this internal typed map, not a new glyph convention.
+pub(crate) fn query_picture_glyphs(
+    player: &Path,
+    game: &Path,
+    encoding: &str,
+    font_language: Option<&str>,
+    keys: impl IntoIterator<Item = GlyphKey>,
+) -> Result<GlyphTable> {
+    let mut sizes = IndexMap::<usize, BTreeSet<char>>::new();
+    for key in keys {
+        let (size, ch) = key.size_char();
+        sizes.entry(size).or_default().insert(ch);
+    }
+    let mut glyphs = GlyphTable::new();
+    for (size, chars) in sizes {
+        for (c, mask) in query_glyphs(player, game, encoding, font_language, size, &chars)? {
+            glyphs.insert(
+                if size == 12 {
+                    GlyphKey::Default(c)
+                } else {
+                    GlyphKey::Sized(size, c)
+                },
+                mask,
+            );
+        }
+    }
+    Ok(glyphs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn original_full_tuple_and_missing_glyph_parse() {
+        let table="KAI-GLYPHS-2 936 1 8\r\n32 4 0 0 0 0 \r\n33 4 0 0 0 0 \r\n65 8 -1 2 3 3 001011100\r\n66 8 -1 2 3 3 001011100\r\n67 8 -1 2 4 3 001000110001\r\n1114111 8 -1 2 3 3 001011100\r\n";
+        let got = parse_glyphs(table, "936", 8).unwrap();
+        assert_eq!(got.keys().copied().collect::<Vec<_>>(), vec![' ', 'C']);
+        assert_eq!(
+            got[&'C'],
+            Glyph {
+                advance: 8,
+                dx: -1,
+                dy: 2,
+                width: 4,
+                height: 3,
+                bits: b"001000110001".to_vec()
+            }
+        );
+        assert!(parse_glyphs(table, "932", 8).is_err());
+        assert!(parse_glyphs(table, "936", 12).is_err());
+        assert!(parse_glyphs(&table.replace("001000110001", "001"), "936", 8).is_err());
+        assert!(parse_glyphs("KAI-GLYPHS-1 932 0\n65 1 0 0 1 1 1\n", "932", 12).is_err());
+    }
+}
