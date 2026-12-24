@@ -27,3 +27,10 @@ pub(crate) mod layout;
 
 #[cfg(test)]
 mod isolated_scan;
+pub(crate) mod target_glyph;
+
+pub(crate) mod native_source;
+pub(crate) mod native_source_types;
+
+
+pub(crate) mod indexed_canvas;
