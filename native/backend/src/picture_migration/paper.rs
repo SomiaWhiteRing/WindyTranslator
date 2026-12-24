@@ -1,1 +1,923 @@
-// Implementation of the new picture contract.
+//! Background reconstruction from independently observed source pixels, never OCR guesses.
+//! A proposal records every primary/cast/rim pixel and each exact native index.
+//! Background families are candidates; the final proof requires exposed samples and
+//! reconstruction of the whole source rectangle. Competing different fills remain pending.
+use super::types::*;
+use anyhow::{ensure, Context, Result};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+fn idx(r: Rect, x: usize, y: usize) -> usize {
+    (y - r.top) * r.width() + x - r.left
+}
+fn points(r: Rect) -> impl Iterator<Item = (usize, usize)> {
+    (r.top..r.bottom).flat_map(move |y| (r.left..r.right).map(move |x| (x, y)))
+}
+fn written_mask(rect: Rect, set: &[(usize, usize)]) -> Result<PixelMask> {
+    let mut m = PixelMask::zeros(rect)?;
+    for &(x, y) in set {
+        ensure!(rect.contains(x, y), "墨迹越界");
+        m.bits[idx(rect, x, y)] = 1;
+    }
+    Ok(m)
+}
+fn raw_ink(image: &ScanImage, line: &Line) -> Result<Vec<(usize, usize)>> {
+    let mut found = HashSet::new();
+    for letter in &line.letters {
+        ensure!(
+            letter.hit.shape.height > 0 && letter.hit.shape.height <= 16,
+            "字高无效"
+        );
+        ensure!(
+            letter.hit.right - letter.hit.left == letter.hit.shape.columns.len(),
+            "字宽与模板不符"
+        );
+        for (dx, bits) in letter.hit.shape.columns.iter().copied().enumerate() {
+            for dy in 0..i32::from(letter.hit.shape.height) {
+                if bits & (1u16 << dy) == 0 {
+                    continue;
+                }
+                let x = letter.hit.left.checked_add(dx).context("墨迹坐标")?;
+                // joining's dy is the selected physical glyph position relative to the line baseline.
+                let y = line
+                    .top
+                    .checked_add(letter.dy)
+                    .and_then(|a| a.checked_add(dy))
+                    .context("墨迹坐标")?;
+                ensure!(
+                    y >= 0 && image.pixel(x, y as usize).is_some(),
+                    "真实字形墨迹超出画布"
+                );
+                found.insert((x, y as usize));
+            }
+        }
+    }
+    ensure!(!found.is_empty(), "空字形");
+    let mut result: Vec<_> = found.into_iter().collect();
+    result.sort_unstable_by_key(|&(x, y)| (y, x));
+    Ok(result)
+}
+fn layer(image: &ScanImage, kind: LayerKind, mask: PixelMask) -> Result<LayerProof> {
+    let colors = points(mask.rect)
+        .filter(|&(x, y)| mask.get(x, y))
+        .map(|(x, y)| image.pixel(x, y).context("颜色越界"))
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(colors.iter().all(|v| v.rgba[3] == 255), "透明墨迹不可重绘");
+    Ok(LayerProof { kind, mask, colors })
+}
+fn shade(image: &ScanImage, mask: &PixelMask, ink: &PixelMask) -> Option<PixelColor> {
+    let mut c = None;
+    for (x, y) in points(mask.rect).filter(|&(x, y)| mask.get(x, y)) {
+        let p = image.pixel(x, y)?;
+        if p.rgba[3] != 255 || c.is_some_and(|v: PixelColor| v != p) {
+            return None;
+        }
+        c = Some(p)
+    }
+    let c = c?;
+    if points(ink.rect)
+        .filter(|&(x, y)| ink.get(x, y))
+        .any(|(x, y)| image.pixel(x, y).is_some_and(|p| p.rgba == c.rgba))
+    {
+        return None;
+    }
+    Some(c)
+}
+fn expanded(
+    r: Rect,
+    image: &ScanImage,
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+) -> Rect {
+    Rect::new(
+        r.left.saturating_sub(left),
+        r.top.saturating_sub(top),
+        r.right.saturating_add(right).min(image.width),
+        r.bottom.saturating_add(bottom).min(image.height),
+    )
+}
+fn cast_mask(ink: &PixelMask, dx: i32, dy: i32) -> Result<PixelMask> {
+    let mut m = PixelMask::zeros(ink.rect)?;
+    for (x, y) in points(ink.rect).filter(|&(x, y)| ink.get(x, y)) {
+        let (a, b) = (x as i64 + dx as i64, y as i64 + dy as i64);
+        if a < 0 || b < 0 {
+            continue;
+        }
+        let (a, b) = (a as usize, b as usize);
+        if m.rect.contains(a, b) && !ink.get(a, b) {
+            m.bits[idx(m.rect, a, b)] = 1
+        }
+    }
+    Ok(m)
+}
+fn rim_mask(ink: &PixelMask, radius: i32, diamond: bool) -> Result<PixelMask> {
+    let mut m = PixelMask::zeros(ink.rect)?;
+    for (x, y) in points(ink.rect).filter(|&(x, y)| ink.get(x, y)) {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if diamond && dx.abs() + dy.abs() > radius {
+                    continue;
+                }
+                let (a, b) = (x as i64 + dx as i64, y as i64 + dy as i64);
+                if a < 0 || b < 0 {
+                    continue;
+                }
+                let (a, b) = (a as usize, b as usize);
+                if m.rect.contains(a, b) && !ink.get(a, b) {
+                    m.bits[idx(m.rect, a, b)] = 1
+                }
+            }
+        }
+    }
+    Ok(m)
+}
+fn combine(a: &PixelMask, b: &PixelMask) -> Result<PixelMask> {
+    ensure!(a.rect == b.rect, "图层范围不同");
+    PixelMask::new(
+        a.rect,
+        a.bits.iter().zip(&b.bits).map(|(a, b)| a | b).collect(),
+    )
+}
+#[derive(Clone, Copy)]
+enum Phase {
+    Flat,
+    Rows,
+    Tile(usize, usize),
+    RowPeriod(usize),
+    Diagonal(usize, bool),
+}
+impl Phase {
+    fn cell(self, r: Rect, x: usize, y: usize) -> usize {
+        match self {
+            Self::Flat => 0,
+            Self::Rows => y - r.top,
+            Self::Tile(w, h) => (y % h) * w + x % w,
+            Self::RowPeriod(w) => (y - r.top) * w + x % w,
+            Self::Diagonal(p, back) => {
+                if back {
+                    (x % p + p - y % p) % p
+                } else {
+                    (x % p + y % p) % p
+                }
+            }
+        }
+    }
+    fn kind(self) -> PaperKind {
+        match self {
+            Self::Flat => PaperKind::Solid,
+            Self::Rows => PaperKind::RowGradient,
+            Self::Tile(w, h) => PaperKind::Periodic {
+                width: w,
+                height: h,
+            },
+            Self::RowPeriod(w) => PaperKind::Periodic {
+                width: w,
+                height: 0,
+            },
+            Self::Diagonal(p, _) => PaperKind::Periodic {
+                width: p,
+                height: p,
+            },
+        }
+    }
+}
+#[derive(Clone, Copy)]
+struct Sample {
+    color: PixelColor,
+    count: usize,
+    first: (usize, usize),
+    last: (usize, usize),
+}
+fn put(
+    samples: &mut HashMap<usize, Sample>,
+    key: usize,
+    color: PixelColor,
+    p: (usize, usize),
+) -> bool {
+    if let Some(s) = samples.get_mut(&key) {
+        if s.color != color {
+            return false;
+        }
+        if s.last != p && s.first != p {
+            s.count += 1;
+            s.last = p
+        }
+    } else {
+        samples.insert(
+            key,
+            Sample {
+                color,
+                count: 1,
+                first: p,
+                last: p,
+            },
+        );
+    }
+    true
+}
+fn visible_color(image: &ScanImage, x: usize, y: usize) -> Option<PixelColor> {
+    image.pixel(x, y).filter(|p| p.rgba[3] == 255)
+}
+fn phase_proof(
+    image: &ScanImage,
+    paint: &PixelMask,
+    phase: Phase,
+    identity: &str,
+) -> Option<PaperProof> {
+    let r = paint.rect;
+    let mut samples = HashMap::new();
+    let mut original = Vec::with_capacity(paint.bits.len());
+    let mut exposed = PixelMask::zeros(r).ok()?;
+    for (x, y) in points(r) {
+        let p = visible_color(image, x, y)?;
+        original.push(p);
+        if !paint.get(x, y) {
+            if !put(&mut samples, phase.cell(r, x, y), p, (x, y)) {
+                return None;
+            }
+            exposed.bits[idx(r, x, y)] = 1;
+        }
+    }
+    if exposed.count() < 2 {
+        return None;
+    }
+    let mut boundary = Vec::new();
+    // Missing or weakly observed phases may use actual matching adjacent exterior points.
+    // A side sample is accepted only where the whole observed column/row belongs to
+    // this same already-evidenced paper, never by voting through neighbouring artwork.
+    for k in 1..=2 {
+        for x in [
+            r.left.checked_sub(k),
+            r.right.checked_add(k - 1).filter(|&x| x < image.width),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let row: Option<Vec<_>> = (r.top..r.bottom)
+                .map(|y| visible_color(image, x, y).map(|p| (x, y, p)))
+                .collect();
+            let Some(row) = row else { continue };
+            let coherent = row.iter().all(|&(x, y, p)| {
+                samples
+                    .get(&phase.cell(r, x, y))
+                    .is_none_or(|s| s.color == p)
+            });
+            let hits = row
+                .iter()
+                .filter(|&&(x, y, _)| samples.contains_key(&phase.cell(r, x, y)))
+                .count();
+            if coherent && hits >= r.height().div_ceil(2) {
+                for (x, y, p) in row {
+                    if !put(&mut samples, phase.cell(r, x, y), p, (x, y)) {
+                        return None;
+                    }
+                }
+                boundary.push(Rect::new(x, r.top, x + 1, r.bottom));
+            }
+        }
+        if !matches!(phase, Phase::Rows | Phase::RowPeriod(_)) {
+            for y in [
+                r.top.checked_sub(k),
+                r.bottom.checked_add(k - 1).filter(|&y| y < image.height),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let col: Option<Vec<_>> = (r.left..r.right)
+                    .map(|x| visible_color(image, x, y).map(|p| (x, y, p)))
+                    .collect();
+                let Some(col) = col else { continue };
+                let coherent = col.iter().all(|&(x, y, p)| {
+                    samples
+                        .get(&phase.cell(r, x, y))
+                        .is_none_or(|s| s.color == p)
+                });
+                let hits = col
+                    .iter()
+                    .filter(|&&(x, y, _)| samples.contains_key(&phase.cell(r, x, y)))
+                    .count();
+                if coherent && hits >= r.width().div_ceil(2) {
+                    for (x, y, p) in col {
+                        if !put(&mut samples, phase.cell(r, x, y), p, (x, y)) {
+                            return None;
+                        }
+                    }
+                    boundary.push(Rect::new(r.left, y, r.right, y + 1));
+                }
+            }
+        }
+    }
+    let mut pixels = original;
+    for (x, y) in points(r).filter(|&(x, y)| paint.get(x, y)) {
+        let sample = samples.get(&phase.cell(r, x, y))?;
+        // Two distinct source coordinates, not two votes for the same pixel.
+        if sample.count < 2 || image.pixel(x, y)?.rgba == sample.color.rgba {
+            return None;
+        }
+        pixels[idx(r, x, y)] = sample.color;
+    }
+    let mut witnesses = vec![Witness {
+        asset: identity.into(),
+        rect: r,
+        purpose: "exact exposed phases excluding primary and cast".into(),
+    }];
+    witnesses.extend(boundary.into_iter().map(|rect| Witness {
+        asset: identity.into(),
+        rect,
+        purpose: "independent contiguous exterior phase".into(),
+    }));
+    Some(PaperProof {
+        rect: r,
+        pixels,
+        kind: phase.kind(),
+        witnesses,
+        exposed,
+    })
+}
+
+fn xor_proof(image: &ScanImage, paint: &PixelMask, identity: &str) -> Option<PaperProof> {
+    let r = paint.rect;
+    let mut colors = Vec::new();
+    for (x, y) in points(r).filter(|&(x, y)| !paint.get(x, y)) {
+        let p = visible_color(image, x, y)?;
+        if !colors.contains(&p) {
+            colors.push(p);
+            if colors.len() > 2 {
+                return None;
+            }
+        }
+    }
+    if colors.len() != 2 || colors[0].rgba == colors[1].rgba {
+        return None;
+    }
+    // Unique row/column factorisation requires one connected bipartite graph of
+    // observed samples. Disconnected components leave hidden values ambiguous.
+    let (w, h) = (r.width(), r.height());
+    let mut rows = vec![None; h];
+    let mut cols = vec![None; w];
+    rows[0] = Some(false);
+    loop {
+        let mut progress = false;
+        for (x, y) in points(r).filter(|&(x, y)| !paint.get(x, y)) {
+            let (c, d) = (x - r.left, y - r.top);
+            let bit = image.pixel(x, y)? == colors[1];
+            match (rows[d], cols[c]) {
+                (Some(a), Some(b)) => {
+                    if a ^ b != bit {
+                        return None;
+                    }
+                }
+                (Some(a), None) => {
+                    cols[c] = Some(a ^ bit);
+                    progress = true
+                }
+                (None, Some(b)) => {
+                    rows[d] = Some(b ^ bit);
+                    progress = true
+                }
+                _ => {}
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    let (rows, cols) = (
+        rows.into_iter().collect::<Option<Vec<_>>>()?,
+        cols.into_iter().collect::<Option<Vec<_>>>()?,
+    );
+    if rows.iter().all(|&x| x == rows[0]) || cols.iter().all(|&x| x == cols[0]) {
+        return None;
+    }
+    let mut exposed = PixelMask::zeros(r).ok()?;
+    let mut pixels = Vec::new();
+    for (x, y) in points(r) {
+        let p = colors[(rows[y - r.top] ^ cols[x - r.left]) as usize];
+        if paint.get(x, y) {
+            if image.pixel(x, y)?.rgba == p.rgba {
+                return None;
+            }
+        } else {
+            if image.pixel(x, y)? != p {
+                return None;
+            }
+            exposed.bits[idx(r, x, y)] = 1;
+        }
+        pixels.push(p);
+    }
+    Some(PaperProof {
+        rect: r,
+        pixels,
+        kind: PaperKind::Layered,
+        witnesses: vec![Witness {
+            asset: identity.into(),
+            rect: r,
+            purpose: "connected two-colour row/column XOR constraints".into(),
+        }],
+        exposed,
+    })
+}
+
+fn system_proofs(
+    image: &ScanImage,
+    paint: &PixelMask,
+    tables: &SystemTables,
+    identity: &str,
+) -> Vec<PaperProof> {
+    let r = paint.rect;
+    let mut out = vec![];
+    for tile in &tables.windows {
+        if tile.width == 0
+            || tile.height == 0
+            || tile.width.checked_mul(tile.height) != Some(tile.rgba.len())
+        {
+            continue;
+        }
+        // The two legacy System mappings: tiled at original phase or stretched
+        // over the complete picture. Verify all exposed pixels before inferring.
+        for stretched in [false, true] {
+            let mut p = Vec::new();
+            let mut exposed = match PixelMask::zeros(r) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let mut ok = true;
+            for (x, y) in points(r) {
+                let (u, v) = if stretched {
+                    (
+                        (2 * x + 1) * tile.width / (2 * image.width),
+                        (2 * y + 1) * tile.height / (2 * image.height),
+                    )
+                } else {
+                    (
+                        (x + image.transform.origin_x) % tile.width,
+                        (y + image.transform.origin_y) % tile.height,
+                    )
+                };
+                let rgba = tile.rgba[v * tile.width + u];
+                let Some(actual) = visible_color(image, x, y) else {
+                    ok = false;
+                    break;
+                };
+                if !paint.get(x, y) {
+                    if actual.rgba != rgba {
+                        ok = false;
+                        break;
+                    }
+                    exposed.bits[idx(r, x, y)] = 1;
+                    p.push(actual);
+                } else {
+                    if rgba == actual.rgba || rgba[3] != 255 {
+                        ok = false;
+                        break;
+                    }
+                    let index = if image.native_indexed {
+                        let mut found = image
+                            .palette
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, c)| **c == rgba);
+                        let Some((i, _)) = found.next() else {
+                            ok = false;
+                            break;
+                        };
+                        if found.next().is_some() {
+                            ok = false;
+                            break;
+                        }
+                        Some(i as u8)
+                    } else {
+                        None
+                    };
+                    p.push(PixelColor { rgba, index });
+                }
+            }
+            if ok && exposed.count() >= 8 {
+                out.push(PaperProof {
+                    rect: r,
+                    pixels: p,
+                    kind: PaperKind::SystemTile,
+                    witnesses: vec![
+                        Witness {
+                            asset: identity.into(),
+                            rect: r,
+                            purpose: "source exposed pixels match System paper".into(),
+                        },
+                        Witness {
+                            asset: tile.source.clone(),
+                            rect: Rect::new(0, 0, tile.width, tile.height),
+                            purpose: if stretched {
+                                "System stretch mapping"
+                            } else {
+                                "System tiled phase"
+                            }
+                            .into(),
+                        },
+                    ],
+                    exposed,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Strictly validate a proof against actual source pixels; used again before
+/// publishing a field and before deriving a write plan.
+pub(crate) fn validate_line(image: &ScanImage, p: &ProvedLine) -> Result<()> {
+    ensure!(p.issue.is_none(), "未决行不可绘制");
+    let paper = p.paper.as_ref().context("没有底图证明")?;
+    let r = p.rect;
+    ensure!(
+        r.within(image.width, image.height)
+            && paper.rect == r
+            && p.ink.rect == r
+            && paper.exposed.rect == r,
+        "证明作用域不符"
+    );
+    let n = r.area().context("范围过大")?;
+    ensure!(
+        paper.pixels.len() == n
+            && paper.exposed.bits.len() == n
+            && p.ink.bits.len() == n
+            && !paper.witnesses.is_empty(),
+        "不完整的底图证明"
+    );
+    let mut observed = vec![None; n];
+    let mut primary = 0;
+    for l in &p.layers {
+        ensure!(
+            l.mask.rect == r
+                && l.mask.bits.len() == n
+                && l.mask.bits.iter().all(|&x| x <= 1)
+                && l.colors.len() == l.mask.count(),
+            "无效颜色层"
+        );
+        let mut colors = l.colors.iter();
+        for (i, &bit) in l.mask.bits.iter().enumerate() {
+            if bit == 0 {
+                continue;
+            }
+            let c = *colors.next().context("颜色层不完整")?;
+            ensure!(
+                observed[i].replace(c).is_none()
+                    && c.rgba[3] == 255
+                    && c.rgba != paper.pixels[i].rgba,
+                "层重叠、透明或不可见"
+            );
+            if l.kind == LayerKind::Primary {
+                ensure!(p.ink.bits[i] == 1, "主墨不匹配");
+                primary += 1;
+            }
+        }
+    }
+    ensure!(primary == p.ink.count() && primary > 0, "主墨缺少证明");
+    for (x, y) in points(r) {
+        let i = idx(r, x, y);
+        let actual = image.pixel(x, y).context("源像素越界")?;
+        ensure!(
+            actual == observed[i].unwrap_or(paper.pixels[i]),
+            "源像素重构不同"
+        );
+        ensure!(
+            paper.exposed.bits[i] == u8::from(observed[i].is_none()),
+            "可见纸面证据不同"
+        );
+        ensure!(paper.pixels[i].rgba[3] == 255, "目标纸面不透明");
+        if image.native_indexed {
+            let index = paper.pixels[i].index.context("原调色索引缺失")?;
+            ensure!(
+                image.palette.get(index as usize) == Some(&paper.pixels[i].rgba),
+                "底图索引不一致"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn possible_paper(
+    image: &ScanImage,
+    paint: &PixelMask,
+    tables: &SystemTables,
+    identity: &str,
+) -> Vec<PaperProof> {
+    // Simpler, stronger families take precedence over arbitrary repeated textures.
+    for phase in [Phase::Flat, Phase::Rows] {
+        if let Some(p) = phase_proof(image, paint, phase, identity) {
+            return vec![p];
+        }
+    }
+    let mut found = system_proofs(image, paint, tables, identity);
+    if let Some(p) = xor_proof(image, paint, identity) {
+        found.push(p)
+    }
+    let r = paint.rect;
+    // A real repeated surface contains at least two observed periods and every
+    // hidden phase is separately observed. Larger periods are not fitted to
+    // single-pixel noise. Prefer minimal periods once a complete proof exists.
+    for period in 2..=64usize.min(image.width / 2) {
+        let pairs = (r.top..r.bottom)
+            .flat_map(|y| (r.left..r.right.saturating_sub(period)).map(move |x| (x, y)));
+        let mut repeats = 0;
+        let mut conflict = false;
+        for (x, y) in pairs {
+            if paint.get(x, y) || paint.get(x + period, y) {
+                continue;
+            }
+            if image.pixel(x, y) != image.pixel(x + period, y) {
+                conflict = true;
+                break;
+            }
+            repeats += 1;
+        }
+        if conflict || repeats < period {
+            continue;
+        }
+        let mut models = vec![
+            Phase::RowPeriod(period),
+            Phase::Tile(period, period),
+            Phase::Diagonal(period, false),
+            Phase::Diagonal(period, true),
+        ];
+        if period <= r.height().max(2) {
+            models.push(Phase::Tile(period, 1));
+        }
+        for model in models {
+            if let Some(p) = phase_proof(image, paint, model, identity) {
+                found.push(p)
+            }
+        }
+        // Check all minimal competing models. Higher harmonics add no evidence.
+        if !found.is_empty() {
+            break;
+        }
+    }
+    found
+}
+
+fn with_layers(
+    image: &ScanImage,
+    line: &Line,
+    r: Rect,
+    actual: &[(usize, usize)],
+    shape: u8,
+    tables: &SystemTables,
+    identity: &str,
+) -> Result<Vec<ProvedLine>> {
+    let ink = written_mask(r, actual)?;
+    let mut layers = vec![layer(image, LayerKind::Primary, ink.clone())?];
+    let mut paint = ink.clone();
+    let mut add = |kind: LayerKind, m: PixelMask| -> Result<bool> {
+        if m.count() == 0 || shade(image, &m, &ink).is_none() {
+            return Ok(false);
+        }
+        if m.bits
+            .iter()
+            .zip(&paint.bits)
+            .any(|(&a, &b)| a != 0 && b != 0)
+        {
+            return Ok(false);
+        }
+        layers.push(layer(image, kind, m.clone())?);
+        paint = combine(&paint, &m)?;
+        Ok(true)
+    };
+    match shape {
+        0 => {}
+        1 => {
+            if !add(LayerKind::Shadow, cast_mask(&ink, 1, 1)?)? {
+                return Ok(vec![]);
+            }
+        }
+        2 => {
+            if !add(LayerKind::Outline, rim_mask(&ink, 1, true)?)? {
+                return Ok(vec![]);
+            }
+        }
+        3 => {
+            if !add(LayerKind::Outline, rim_mask(&ink, 1, false)?)? {
+                return Ok(vec![]);
+            }
+        }
+        4 => {
+            if !add(LayerKind::Outline, rim_mask(&ink, 2, true)?)? {
+                return Ok(vec![]);
+            }
+        }
+        5 => {
+            let cast = cast_mask(&ink, 1, 1)?;
+            if !add(LayerKind::Shadow, cast.clone())? {
+                return Ok(vec![]);
+            }
+            if !add(
+                LayerKind::Outline,
+                rim_mask(&combine(&ink, &cast)?, 1, false)?,
+            )? {
+                return Ok(vec![]);
+            }
+        }
+        _ => return Ok(vec![]),
+    }
+    let mut out = vec![];
+    for paper in possible_paper(image, &paint, tables, identity) {
+        let p = ProvedLine {
+            line: line.clone(),
+            rect: r,
+            ink: ink.clone(),
+            paper: Some(paper),
+            layers: layers.clone(),
+            protected: vec![],
+            issue: None,
+        };
+        if validate_line(image, &p).is_ok() {
+            out.push(p)
+        }
+    }
+    Ok(out)
+}
+
+/// Called for every joined line, including unknown/ambiguous lines. The latter
+/// remain in the field graph, so neighbouring fragments cannot become translations.
+pub(crate) fn prove_line(
+    image: &ScanImage,
+    line: &Line,
+    tables: &SystemTables,
+    identity: &str,
+) -> ProvedLine {
+    let fallback = line
+        .rect()
+        .and_then(|r| r.intersect(image.bounds()))
+        .unwrap_or(Rect::new(0, 0, 1, 1));
+    let pending = |why: &str| ProvedLine {
+        line: line.clone(),
+        rect: fallback,
+        ink: PixelMask::zeros(fallback).expect("valid source rect"),
+        paper: None,
+        layers: vec![],
+        protected: vec![],
+        issue: Some(why.into()),
+    };
+    let actual = match raw_ink(image, line) {
+        Ok(v) => v,
+        Err(_) => return pending("字形墨迹超出实际图像或没有有效模板"),
+    };
+    if line.confirmed_text().is_none() {
+        return pending("整行仍有待定码位或不明字格");
+    }
+    let known = actual.iter().fold(
+        Rect::new(actual[0].0, actual[0].1, actual[0].0 + 1, actual[0].1 + 1),
+        |r, &(x, y)| r.union(Rect::new(x, y, x + 1, y + 1)),
+    );
+    let source = line
+        .rect()
+        .and_then(|r| r.intersect(image.bounds()))
+        .unwrap_or(known)
+        .union(known);
+    // Respect measured advances without blindly consuming adjacent graphic pixels.
+    let l = line
+        .letters
+        .first()
+        .map_or(source.left, |c| c.origin().max(0) as usize)
+        .min(source.left)
+        .max(line.column_start);
+    let right = line
+        .letters
+        .last()
+        .map_or(source.right, |c| c.end().max(0) as usize)
+        .max(source.right)
+        .min(line.column_end.unwrap_or(image.width))
+        .min(image.width);
+    let base = Rect::new(l, source.top, right, source.bottom);
+    if !base.contains_rect(known) {
+        return pending("布局界限切及真实墨迹");
+    }
+    let mut results = Vec::new();
+    for (shape, exp) in [
+        (0, (0, 0, 0, 0)),
+        (1, (0, 0, 1, 1)),
+        (2, (1, 1, 1, 1)),
+        (3, (1, 1, 1, 1)),
+        (4, (2, 2, 2, 2)),
+        (5, (1, 1, 2, 2)),
+    ] {
+        let r = expanded(base, image, exp.0, exp.1, exp.2, exp.3);
+        if r.left < line.column_start || line.column_end.is_some_and(|x| r.right > x) {
+            continue;
+        }
+        if let Ok(mut p) = with_layers(image, line, r, &actual, shape, tables, identity) {
+            results.append(&mut p)
+        }
+    }
+    if results.is_empty() {
+        return pending("源底图或影/描边没有独立完整证据");
+    }
+    // Reject conflicting mutations. Several hypotheses may have differently
+    // sized rectangles but must restore exactly the same source pixels.
+    let restoration = |p: &ProvedLine| -> BTreeMap<(usize, usize), PixelColor> {
+        let paper = p.paper.as_ref().unwrap();
+        points(p.rect)
+            .filter(|&(x, y)| !paper.exposed.get(x, y))
+            .map(|(x, y)| ((x, y), paper.pixels[idx(p.rect, x, y)]))
+            .collect()
+    };
+    let first = restoration(&results[0]);
+    if results.iter().skip(1).any(|x| restoration(x) != first) {
+        return pending("多种背景或颜色层解释发生冲突");
+    }
+    results.sort_by_key(|p| p.rect.area().unwrap_or(usize::MAX));
+    results.remove(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn image(w: usize, h: usize, pixels: Vec<Rgba>) -> ScanImage {
+        ScanImage::new(
+            w,
+            h,
+            pixels,
+            None,
+            vec![],
+            false,
+            FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+        )
+        .unwrap()
+    }
+    #[test]
+    fn phases_require_exact_independent_pixels() {
+        let bg = |x: usize, y: usize| {
+            if (x + y) % 3 == 0 {
+                [7, 80, 90, 255]
+            } else {
+                [8, 20, 30, 255]
+            }
+        };
+        let r = Rect::new(2, 1, 14, 9);
+        let mut m = PixelMask::zeros(r).unwrap();
+        let mut p = (0..10)
+            .flat_map(|y| (0..16).map(move |x| bg(x, y)))
+            .collect::<Vec<_>>();
+        for y in 2..8 {
+            for x in [4, 7, 9] {
+                m.bits[idx(r, x, y)] = 1;
+                p[y * 16 + x] = [255, 255, 255, 255];
+            }
+        }
+        let a = image(16, 10, p.clone());
+        let proof = phase_proof(&a, &m, Phase::Diagonal(3, false), "test").unwrap();
+        for (x, y) in points(r) {
+            assert_eq!(proof.pixels[idx(r, x, y)].rgba, bg(x, y));
+        }
+        p[3 * 16 + 5] = [6, 6, 6, 255];
+        assert!(phase_proof(&image(16, 10, p), &m, Phase::Diagonal(3, false), "test").is_none());
+    }
+    #[test]
+    fn duplicate_source_indices_are_not_interchangeable() {
+        let w = 8;
+        let h = 4;
+        let palette = vec![[5, 5, 5, 255], [5, 5, 5, 255], [200, 200, 200, 255]];
+        let mut ix = vec![0; w * h];
+        ix[2] = 1;
+        ix[9] = 2;
+        let img = ScanImage::new(
+            w,
+            h,
+            ix.iter().map(|&i| palette[i as usize]).collect(),
+            Some(ix),
+            palette,
+            true,
+            FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+        )
+        .unwrap();
+        let mut m = PixelMask::zeros(img.bounds()).unwrap();
+        m.bits[9] = 1;
+        assert!(phase_proof(&img, &m, Phase::Flat, "test").is_none());
+    }
+    #[test]
+    fn xor_requires_connected_phase_graph() {
+        let r = Rect::new(0, 0, 6, 6);
+        let mut m = PixelMask::zeros(r).unwrap();
+        let mut p = vec![];
+        for (x, y) in points(r) {
+            let off = (x + y) % 2 == 0;
+            m.bits[idx(r, x, y)] = ((x < 3) != (y < 3)) as u8;
+            p.push(if m.get(x, y) {
+                [240, 240, 240, 255]
+            } else if off {
+                [20, 20, 20, 255]
+            } else {
+                [40, 40, 40, 255]
+            });
+        }
+        assert!(xor_proof(&image(6, 6, p), &m, "test").is_none());
+    }
+}

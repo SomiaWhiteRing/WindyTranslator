@@ -445,7 +445,7 @@ pub struct Witness {
     pub rect: Rect,
     pub purpose: String,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperProof {
     pub rect: Rect,
     /// Every reconstructed original pixel in this rectangle, row-major.
@@ -463,7 +463,7 @@ pub enum LayerKind {
     Outline,
     InlineArt,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerProof {
     pub kind: LayerKind,
     pub mask: PixelMask,
