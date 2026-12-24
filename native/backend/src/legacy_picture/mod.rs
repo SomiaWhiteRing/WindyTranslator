@@ -7,3 +7,4 @@ pub(crate) mod bitmap;
 pub(crate) mod types;
 
 pub(crate) mod background;
+pub(crate) mod joining;
