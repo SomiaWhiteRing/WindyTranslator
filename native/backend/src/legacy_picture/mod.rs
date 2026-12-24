@@ -11,4 +11,5 @@ pub(crate) mod types;
 
 pub(crate) mod background;
 pub(crate) mod joining;
+pub(crate) mod project;
 pub(crate) mod roles;

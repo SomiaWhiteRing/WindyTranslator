@@ -2,6 +2,7 @@
 //! This proves event-owned runtime glyph/sheet names; character decoding and
 //! actual resource selection occur later (exactly as in _ProjectScan).
 use anyhow::{bail, ensure, Context, Result};
+use indexmap::IndexMap;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -246,7 +247,7 @@ fn map_pages(data: &[u8], mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<
     Ok(())
 }
 fn wrapped_picture_rows(data: &[u8]) -> Result<Vec<(Vec<u8>, usize, usize)>> {
-    let mut pictures = BTreeMap::<Vec<u8>, BTreeSet<(Number, Number, Number)>>::new();
+    let mut pictures = IndexMap::<Vec<u8>, BTreeSet<(Number, Number, Number)>>::new();
     let mut moves = BTreeMap::<Number, BTreeSet<(Number, Number)>>::new();
     let mut multipliers = BTreeSet::new();
     let mut offsets = BTreeMap::<Number, BTreeSet<Number>>::new();
@@ -310,7 +311,7 @@ fn wrapped_picture_rows(data: &[u8]) -> Result<Vec<(Vec<u8>, usize, usize)>> {
     }
     Ok(found)
 }
-pub(crate) fn programmed_vertical_picture_banks(game: &Path) -> BTreeMap<Vec<u8>, [usize; 2]> {
+pub(crate) fn programmed_vertical_picture_banks(game: &Path) -> IndexMap<Vec<u8>, [usize; 2]> {
     let mut files = fs::read_dir(game)
         .into_iter()
         .flatten()
@@ -326,9 +327,18 @@ pub(crate) fn programmed_vertical_picture_banks(game: &Path) -> BTreeMap<Vec<u8>
             })
         })
         .collect::<Vec<_>>();
-    files.sort();
+    // PureWindowsPath compares normalized lower-case path names. This
+    // preserves the old visited-prefix order under the 32MiB budget; Unix
+    // Path sorting remains exact and case sensitive.
+    if cfg!(windows) {
+        files.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    } else {
+        files.sort();
+    }
     let mut spent = 0u64;
-    let mut found = BTreeMap::<Vec<u8>, BTreeSet<[usize; 2]>>::new();
+    // Python defaultdict preserves raw-name first occurrence. A later
+    // decode/casefold collision in _ProjectScan must follow that order.
+    let mut found = IndexMap::<Vec<u8>, BTreeSet<[usize; 2]>>::new();
     for path in files {
         let Ok(meta) = fs::metadata(&path) else {
             continue;
@@ -522,6 +532,27 @@ mod tests {
         )
         .unwrap();
         assert!(!programmed_vertical_picture_banks(dir.path()).contains_key(name.as_slice()));
+    }
+    #[test]
+    fn vertical_decoded_collision_uses_python_raw_first_seen_order() {
+        let dir = tempfile::tempdir().unwrap();
+        // Old raw dictionary observes lower-case first, upper-case second.
+        // BTree byte ordering would produce the opposite last-wins result
+        // when _ProjectScan decodes and casefolds both to the same key.
+        fs::write(
+            dir.path().join("Map0001.lmu"),
+            map(&[sheet(b"za", 128, true), sheet(b"zA", 256, true)]),
+        )
+        .unwrap();
+        let raw = programmed_vertical_picture_banks(dir.path());
+        assert_eq!(
+            raw.keys().cloned().collect::<Vec<_>>(),
+            vec![b"za".to_vec(), b"zA".to_vec()]
+        );
+        assert_eq!(
+            super::super::project::vertical_picture_banks(dir.path(), "932")["za"],
+            [256, 16]
+        );
     }
     #[test]
     #[ignore = "private same-source raw LCF role oracle"]
