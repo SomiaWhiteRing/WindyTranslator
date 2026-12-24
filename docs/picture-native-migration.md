@@ -56,20 +56,39 @@ readings, independent source colours, and exact native palette identities.
 
 This migration does not turn arbitrary unstructured art into a reconstructible
 background. Unsupported/ambiguous/pending states remain distinct from
-successfully exported complete fields. Colour equality is not a reason to
-overwrite a different native index or an engine-transparent colour slot.
+successfully exported complete fields. Colour equality is not a reason to overwrite a different native index or an
+engine-transparent colour slot. Fully transparent *stored* paper is a
+distinct model: all exposed pixels must establish one exact native index and
+RGBA, with additional independent continuous paper observations. Partial
+transparency, conflicting native aliases, and an unobserved image behind the
+source are never inferred. A nonzero PNG tRNS key is not a claim about the
+game's effective display alpha. Ordinary same-colour nonzero indices can
+still be distinguished by some game extensions, so an unknowable hidden
+index is not silently filled by visually equivalent palette voting.
+
+Actual source cast extent is measured independently along each physical
+axis, rather than blindly extending width and height together. On reuse of
+a stored exchange proof, the original effect geometry is checked against
+the actual frame, including in-frame predicted points just outside the
+recorded rectangle. Finding such an unaccounted possible effect rejects the
+write rather than claiming a neighbouring source graphic.
 Data outside the supported picture asset categories is not silently added to
 the picture translation scan.
 
 ## Reproduction and release gate
 
-The Windows package workflow runs the locked backend test suite, an actual
-Windows glyph-provider comparison, an actual bundled RPGRewriter frame-index
-test, and an executable smoke test against the exact packaged ZIP. The smoke
-test makes its own static pictures and tiny LCF fixtures; it does not include
-private game screenshots, game media or user translations. The test asserts
-real formal blocks/owners, actual import/restore, unmodified source outside
-verified writes, and the exact build identity.
+The separate pull-request-only Windows picture acceptance workflow runs the
+locked backend test suite, an actual Windows glyph-provider comparison, and
+the actual bundled RPGRewriter frame-index tests (including CP932 extension
+codes). It then builds the actual desktop executable and packages just the
+non-audio components needed for an isolated synthetic picture acceptance
+test. This fixture ZIP is not asserted to be byte-identical to a full
+distribution ZIP; the ordinary distribution-build workflow is unchanged.
+
+The smoke test creates its own static pictures and tiny LCF fixtures. It does
+not include private game screenshots, game media or user translations. It
+asserts real formal blocks/owners, actual import/restore, unmodified source
+outside verified writes, and the exact built executable identity.
 
 The Windows font comparison requires the actual supported Microsoft fonts in
 the Windows environment and a real Pillow provider. A missing font, alternate
@@ -84,8 +103,9 @@ python scripts/test_picture_migration_package.py --self-test
 ```
 
 The second command tests generation and container-validation logic only, not
-the Windows executable. To run the actual Windows package acceptance after
-the normal package build, supply the exact resulting ZIP and commit:
+the Windows executable. To run that acceptance against an actual Windows
+build, supply its exact isolated fixture or full distribution ZIP and
+commit:
 
 ```powershell
 python scripts/test_picture_migration_package.py WindyTranslator-windows-nightly.zip --expect-commit <built-commit> --output picture-receipt.json
@@ -100,3 +120,18 @@ independent blind sample. A synthetic package smoke test, a Linux Misaki-only
 scan of genuine images, or a green build alone does not establish the
 historical Windows corpus equivalence requirement. No rollout or acceptance
 claim should precede the corresponding exact-source results.
+
+### Isolated scan-only comparisons
+
+The PR-only Windows gate also compiles (but does not execute with private
+inputs) the ignored test `recognition::actual_isolated_picture_scan`. It
+calls the same natural scanning path with an explicit immutable source root,
+existing actual frame index, modules directory, source encoding, worker
+budget and fresh isolated output. It does not export scripts, create
+translation owners, normalize an INI or write game pictures. Optional
+`WINDY_SCAN_TRACE_NAMES` names a bounded JSON array of exact catalog resource
+names outside the inputs. Only the selected assets' actual candidate cell
+geometry, original proof status and groups are recorded to the fresh test
+output. This diagnosis is excluded from the production executable at
+compile time. Private inputs and traces must not be added to the repository
+or uploaded to public CI.
