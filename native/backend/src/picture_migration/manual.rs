@@ -230,6 +230,202 @@ fn split_protection(
     }))
 }
 
+/// A narrowly bounded **manual** source reading. Every stroke in the
+/// output is visible in this immutable frame. The operator's proposed
+/// character is a template against which those strokes are tested, not a
+/// replacement raster; this never runs during an automatic scan.
+fn supplied_fixed_row(
+    im: &ScanImage,
+    runs: &[Line],
+    reading: &[char],
+    catalog: &GlyphCatalog,
+) -> Result<Line> {
+    ensure!(
+        reading.len() >= 3
+            && !reading
+                .iter()
+                .any(|c| c.is_whitespace() || matches!(*c, ART | UNKNOWN)),
+        "缺笔手校需要至少三个同字体等宽源字格"
+    );
+    let first = runs.first().context("缺少左侧观测")?;
+    let last = runs.last().context("缺少右侧观测")?;
+    let size = usize::from(first.size);
+    let top = usize::try_from(first.top)?;
+    ensure!(
+        (8..=16).contains(&size)
+            && top + size <= im.height
+            && runs.iter().all(|l| l.top == first.top
+                && l.size == first.size
+                && !l.strip
+                && l.column_start == 0
+                && l.column_end.is_none()),
+        "选区不是同一等宽原文行"
+    );
+    let a = first.letters.first().context("缺少首字格")?;
+    let b = last.letters.last().context("缺少末字格")?;
+    let x = usize::try_from(a.origin())?;
+    let right = usize::try_from(b.end())?;
+    ensure!(
+        a.hit.shape.anchor
+            && b.hit.shape.anchor
+            && right <= im.width
+            && x.checked_add(size.checked_mul(reading.len()).context("源行过长")?) == Some(right),
+        "选区两端必须实测且完整，字数和字距须相符"
+    );
+    let face_set = |v: &Letter, ch: char| {
+        v.hit
+            .shape
+            .variants
+            .iter()
+            .filter(|g| {
+                g.ch == ch
+                    && g.advance == size as i16
+                    && v.hit.left as i32 - i32::from(g.bearing) == v.origin()
+            })
+            .map(|g| g.face)
+            .collect::<BTreeSet<_>>()
+    };
+    let af = face_set(a, reading[0]);
+    let bf = face_set(b, *reading.last().unwrap());
+    let faces = af.intersection(&bf).copied().collect::<Vec<_>>();
+    ensure!(!faces.is_empty(), "首末字形须在同一真实字体中完全相符");
+    let samples = |l: &Letter| {
+        let mut pen = None;
+        for (dx, &col) in l.hit.shape.columns.iter().enumerate() {
+            for dy in 0..usize::from(l.hit.shape.height) {
+                if col & (1 << dy) != 0 {
+                    let c = im.pixel(l.hit.left + dx, usize::try_from(l.hit.top).ok()? + dy)?;
+                    if c.rgba[3] != 255 || pen.is_some_and(|p| p != c) {
+                        return None;
+                    }
+                    pen = Some(c);
+                }
+            }
+        }
+        pen
+    };
+    let pen = samples(a).context("首字格没有唯一不透明原墨")?;
+    ensure!(samples(b) == Some(pen), "首末字格的原墨不一致");
+    let cols: Vec<u16> = (x..right)
+        .map(|xx| {
+            (0..size).fold(0, |m, y| {
+                m | (u16::from(im.pixel(xx, top + y) == Some(pen)) << y)
+            })
+        })
+        .collect();
+    let mut paper = None;
+    let mut shade = None;
+    for (dx, &column) in cols.iter().enumerate() {
+        for dy in 0..size {
+            if column & (1 << dy) != 0 {
+                continue;
+            }
+            let is_cast = dx > 0 && dy > 0 && cols[dx - 1] & (1 << (dy - 1)) != 0;
+            let c = im.pixel(x + dx, top + dy).context("原文区域越界")?;
+            let dst = if is_cast { &mut shade } else { &mut paper };
+            ensure!(
+                c.rgba[3] == 255 && dst.is_none_or(|prev| prev == c),
+                "手校不能借用不完整的底面、阴影或其他图案"
+            );
+            *dst = Some(c);
+        }
+    }
+    ensure!(paper.is_some() && paper != Some(pen), "缺少独立可见纸面");
+    let mut success = vec![];
+    'face: for face in faces {
+        let mut exact_count = 0;
+        let mut letters = Vec::new();
+        for (i, &ch) in reading.iter().enumerate() {
+            let seen = &cols[i * size..(i + 1) * size];
+            let ink = seen.iter().map(|v| v.count_ones() as usize).sum::<usize>();
+            if ink == 0 {
+                continue 'face;
+            }
+            let mut complete = false;
+            let mut accepted = false;
+            for c in catalog.cells.iter().filter(|c| {
+                c.face == face && c.ch == ch && c.height == size && c.columns.len() == size
+            }) {
+                let expected = c
+                    .columns
+                    .iter()
+                    .map(|v| v.count_ones() as usize)
+                    .sum::<usize>();
+                if expected > 0
+                    && 2 * ink >= expected
+                    && seen.iter().zip(&c.columns).all(|(&s, &e)| s & !e == 0)
+                {
+                    accepted = true;
+                    complete |= seen == c.columns;
+                }
+            }
+            if !accepted || (i == 0 || i + 1 == reading.len()) && !complete {
+                continue 'face;
+            }
+            exact_count += usize::from(complete);
+            let v = GlyphVariant {
+                face,
+                ch,
+                bearing: 0,
+                advance: first.size.into(),
+                bold: false,
+                cropped_bottom: vec![],
+                missing_column: 0,
+                kind: if complete {
+                    VariantKind::Exact
+                } else {
+                    VariantKind::ManualObserved
+                },
+            };
+            let l = x + i * size;
+            letters.push(Letter {
+                hit: GlyphHit {
+                    top: first.top,
+                    baseline: first.top,
+                    line_size: first.size,
+                    left: l,
+                    right: l + size,
+                    shape: std::sync::Arc::new(GlyphShape {
+                        height: first.size,
+                        columns: seen.to_vec(),
+                        variants: vec![v.clone()],
+                        area: ink,
+                        anchor: complete && (i == 0 || i + 1 == reading.len()),
+                        clipped: false,
+                    }),
+                    planes: vec![],
+                },
+                variant: Some(v),
+                dy: 0,
+                unresolved: false,
+            });
+        }
+        if exact_count * 2 > reading.len() {
+            success.push(letters);
+        }
+    }
+    ensure!(
+        !success.is_empty(),
+        "原文与原图笔画不符：首尾须精确、过半完整、其余已见笔画不少于一半且均属于模板"
+    );
+    // A source edit must not silently switch the font used for place/width.
+    // Multiple faces with the same supplied text but different provenance
+    // are still a real ambiguity; identical source observations do not
+    // grant permission to silently claim whichever face was returned first.
+    ensure!(
+        success.len() == 1,
+        "多种同字体行解释仍然等价，不能确认所属字形"
+    );
+    Ok(Line {
+        top: first.top,
+        size: first.size,
+        letters: success.pop().unwrap(),
+        column_end: None,
+        column_start: 0,
+        strip: false,
+        unread: vec![],
+    })
+}
 /// Multiple natural phrases on one baseline may be combined only if no
 /// rail separates them and the complete intervening source paper is visible.
 /// This does not insert an inferred character for unexplained ink.
@@ -419,6 +615,51 @@ fn merge_rows(im: &ScanImage, proposals: Vec<FieldProposal>) -> Result<FieldProp
     })
 }
 
+/// A user-selected ROI can expose a rare ink plane that was not a useful
+/// plane globally. Only *discovery* uses the crop: return every hit to its
+/// full-frame logical and physical coordinates and rerun normal grouping,
+/// paper, missed-neighbour and role checks there.
+fn local_hits(image: &ScanImage, catalog: &GlyphCatalog, r: Rect) -> Result<Vec<GlyphHit>> {
+    ensure!(r.within(image.width, image.height), "局部扫描超出原帧");
+    let mut rgba = Vec::with_capacity(r.area().context("选区太大")?);
+    let mut indices = image
+        .indices
+        .as_ref()
+        .map(|_| Vec::with_capacity(rgba.capacity()));
+    for y in r.top..r.bottom {
+        let span = y * image.width + r.left..y * image.width + r.right;
+        rgba.extend_from_slice(&image.rgba[span.clone()]);
+        if let (Some(input), Some(out)) = (&image.indices, &mut indices) {
+            out.extend_from_slice(&input[span]);
+        }
+    }
+    let physical = image
+        .transform
+        .original_rect(r)
+        .context("选区物理坐标失效")?;
+    let crop = ScanImage::new(
+        r.width(),
+        r.height(),
+        rgba,
+        indices,
+        image.palette.clone(),
+        image.native_indexed,
+        FrameTransform {
+            origin_x: physical.left,
+            origin_y: physical.top,
+            scale: image.transform.scale,
+        },
+    )?;
+    let mut hits = locator::locate(&crop, catalog)?;
+    let dy = i32::try_from(r.top)?;
+    for h in &mut hits {
+        h.left = h.left.checked_add(r.left).context("局部墨迹横坐标溢出")?;
+        h.right = h.right.checked_add(r.left).context("局部墨迹横坐标溢出")?;
+        h.top = h.top.checked_add(dy).context("局部墨迹纵坐标溢出")?;
+        h.baseline = h.baseline.checked_add(dy).context("局部基线溢出")?;
+    }
+    Ok(hits)
+}
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select(
     image: &ScanImage,
@@ -440,14 +681,19 @@ pub(crate) fn select(
     ensure!(frame.grid.is_some()==frame.number.is_some() &&
         frame.grid.zip(frame.number).is_none_or(|(g,n)|n>0 && g.columns.checked_mul(g.rows).is_some_and(|m|n<=m)),
         "帧身份无效");
-    let hits = locator::locate(image, catalog)?;
-    let lines = joining::join(image, &hits, catalog)?;
+    let mut hits = locator::locate(image, catalog)?;
+    let mut lines = joining::join(image, &hits, catalog)?;
+    let mut picked = picks(image, &lines, requested)?;
+    if !text.is_empty() && requested != image.bounds() && picked.is_empty() {
+        hits.extend(local_hits(image, catalog, requested)?);
+        lines = joining::join(image, &hits, catalog)?;
+        picked = picks(image, &lines, requested)?;
+    }
     let proof: Vec<_> = lines
         .iter()
         .map(|l| paper::prove_line(image, l, tables, &source.fingerprint))
         .collect();
     let natural = fields::fields(image, proof, roles)?;
-    let picked = picks(image, &lines, requested)?;
     if text.is_empty() {
         return Ok(natural
             .into_iter()
@@ -490,14 +736,21 @@ pub(crate) fn select(
     let mut proofs = Vec::new();
     let mut coords = BTreeSet::new();
     for (g, desired) in groups.into_iter().zip(&spelling) {
-        let mut line = horizontal(image, g, tables, &source.fingerprint)?;
-        ensure!(
-            line.unread.is_empty() && line.letters.len() == desired.len(),
-            "原文缺字或字格数量不一致"
-        );
-        for (letter, ch) in line.letters.iter_mut().zip(desired) {
-            chosen(letter, *ch)?;
-        }
+        let exact = (|| -> Result<Line> {
+            let mut line = horizontal(image, g.clone(), tables, &source.fingerprint)?;
+            ensure!(
+                line.unread.is_empty() && line.letters.len() == desired.len(),
+                "原文缺字或字格数量不一致"
+            );
+            for (letter, ch) in line.letters.iter_mut().zip(desired) {
+                chosen(letter, *ch)?;
+            }
+            Ok(line)
+        })();
+        let line = match exact {
+            Ok(l) => l,
+            Err(_) => supplied_fixed_row(image, &g, desired, catalog)?,
+        };
         let p = paper::prove_line(image, &line, tables, &source.fingerprint);
         ensure!(
             p.issue.is_none(),
@@ -710,6 +963,98 @@ mod tests {
                 .filter(|p| p.status == FieldStatus::Confirmed)
                 .count(),
             2
+        );
+    }
+    fn patch(im: &mut ScanImage, x: usize, y: usize, index: u8) {
+        let i = y * im.width + x;
+        im.indices.as_mut().unwrap()[i] = index;
+        im.rgba[i] = im.palette[usize::from(index)];
+    }
+    fn damage(
+        im: &mut ScanImage,
+        cell: usize,
+        keep_fraction: (usize, usize),
+    ) -> Vec<(usize, usize)> {
+        let x = 12 + 8 * cell;
+        let mut ink = Vec::new();
+        for y in 5..13 {
+            for x in x..x + 8 {
+                if im.indices.as_ref().unwrap()[y * im.width + x] == 1 {
+                    ink.push((x, y));
+                }
+            }
+        }
+        let n = (ink.len() * keep_fraction.0).div_ceil(keep_fraction.1);
+        // Stable permutation: erasure touches multiple independent strokes,
+        // not an apparent single-column crop/stretch.
+        ink.sort_by_key(|(x, y)| (x * 19 + y * 31) % 53);
+        for &(x, y) in &ink[n..] {
+            patch(im, x, y, 0);
+        }
+        ink[n..].to_vec()
+    }
+    #[test]
+    fn explicit_partial_requires_exact_ends_majority_and_literal_observed_subset() {
+        let c = catalog(false);
+        let text = "春の月山青";
+        let original = image(&c, &[(12, 5, text)]);
+        let mut im = original.clone();
+        let removed = damage(&mut im, 2, (3, 4));
+        assert!(!removed.is_empty());
+        let n = call(&im, &c, im.bounds(), "", &[]).unwrap();
+        assert!(!n
+            .iter()
+            .any(|p| p.text == text && p.status == FieldStatus::Confirmed));
+        let f = call(&im, &c, im.bounds(), text, &[]).unwrap();
+        let row = &f[0].lines[0];
+        assert_eq!(
+            row.line.letters[2].variant.as_ref().unwrap().kind,
+            VariantKind::ManualObserved
+        );
+        assert_eq!(row.line.text(), text);
+        for (x, y) in removed {
+            assert!(!row.ink.get(x, y));
+        }
+        // A foreign observed pixel still disqualifies that supplied glyph
+        // even though the two ends and more than half the row are exact.
+        let mut foreign = im.clone();
+        let blank = (28..36)
+            .flat_map(|x| (5..13).map(move |y| (x, y)))
+            .find(|(x, y)| original.indices.as_ref().unwrap()[y * original.width + x] == 0)
+            .unwrap();
+        patch(&mut foreign, blank.0, blank.1, 1);
+        assert!(call(&foreign, &c, foreign.bounds(), text, &[]).is_err());
+        let mut weak = original.clone();
+        damage(&mut weak, 2, (1, 3));
+        assert!(call(&weak, &c, weak.bounds(), text, &[]).is_err());
+        let mut minority = original.clone();
+        for i in 1..=3 {
+            damage(&mut minority, i, (3, 4));
+        }
+        assert!(call(&minority, &c, minority.bounds(), text, &[]).is_err());
+        let mut end = original;
+        damage(&mut end, 0, (3, 4));
+        assert!(call(&end, &c, end.bounds(), text, &[]).is_err());
+    }
+    #[test]
+    fn roi_discovery_rebases_actual_hits_before_full_frame_proof() {
+        let c = catalog(false);
+        let mut im = image(&c, &[(52, 20, "春の月山")]);
+        im.transform = FrameTransform {
+            origin_x: 13,
+            origin_y: 7,
+            scale: 2,
+        };
+        let r = Rect::new(49, 18, 88, 31);
+        let h = local_hits(&im, &c, r).unwrap();
+        assert!(h
+            .iter()
+            .any(|v| v.top == 20 && v.baseline == 20 && v.shape.anchor && v.left >= 52));
+        assert!(h.iter().all(|v| v.left >= r.left && v.right <= r.right));
+        let f = call(&im, &c, r, "春の月山", &[]).unwrap();
+        assert_eq!(
+            im.transform.original_rect(f[0].rect).unwrap().left,
+            13 + 2 * 52
         );
     }
     #[test]
