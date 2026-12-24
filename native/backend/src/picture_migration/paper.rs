@@ -1171,7 +1171,14 @@ fn with_layers(
         _ => return Ok(vec![]),
     }
     let mut out = vec![];
-    for paper in possible_paper(image, &paint, tables, identity) {
+    let paper_candidates = possible_paper(image, &paint, tables, identity);
+    #[cfg(test)]
+    proof_trace(|| {
+        serde_json::json!({"stage":"layers-complete","domain":r,"effect":shape,
+        "layers":layers.iter().map(|l|serde_json::json!({"kind":l.kind,"points":l.mask.count()})).collect::<Vec<_>>(),
+        "paper_models":paper_candidates.iter().map(|p|p.kind).collect::<Vec<_>>() })
+    });
+    for paper in paper_candidates {
         if shape == 6 && !paper.kind.uniform() {
             continue;
         }
@@ -1190,6 +1197,51 @@ fn with_layers(
         }
     }
     Ok(out)
+}
+
+// Only the bounded isolated test runner can enable this diagnostic. It
+// records actual attempted domains and source-layer/paper decisions, so a
+// Pending fallback rectangle cannot be mistaken for the attempted proof.
+#[cfg(test)]
+thread_local! {
+    static PROOF_TRACE: std::cell::RefCell<Option<Vec<serde_json::Value>>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(super) fn start_proof_trace(enabled: bool) {
+    PROOF_TRACE.with(|q| *q.borrow_mut() = enabled.then(Vec::new));
+}
+#[cfg(test)]
+pub(super) fn take_proof_trace() -> Option<Vec<serde_json::Value>> {
+    PROOF_TRACE.with(|q| q.borrow_mut().take())
+}
+#[cfg(test)]
+fn proof_trace(f: impl FnOnce() -> serde_json::Value) {
+    PROOF_TRACE.with(|q| {
+        if let Some(v) = q.borrow_mut().as_mut() {
+            // Per-line limit; the normal source path does not enable this.
+            if v.len() < 256 {
+                v.push(f());
+            }
+        }
+    });
+}
+fn attempt_layers(
+    image: &ScanImage,
+    line: &Line,
+    r: Rect,
+    actual: &[(usize, usize)],
+    shape: u8,
+    tables: &SystemTables,
+    identity: &str,
+) -> Result<Vec<ProvedLine>> {
+    let result = with_layers(image, line, r, actual, shape, tables, identity);
+    #[cfg(test)]
+    proof_trace(|| {
+        serde_json::json!({"stage":"attempt-result","domain":r,"effect":shape,
+        "paper_candidates":result.as_ref().ok().map(|v|v.iter().map(|p|p.paper.as_ref().map(|p|p.kind)).collect::<Vec<_>>()),
+        "error":result.as_ref().err().map(|e|format!("{e:#}"))})
+    });
+    result
 }
 
 /// Called for every joined line, including unknown/ambiguous lines. The latter
@@ -1259,9 +1311,13 @@ pub(crate) fn prove_line(
     ] {
         let r = expanded(base, image, exp.0, exp.1, exp.2, exp.3);
         if r.left < line.column_start || line.column_end.is_some_and(|x| r.right > x) {
+            #[cfg(test)]
+            proof_trace(
+                || serde_json::json!({"stage":"column-domain-rejected","domain":r,"effect":shape}),
+            );
             continue;
         }
-        if let Ok(mut p) = with_layers(image, line, r, &actual, shape, tables, identity) {
+        if let Ok(mut p) = attempt_layers(image, line, r, &actual, shape, tables, identity) {
             results.append(&mut p)
         }
     }
@@ -1288,7 +1344,8 @@ pub(crate) fn prove_line(
             {
                 continue;
             }
-            if let Ok(mut proved) = with_layers(image, line, r, &actual, shape, tables, identity) {
+            if let Ok(mut proved) = attempt_layers(image, line, r, &actual, shape, tables, identity)
+            {
                 results.append(&mut proved);
             }
         }
@@ -1296,7 +1353,7 @@ pub(crate) fn prove_line(
     if results.is_empty() {
         let r = expanded(base, image, 0, 0, 1, 1);
         if r.left >= line.column_start && line.column_end.is_none_or(|x| r.right <= x) {
-            if let Ok(mut p) = with_layers(image, line, r, &actual, 6, tables, identity) {
+            if let Ok(mut p) = attempt_layers(image, line, r, &actual, 6, tables, identity) {
                 results.append(&mut p);
             }
         }

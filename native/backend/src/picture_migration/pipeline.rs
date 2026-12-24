@@ -206,6 +206,11 @@ mod isolated_trace {
             "planes":h.planes.iter().map(|v|format!("{v:?}")).collect::<Vec<_>>(),
             "variants":h.shape.variants.iter().map(variant).collect::<Vec<_>>()})
     }
+    pub(super) fn enabled(resource: &Resource) -> bool {
+        CAPTURE
+            .get()
+            .is_some_and(|cfg| cfg.names.contains(&resource.name))
+    }
     pub(super) fn rows(
         resource: &Resource,
         image: &ScanImage,
@@ -233,6 +238,10 @@ mod isolated_trace {
                 "protected":p.protected})
         }).collect())
     }
+    pub(super) fn groups(image: &ScanImage, groups: &[FieldProposal]) -> Vec<Value> {
+        groups.iter().map(|p|json!({"text":p.text,"rect":p.rect,"physical_rect":physical_rect(image,p.rect).ok(),"status":p.status,
+            "kind":p.kind,"issues":p.issues,"rows":p.lines.iter().map(|l|json!({"text":l.line.text(),"rect":l.rect,"issue":l.issue})).collect::<Vec<_>>() })).collect::<Vec<_>>()
+    }
     pub(super) fn finish(
         resource: &Resource,
         plan: &AssetPlan,
@@ -241,7 +250,10 @@ mod isolated_trace {
         shared: bool,
         locator_hits: &[GlyphHit],
         rows: Option<Vec<Value>>,
-        groups: &[FieldProposal],
+        attempts: Vec<Option<Vec<Value>>>,
+        post_grid: Option<Vec<Value>>,
+        final_exchange: Vec<Value>,
+        grouped: Vec<Value>,
     ) -> Result<()> {
         let Some(rows) = rows else { return Ok(()) };
         let cfg = CAPTURE.get().context("missing trace config")?;
@@ -252,15 +264,14 @@ mod isolated_trace {
             frame.rect.top,
             if shared { "shared" } else { "initial" }
         );
-        let grouped=groups.iter().map(|p|json!({"text":p.text,"rect":p.rect,"physical_rect":physical_rect(image,p.rect).ok(),"status":p.status,
-            "kind":p.kind,"issues":p.issues,"rows":p.lines.iter().map(|l|json!({"text":l.line.text(),"rect":l.rect,"issue":l.issue})).collect::<Vec<_>>() })).collect::<Vec<_>>();
+
         save(
             &cfg.directory.join(name),
             &json!({"source":plan.identity,"frame":frame,"transform":image.transform,
             "phase":if shared{"shared"}else{"initial"},"locator_hit_count":locator_hits.len(),
             "locator_hits_truncated":locator_hits.len()>20000,
             "locator_hits":locator_hits.iter().take(20000).map(hit).collect::<Vec<_>>(),
-            "chosen_lines":rows,"groups":grouped}),
+            "chosen_lines":rows,"actual_proof_attempts":attempts,"post_grid_chosen_lines":post_grid,"groups":grouped,"final_exchange":final_exchange}),
         )
     }
 }
@@ -344,8 +355,18 @@ fn scan_source_in_context(
             .filter_map(|r| near_role(r, frame, &image))
             .collect::<Vec<_>>();
         let mut proved = vec![];
+        #[cfg(test)]
+        let mut trace_attempts = Vec::new();
+        #[cfg(test)]
+        let capture = isolated_trace::enabled(resource);
         for line in &lines {
+            #[cfg(test)]
+            paper::start_proof_trace(capture);
             let mut p = paper::prove_line(&image, line, tables, &plan.identity.fingerprint);
+            #[cfg(test)]
+            if capture {
+                trace_attempts.push(paper::take_proof_trace());
+            }
             if p.paper.is_none() && line.confirmed_text().is_some() {
                 let observations = paper::shared_observations(&image, line, &plan.identity, frame);
                 if let Some(all) = shared {
@@ -384,18 +405,17 @@ fn scan_source_in_context(
             &plan.identity.fingerprint,
         )?;
         super::grid::integrate(&mut proved, cells);
+        #[cfg(test)]
+        let trace_post_grid = isolated_trace::rows(resource, &image, &proved);
         let fields = fields::fields(&image, proved, &local_roles)?;
         #[cfg(test)]
-        isolated_trace::finish(
-            resource,
-            plan,
-            &image,
-            frame,
-            shared.is_some(),
-            &hits,
-            trace_rows,
-            &fields,
-        )?;
+        let mut trace_final = Vec::new();
+        #[cfg(test)]
+        let trace_groups = if capture {
+            isolated_trace::groups(&image, &fields)
+        } else {
+            Vec::new()
+        };
         for p in fields {
             if p.status == FieldStatus::Confirmed {
                 match render::certify_with_peers(
@@ -406,20 +426,51 @@ fn scan_source_in_context(
                     tables,
                     resolver,
                 ) {
-                    Ok(field) => out.rows.push(exchange_row(&field, resource)?),
-                    Err(e) => out.candidates.push(reason(
-                        &plan.identity,
-                        frame,
-                        &image,
-                        &p,
-                        Some(format!("{e:#}")),
-                    )),
+                    Ok(field) => {
+                        let row = exchange_row(&field, resource)?;
+                        #[cfg(test)]
+                        if capture {
+                            trace_final.push(json!({"status":"Confirmed","text":row["text"],"x":row["x"],"y":row["y"],"width":row["width"],"height":row["height"]}));
+                        }
+                        out.rows.push(row);
+                    }
+                    Err(e) => {
+                        #[cfg(test)]
+                        if capture {
+                            trace_final.push(json!({"status":"Pending","text":p.text,"physical_rect":physical_rect(&image,p.rect).ok(),"issue":format!("{e:#}")}));
+                        }
+                        out.candidates.push(reason(
+                            &plan.identity,
+                            frame,
+                            &image,
+                            &p,
+                            Some(format!("{e:#}")),
+                        ));
+                    }
                 }
             } else {
+                #[cfg(test)]
+                if capture {
+                    trace_final.push(json!({"status":p.status,"text":p.text,"physical_rect":physical_rect(&image,p.rect).ok(),"issues":p.issues}));
+                }
                 out.candidates
                     .push(reason(&plan.identity, frame, &image, &p, None))
             }
         }
+        #[cfg(test)]
+        isolated_trace::finish(
+            resource,
+            plan,
+            &image,
+            frame,
+            shared.is_some(),
+            &hits,
+            trace_rows,
+            trace_attempts,
+            trace_post_grid,
+            trace_final,
+            trace_groups,
+        )?;
     }
     out.rows
         .sort_by_key(|r| (r["frame"].as_u64(), r["y"].as_u64(), r["x"].as_u64()));
