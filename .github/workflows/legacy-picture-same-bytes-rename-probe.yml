@@ -1,0 +1,41 @@
+name: Synthetic original Rewriter physical rename probe
+on:
+  push:
+    branches: [diag/legacy-picture-same-bytes-rename]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  actual-rewriter:
+    if: github.ref == 'refs/heads/diag/legacy-picture-same-bytes-rename'
+    runs-on: windows-latest
+    timeout-minutes: 8
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/test_picture_migration_package.py
+            /scripts/test_same_bytes_rename_probe.py
+            /modules/PictureFonts/misaki-gothic.zip
+            /modules/RPGRewriter/RPGRewriter.exe
+            /modules/RPGRewriter/Newtonsoft.Json.dll
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.6'
+      - name: Actual two independent physical sources with one byte identity
+        shell: pwsh
+        run: |
+          python scripts/test_same_bytes_rename_probe.py "$env:RUNNER_TEMP/same-bytes-rename-probe.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Actual synthetic rename probe failed.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-same-bytes-rename-proof
+          path: ${{ runner.temp }}/same-bytes-rename-probe.json
+          if-no-files-found: error
