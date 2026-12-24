@@ -584,7 +584,12 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
     let p = &rs[i];
     let txt = p.line.text();
     let chars: Vec<_> = txt.chars().filter(|c| !c.is_whitespace()).collect();
-    if chars.is_empty() || !p.line.letters.iter().any(|l| l.hit.shape.anchor) {
+    if chars.is_empty() {
+        return false;
+    }
+    if !p.line.letters.iter().any(|l| l.hit.shape.anchor)
+        && !(chars.len() == 1 && japanese(chars[0]) && super::grid::supports_label(im, p, rs))
+    {
         return false;
     }
     if chars.len() > 1 {

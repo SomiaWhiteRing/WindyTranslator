@@ -704,7 +704,7 @@ pub(crate) fn select(
         lines = joining::join(image, &hits, catalog)?;
         picked = picks(image, &lines, requested)?;
     }
-    let proof: Vec<_> = lines
+    let mut proof: Vec<_> = lines
         .iter()
         .map(|l| {
             let mut p = paper::prove_line(image, l, tables, &source.fingerprint);
@@ -712,12 +712,40 @@ pub(crate) fn select(
             p
         })
         .collect();
+    let measured = super::grid::recover(image, &proof, catalog, roles, &source.fingerprint)?;
+    super::grid::integrate(&mut proof, measured);
     let natural = fields::fields(image, proof, roles)?;
     if text.is_empty() {
         return Ok(natural
             .into_iter()
             .filter(|p| requested.contains_rect(p.rect))
             .collect());
+    }
+    let selected_grid = natural
+        .iter()
+        .filter(|f| {
+            f.rect.intersect(requested).is_some() && f.lines.iter().any(|p| p.grid.is_some())
+        })
+        .collect::<Vec<_>>();
+    if !selected_grid.is_empty() {
+        ensure!(
+            selected_grid.len() == 1
+                && selected_grid[0].status == FieldStatus::Confirmed
+                && requested.contains_rect(selected_grid[0].rect)
+                && selected_grid[0].text == text
+                && natural
+                    .iter()
+                    .filter(|f| f.rect.intersect(requested).is_some())
+                    .count()
+                    == 1,
+            "有字格参照的原画需要完整、独立选择，并保持原物证唯一的读法"
+        );
+        for p in &selected_grid[0].lines {
+            if let Some(w) = &p.grid {
+                super::grid::verify_with_catalog_roles(image, w, &p.ink, catalog, roles)?;
+            }
+        }
+        return Ok(vec![selected_grid[0].clone()]);
     }
     let spelling = supplied(text)?;
     ensure!(!picked.is_empty(), "选区内没有可核对的字格");

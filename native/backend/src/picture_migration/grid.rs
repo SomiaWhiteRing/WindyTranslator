@@ -118,10 +118,10 @@ fn canonical(cat: &GlyphCatalog, g: &Letter) -> bool {
         .collect::<BTreeSet<_>>();
     ids.len() == 1 && ids.contains(&(v.ch, v.face))
 }
-fn donor(im: &ScanImage, g: &Letter, cat: &GlyphCatalog) -> Option<Donor> {
+fn donor(im: &ScanImage, g: &Letter, cat: &GlyphCatalog, seed: bool) -> Option<Donor> {
     let v = g.variant.as_ref()?;
     let r = rect_for(g)?;
-    if !g.hit.shape.anchor
+    if (seed && !g.hit.shape.anchor)
         || g.unresolved
         || g.dy != 0
         || g.hit.top != g.hit.baseline
@@ -453,7 +453,9 @@ fn donors_from<'a>(
             if restricted(roles, r) || amb.contains(&r) {
                 continue;
             }
-            let Some(d) = donor(im, g, cat) else { continue };
+            let Some(d) = donor(im, g, cat, true) else {
+                continue;
+            };
             if set
                 .get(&r)
                 .is_some_and(|p: &Donor| p.g.ch() != d.g.ch() || p.ink != d.ink)
@@ -508,7 +510,7 @@ fn cell_donor(im: &ScanImage, r: Rect, cat: &GlyphCatalog) -> Option<Donor> {
             };
             let b = cols.iter().rposition(|&v| v != 0)? + 1;
             for shape in cat.exact_shapes(n as u8, &cols[a..b]) {
-                if !shape.anchor || shape.clipped {
+                if shape.clipped {
                     continue;
                 }
                 for v in &shape.variants {
@@ -532,7 +534,7 @@ fn cell_donor(im: &ScanImage, r: Rect, cat: &GlyphCatalog) -> Option<Donor> {
                         dy: 0,
                         unresolved: false,
                     };
-                    if let Some(d) = donor(im, &g, cat) {
+                    if let Some(d) = donor(im, &g, cat, false) {
                         if accepted.as_ref().is_some_and(|q| {
                             q.g.ch() != d.g.ch()
                                 || q.g.variant.as_ref().unwrap().face != v.face
@@ -644,25 +646,106 @@ pub(crate) fn recover(
 /// Replace only another observation of the *same complete physical cell*;
 /// do not make multiple records for the same visible ink and do not cut a
 /// word that crosses this cell. Use for both natural and manual entry points.
-pub(crate) fn integrate(rows: &mut Vec<ProvedLine>, additions: Vec<ProvedLine>) {
+fn same_full_cell(g: &Letter, p: &ProvedLine) -> bool {
+    let Some(first) = p.line.letters.first() else {
+        return false;
+    };
+    rect_for(g) == Some(p.rect)
+        && p.line.letters.len() == 1
+        && !g.unresolved
+        && g.hit.left == first.hit.left
+        && g.hit.right == first.hit.right
+        && g.hit.top == first.hit.top
+        && g.hit.shape.columns == first.hit.shape.columns
+        && g.ch() == first.ch()
+}
+pub(crate) fn integrate(rows: &mut Vec<ProvedLine>, additions: Vec<ProvedLine>) -> Vec<Issue> {
+    let mut notes = vec![];
+    // A failed proposal spanning two boxes is *not* an alternative word
+    // when every single observed source glyph is accounted at exactly its
+    // original location by another independently bounded complete cell.
+    // Real unknown ink and successful multi-cell source proofs stay intact.
+    rows.retain(|old| {
+        let mut cells=BTreeSet::new();
+        let redundant=old.issue.is_some() && old.line.letters.len()>1 && old.line.unread.is_empty()
+          && old.line.letters.iter().all(|g|additions.iter().find(|n|same_full_cell(g,n)).is_some_and(|n|cells.insert(n.rect)))
+          && cells.len()>=2;
+        if redundant {notes.push(Issue{stage:"grid".into(),reason:"unproved multi-cell proposal replaced by exact, physically separate original cells".into(),rect:Some(old.rect)});}
+        !redundant
+    });
     for new in additions {
         let r = new.rect;
         let same = |old: &ProvedLine| {
             old.line.letters.len() == 1 && rect_for(&old.line.letters[0]) == Some(r)
         };
-        if rows.iter().any(|old| {
-            old.rect.intersect(r).is_some()
-                && (!same(old)
-                    || old.issue.is_none()
-                        && old.line.confirmed_text() != new.line.confirmed_text())
-        }) {
+        let conflicting = |old: &ProvedLine| {
+            if old.rect.intersect(r).is_none() {
+                return false;
+            }
+            if same(old) {
+                return old.issue.is_none()
+                    && old.line.confirmed_text() != new.line.confirmed_text();
+            }
+            if old.issue.is_none() || old.line.unread.iter().any(|u| u.intersect(r).is_some()) {
+                return true;
+            }
+            old.line
+                .letters
+                .iter()
+                .any(|g| g.hit.rect().intersect(r).is_some() && !same_full_cell(g, &new))
+        };
+        if rows.iter().any(conflicting) {
             continue;
         }
         rows.retain(|old| !same(old));
         rows.push(new);
     }
+    notes
 }
-
+/// A weak shape cannot seed an ordinary scan, but a measured rectangular
+/// single-label keyboard/menu can provide a real label role independently
+/// of how distinctive the letter's strokes are. Its source must still be
+/// a complete, explicitly bounded and re-proved glyph.
+pub(crate) fn supports_label(im: &ScanImage, p: &ProvedLine, rows: &[ProvedLine]) -> bool {
+    let Some(g) = p.line.letters.first() else {
+        return false;
+    };
+    if p.line.letters.len() != 1
+        || p.issue.is_some()
+        || p.line.column_start != p.rect.left
+        || p.line.column_end != Some(p.rect.right)
+        || g.unresolved
+        || rect_for(g) != Some(p.rect)
+        || g.variant
+            .as_ref()
+            .is_none_or(|v| v.kind != VariantKind::Exact)
+        || !p.layers.iter().any(|l| l.kind == LayerKind::Primary)
+        || !p.layers.iter().any(|l| l.kind == LayerKind::Shadow)
+    {
+        return false;
+    }
+    [false, true].into_iter().any(|axis| {
+        let band = corridor(im, p.rect, axis);
+        band.len() >= 3
+            && rows
+                .iter()
+                .filter(|q| {
+                    q.rect != p.rect
+                        && q.line.letters.len() == 1
+                        && q.line.letters[0].hit.shape.anchor
+                        && q.issue.is_none()
+                        && q.grid.is_none()
+                        && q.line.column_start == q.rect.left
+                        && q.line.column_end == Some(q.rect.right)
+                        && q.line.confirmed_text().is_some()
+                        && band.contains(&q.rect)
+                })
+                .map(|q| q.rect)
+                .collect::<BTreeSet<_>>()
+                .len()
+                >= 2
+    })
+}
 /// Verify all physically used source evidence. The catalog-bound writer
 /// additionally calls verify_with_catalog; a record cannot attest to its
 /// own spelling or hide a rival by editing its donor list.
@@ -777,16 +860,29 @@ pub(crate) fn verify_with_catalog(
     actual: &PixelMask,
     cat: &GlyphCatalog,
 ) -> Result<()> {
+    verify_with_catalog_roles(im, w, actual, cat, &[])
+}
+pub(crate) fn verify_with_catalog_roles(
+    im: &ScanImage,
+    w: &GridWitness,
+    actual: &PixelMask,
+    cat: &GlyphCatalog,
+    roles: &[RoleEvidence],
+) -> Result<()> {
+    ensure!(
+        !restricted(roles, w.donor) && !restricted(roles, w.target),
+        "当前原格或供体已属于保护角色"
+    );
     verify(im, w, actual)?;
     let hits = locator::locate(im, cat)?;
     let ls = joining::join(im, &hits, cat)?;
-    let mut donors = donors_from(im, ls.iter(), cat, &[]);
+    let mut donors = donors_from(im, ls.iter(), cat, roles);
     ensure!(
         w.cells.iter().any(|r| donors.contains_key(r)),
         "需从自然引擎先独立得到实际格入口"
     );
     for &r in &w.cells {
-        if !donors.contains_key(&r) {
+        if !donors.contains_key(&r) && !restricted(roles, r) {
             if let Some(d) = cell_donor(im, r, cat) {
                 donors.insert(r, d);
             }
@@ -966,6 +1062,31 @@ mod tests {
         for (x, y) in pts(target) {
             assert_eq!(row.ink.get(x, y), actual[y * scene0.width + x] == 3);
         }
+        // A formerly failed hypothesis spanning two real boxes has no
+        // extra support once its full set of exactly observed glyphs are
+        // available as independently enclosed originals. Keep its audit
+        // record; never leave two writable records for the same ink.
+        let a = natural.iter().find(|p| p.rect.left == 8).unwrap();
+        let b = natural.iter().find(|p| p.rect.left == 21).unwrap();
+        let mut broad = a.clone();
+        broad.line.letters.extend(b.line.letters.clone());
+        broad.rect = a.rect.union(b.rect);
+        broad.issue = Some("incomplete source surface".into());
+        let mut combined = vec![broad.clone()];
+        let notes = integrate(&mut combined, natural.clone());
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].rect, Some(broad.rect));
+        let fields = super::super::fields::fields(&scene0, combined, &[]).unwrap();
+        assert_eq!(fields.len(), 3);
+        assert!(fields.iter().all(|q| q.status == FieldStatus::Confirmed));
+        // But an actually conflicting/unresolved word cannot be withdrawn
+        // merely because one of its neighbours belongs to a proven box.
+        broad.line.unread.push(a.rect);
+        let mut rows = vec![broad.clone()];
+        let notes = integrate(&mut rows, natural.clone());
+        assert!(notes.is_empty());
+        assert!(rows.iter().any(|q| q == &broad));
+        assert!(!rows.iter().any(|q| q.rect == a.rect));
         // A perfectly plausible but unobserved reader alias with one less
         // initial pixel on an existing diagonal has exactly the same shadow.
         let mut alias = normal[0].clone();
@@ -1017,6 +1138,13 @@ mod tests {
             mask: None,
             detail: "fixture: actual runtime role".into(),
         };
+        assert!(
+            verify_with_catalog_roles(&scene0, w, &row.ink, &cat, std::slice::from_ref(&role))
+                .is_err()
+        );
+        let mut other = role.clone();
+        other.rect = Some(Rect::new(21, 7, 29, 15));
+        assert!(verify_with_catalog_roles(&scene0, w, &row.ink, &cat, &[other]).is_err());
         assert!(!recover(&scene0, &ps, &cat, &[role], "fixture")
             .unwrap()
             .iter()
