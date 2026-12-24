@@ -27,7 +27,7 @@ fn format_rank(path: &Path) -> Option<u8> {
         _ => None,
     }
 }
-fn fold(s: &str) -> String {
+pub(super) fn fold(s: &str) -> String {
     s.chars().default_case_fold().collect()
 }
 fn stem_name(name: &str) -> &str {
@@ -254,7 +254,7 @@ fn other_encoding(code: &str) -> Option<&'static Encoding> {
         _ => None,
     }
 }
-fn decode_name(code: &str, raw: &[u8], replace: bool) -> Option<String> {
+pub(super) fn decode_name(code: &str, raw: &[u8], replace: bool) -> Option<String> {
     if code == "932" {
         return cp932_decode(raw, replace);
     }

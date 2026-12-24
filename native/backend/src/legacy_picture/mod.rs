@@ -14,3 +14,4 @@ pub(crate) mod background;
 pub(crate) mod joining;
 pub(crate) mod project;
 pub(crate) mod roles;
+pub(crate) mod system_tables;
