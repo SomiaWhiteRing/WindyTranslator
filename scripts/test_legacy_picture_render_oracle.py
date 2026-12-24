@@ -78,7 +78,7 @@ def stage_wrapper(name):
  def wrapper(self,*a,**kw):
   ensure_id(self);event=dict(event='stage',stage=name,attempt=attempt_stack[-1],painter=self._oracle_id,picture_id=self.region.get('picture_id'))
   if name=='_measure':
-   surf=self.surface;trace.append(dict(event='measure_entry',attempt=attempt_stack[-1],painter=self._oracle_id,picture_id=self.region.get('picture_id'),state=snap(self,fields),glyphs=glyph_map(self.glyphs),sprites={k:arr(v)for k,v in self.sprites.items()},source=arr(surf.original_cells),physical=arr(surf.pixels),canvas=arr(surf.canvas),painted=norm(surf.painted),scale=surf.scale,can_fit=surf.can_fit,overrides=norm(surf.placements),colors=norm(surf.colors),reserved=norm(surf.reserved),available=norm(surf.available)))
+   surf=self.surface;trace.append(dict(event='measure_entry',attempt=attempt_stack[-1],painter=self._oracle_id,picture_id=self.region.get('picture_id'),region=norm(self.region),state=snap(self,fields),glyphs=glyph_map(self.glyphs),sprites={k:arr(v)for k,v in self.sprites.items()},source=arr(surf.original_cells),physical=arr(surf.pixels),canvas=arr(surf.canvas),painted=norm(surf.painted),scale=surf.scale,can_fit=surf.can_fit,overrides=norm(surf.placements),original_mode=surf.original.mode,original_size=list(surf.original.size),transparent=norm(surf.transparent),colors=norm(surf.colors),reserved=norm(surf.reserved),available=norm(surf.available)))
   try:
    result=originals[name](self,*a,**kw);event['result']=norm(result);return result
   except Exception as e:event['error']=error_receipt(e);raise
@@ -89,7 +89,7 @@ for name in stage_names:setattr(P,name,stage_wrapper(name))
 def begin(self,*a,**kw):
  result=originals['_begin_paint'](self,*a,**kw);ensure_id(self)
  surf=self.surface
- trace.append(dict(event='begin',attempt=attempt_stack[-1],painter=self._oracle_id,picture_id=self.region.get('picture_id'),state=snap(self,fields),source=arr(surf.original_cells),canvas=arr(surf.canvas),rect=arr(self.rect),painted=norm(surf.painted),prior=norm(self.prior),touched=norm(self.touched),colors=norm(surf.colors),reserved=norm(surf.reserved),used=norm(surf.used),available=norm(surf.available),glyphs=glyph_map(self.glyphs),sprites={k:arr(v)for k,v in self.sprites.items()}))
+ trace.append(dict(event='begin',attempt=attempt_stack[-1],painter=self._oracle_id,picture_id=self.region.get('picture_id'),region=norm(self.region),state=snap(self,fields),source=arr(surf.original_cells),canvas=arr(surf.canvas),rect=arr(self.rect),painted=norm(surf.painted),prior=norm(self.prior),touched=norm(self.touched),colors=norm(surf.colors),reserved=norm(surf.reserved),used=norm(surf.used),available=norm(surf.available),glyphs=glyph_map(self.glyphs),sprites={k:arr(v)for k,v in self.sprites.items()}))
  return result
 
 def glyph(self,li,letter,tile,pos,baseline,source_pos):
