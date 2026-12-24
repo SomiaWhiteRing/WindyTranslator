@@ -165,7 +165,7 @@ jobs:
           $env:WINDY_LEGACY_SELECTION_ORACLE = Join-Path $out 'selection.json'
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_manual_selection_and_correct_match_actual_python -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Actual original manual selection differs.' }
-          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib manual_replay_actual_source_stable_ordinals_roles_and_source_proof -- --nocapture
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib manual_replay_actual_source_stable_ordinals_roles_and_source_proof -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Independent manual native source verification failed.' }
       - name: Actual Windows file-share exclusion, without changing production verification
         shell: pwsh
