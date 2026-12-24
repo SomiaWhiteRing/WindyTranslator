@@ -745,7 +745,7 @@ fn stepped(lines: Vec<Line>) -> Vec<Line> {
 }
 /// Identify an independently bounded *graphic*, not an arbitrary missing
 /// source glyph. In a bracketed exact cell require exposed solid paper on
-/// all four sides and a dense symmetric silhouette with independent colours.
+/// all four sides, no protrusion and independent graphic colour evidence.
 fn enclosed_art(
     im: &ScanImage,
     a: &Letter,
@@ -775,6 +775,16 @@ fn enclosed_art(
     {
         return None;
     }
+    // Exposed padding inside the slot does not prove a picture fits if a
+    // protruding source stroke or adjacent graphic continues immediately
+    // outside its horizontal sides. Never clip it into a movable token.
+    if [y.checked_sub(1), (y + h < im.height).then_some(y + h)]
+        .into_iter()
+        .flatten()
+        .any(|yy| (l..r).any(|xx| index_or_rgba(im, xx, yy) != bg))
+    {
+        return None;
+    }
     let pen = a.hit.left..a.hit.right;
     let mut glyph_ink = BTreeSet::new();
     for x in pen.chain(b.hit.left..b.hit.right) {
@@ -785,12 +795,16 @@ fn enclosed_art(
         }
     }
     let mut colors = BTreeSet::new();
+    let mut rows_by_color = BTreeMap::<u64, BTreeSet<usize>>::new();
+    let mut by_row = vec![BTreeSet::new(); h];
     let mut cols = vec![0u16; h];
     for dx in 0..h {
         for dy in 0..h {
             let c = index_or_rgba(im, l + dx, y + dy);
             if c != bg {
                 colors.insert(c);
+                rows_by_color.entry(c).or_default().insert(dy);
+                by_row[dy].insert(c);
                 cols[dx] |= 1 << dy;
             }
         }
@@ -804,10 +818,40 @@ fn enclosed_art(
     let area = cols.iter().map(|x| x.count_ones() as usize).sum::<usize>();
     let union = tight.iter().fold(0u16, |u, c| u | *c);
     let used_rows = 16 - union.leading_zeros() - union.trailing_zeros();
+    let symmetric = tight.iter().eq(tight.iter().rev());
+    // True independently coloured illustrations need not be mirror images.
+    // A per-row text gradient, one damaged pixel or a changed glyph colour
+    // is insufficient: two foreign inks must recur on separate rows and
+    // actually appear together horizontally on an observed scanline.
+    let independent = rows_by_color
+        .iter()
+        .filter(|(c, ys)| !glyph_ink.contains(c) && ys.len() >= 2)
+        .map(|(c, _)| *c)
+        .collect::<BTreeSet<_>>();
+    let graphic = independent.len() >= 2
+        && by_row
+            .iter()
+            .any(|s| s.intersection(&independent).count() >= 2);
+    let face = a.variant.as_ref()?.face;
+    let plausible_letter = cat.cells.iter().any(|c| {
+        c.face == face
+            && c.height == h
+            && c.columns.len() == h
+            && cols
+                .iter()
+                .zip(&c.columns)
+                .all(|(&v, &original)| v & !original == 0)
+            && 2 * area
+                >= c.columns
+                    .iter()
+                    .map(|v| v.count_ones() as usize)
+                    .sum::<usize>()
+    });
     if tight.len() < 3
         || used_rows < 3
         || 2 * area < tight.len() * used_rows as usize
-        || !tight.iter().eq(tight.iter().rev())
+        || !(symmetric || graphic)
+        || plausible_letter
         || !cat.exact_shapes(size, tight).is_empty()
         || cat.measured_cell(size, tight, size).is_some()
     {

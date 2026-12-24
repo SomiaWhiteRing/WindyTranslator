@@ -1682,6 +1682,7 @@ mod pipeline_regressions {
         joining, locator, paper,
         types::*,
     };
+    use super::INLINE;
     use std::{collections::BTreeSet, fs::File, io::Read, path::PathBuf};
     /// Exercise the natural inventory → source glyphs → field proof, with
     /// original bitmap face records from the repository's licensed archive.
@@ -1826,6 +1827,63 @@ mod pipeline_regressions {
             2
         );
         assert!(!f.iter().any(|r| r.text.contains('�')));
+    }
+    #[test]
+    fn a_contained_independently_coloured_graphic_is_a_whole_source_cell_never_a_guessed_letter() {
+        let c = inventory("森（　）と川辺木");
+        let mut im = photo(&c, &[(12, 4, "森（　）と川辺")], 104, 24);
+        im.palette
+            .extend([[54, 161, 197, 255], [180, 77, 190, 255]]);
+        let original = im.clone();
+        let paint = |im: &mut ScanImage, x: usize, y: usize, k: usize| {
+            let p = y * im.width + x;
+            im.rgba[p] = im.palette[k];
+            im.indices.as_mut().unwrap()[p] = k as u8;
+        };
+        let l = 28;
+        let top = 4;
+        // An asymmetric colourful six-row original icon.
+        let shape = [0b001010u8, 0b011111, 0b110111, 0b111101, 0b011110, 0b001010];
+        for (dy, row) in shape.into_iter().enumerate() {
+            for dx in 0..6 {
+                if row & (1 << dx) != 0 {
+                    paint(&mut im, l + 1 + dx, top + 1 + dy, 2 + (dx + dy) % 3);
+                }
+            }
+        }
+        let f = scan(&im, &c);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].text, "森（￼）と川辺");
+        assert_eq!(f[0].status, FieldStatus::Confirmed);
+        let art = f[0].lines[0]
+            .line
+            .letters
+            .iter()
+            .find(|l| l.ch() == Some(INLINE))
+            .unwrap();
+        assert_eq!(
+            (art.hit.left, art.hit.right, art.end()),
+            (l, l + 8, (l + 8) as i32)
+        );
+        assert_eq!(
+            art.hit.shape.area,
+            shape.iter().map(|v| v.count_ones() as usize).sum::<usize>()
+        );
+        // Outside pixels belong to the original artwork, not the movable slot.
+        paint(&mut im, l + 3, top + 8, 3);
+        assert!(!scan(&im, &c)
+            .iter()
+            .any(|f| f.status == FieldStatus::Confirmed && f.text.contains(INLINE)));
+        let mut glyph = original;
+        let letter = c.cells.iter().find(|v| v.ch == '木').unwrap();
+        for (dx, &column) in letter.columns.iter().enumerate() {
+            for dy in 0..8 {
+                if column & (1 << dy) != 0 {
+                    paint(&mut glyph, l + dx, top + dy, 2 + (dx + dy) % 3);
+                }
+            }
+        }
+        assert!(!scan(&glyph, &c).iter().any(|f| f.text.contains(INLINE)));
     }
     #[test]
     fn real_misaki_spacing_prices_and_independent_labels_scan_without_hand_supplied_lines() {
