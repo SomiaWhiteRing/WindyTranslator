@@ -166,7 +166,7 @@ pub(crate) fn same_tone(samples: &[u8], expected: &[u8], palette: &[Rgb]) -> boo
         for (&x, &y) in palette[a as usize].iter().zip(&palette[b as usize]) {
             let delta = x.abs_diff(y);
             max = max.max(delta);
-            if delta > 8 && !levels.contains(&x) {
+            if delta > 8 && (!levels.contains(&x) || !levels.contains(&y)) {
                 expanded = false;
             }
         }
@@ -1233,8 +1233,14 @@ mod tests {
     fn old_palette_tone_and_cast_rim_math() {
         let colors = [[0, 0, 0], [8, 8, 8], [9, 9, 9], [16, 16, 16], [25, 25, 25]];
         assert!(same_tone(&[0], &[1], &colors));
-        assert!(same_tone(&[0], &[2], &colors)); // exact old asymmetry: actual 0 is an expanded level
-        assert!(!same_tone(&[2], &[0], &colors)); // actual 9 is not an expanded level
+        assert!(!same_tone(&[0], &[2], &colors)); // both endpoints must be expanded levels
+        assert!(!same_tone(&[2], &[0], &colors));
+        let levels = [[8; 3], [16; 3], [17; 3], [25; 3]];
+        assert!(same_tone(&[0], &[1], &levels));
+        assert!(!same_tone(&[0], &[2], &levels));
+        assert!(!same_tone(&[2], &[0], &levels));
+        assert!(same_tone(&[1], &[3], &levels));
+        assert!(same_tone(&[3], &[1], &levels));
         assert!(same_tone(&[4], &[3], &colors)); // 25 and 16: real expanded levels
         let mut ink = Matrix::filled(5, 5, false);
         ink[(2, 2)] = true;
