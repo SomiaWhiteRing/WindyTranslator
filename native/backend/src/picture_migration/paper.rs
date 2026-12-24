@@ -331,6 +331,7 @@ fn phase_proof(
         rect: r,
         pixels,
         kind: phase.kind(),
+        shared: vec![],
         witnesses,
         exposed,
     })
@@ -410,6 +411,7 @@ fn xor_proof(image: &ScanImage, paint: &PixelMask, identity: &str) -> Option<Pap
         rect: r,
         pixels,
         kind: PaperKind::Layered,
+        shared: vec![],
         witnesses: vec![Witness {
             asset: identity.into(),
             rect: r,
@@ -498,6 +500,7 @@ fn system_proofs(
                     rect: r,
                     pixels: p,
                     kind: PaperKind::SystemTile,
+                    shared: vec![],
                     witnesses: vec![
                         Witness {
                             asset: identity.into(),
@@ -942,4 +945,463 @@ pub(crate) fn revalidate_paper(
         "隐藏底图与重新推断结果不符"
     );
     Ok(())
+}
+
+/// A real unpainted-band observation. RGB is kept independently of each
+/// source's palette mapping. Distinct file fingerprints, not filenames,
+/// constitute independent witnesses.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedBand {
+    pub source: SourceIdentity,
+    pub frame: FrameSpec,
+    pub transform: FrameTransform,
+    pub band: Rect,
+    pub field: Rect,
+    pub visible: PixelMask,
+    pub colors: Vec<Rgba>,
+    pub border: Vec<Rgba>,
+    pub view_size: [usize; 2],
+    pub proved: ProvedLine,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct SharedKey {
+    width: usize,
+    height: usize,
+    top: usize,
+    bottom: usize,
+    border: Vec<Rgba>,
+}
+impl SharedBand {
+    pub fn key(&self) -> SharedKey {
+        SharedKey {
+            width: self.view_size[0],
+            height: self.view_size[1],
+            top: self.band.top,
+            bottom: self.band.bottom,
+            border: self.border.clone(),
+        }
+    }
+    fn witness(&self) -> PeerWitness {
+        PeerWitness {
+            source: self.source.clone(),
+            frame: self.frame,
+            transform: self.transform,
+            band: self.band,
+            visible: self.visible.clone(),
+        }
+    }
+}
+fn shared_observation_model(
+    image: &ScanImage,
+    line: &Line,
+    source: &SourceIdentity,
+    frame: FrameSpec,
+    cast: bool,
+) -> Option<SharedBand> {
+    if line.confirmed_text().is_none() {
+        return None;
+    }
+    let actual = raw_ink(image, line).ok()?;
+    let base = line.rect()?.intersect(image.bounds())?;
+    let l = line.letters.first()?.origin().max(0) as usize;
+    let r = line.letters.last()?.end().max(base.right as i32).max(0) as usize;
+    let field = expanded(
+        Rect::new(l.min(base.left), base.top, r.min(image.width), base.bottom),
+        image,
+        0,
+        0,
+        usize::from(cast),
+        usize::from(cast),
+    );
+    if field.top == 0
+        || field.bottom >= image.height
+        || field.left < line.column_start
+        || line.column_end.is_some_and(|x| field.right > x)
+    {
+        return None;
+    }
+    let ink = written_mask(field, &actual).ok()?;
+    let shadow = if cast {
+        cast_mask(&ink, 1, 1).ok()?
+    } else {
+        PixelMask::zeros(field).ok()?
+    };
+    let shade = if cast {
+        Some(shade(image, &shadow, &ink)?)
+    } else {
+        None
+    };
+    let painted = combine(&ink, &shadow).ok()?;
+    let band = Rect::new(0, field.top, image.width, field.bottom);
+    let mut visible = PixelMask::zeros(band).ok()?;
+    let mut colors = vec![];
+    let ink_colors: HashSet<_> = actual
+        .iter()
+        .map(|&(x, y)| image.pixel(x, y).map(|p| p.rgba))
+        .collect::<Option<HashSet<_>>>()?;
+    // Exact full-band no independent text colour in the exposed portion;
+    // otherwise unrelated art might supply text-coloured evidence.
+    for (x, y) in points(band) {
+        let p = visible_color(image, x, y)?;
+        let exposed = !painted.get(x, y);
+        if exposed && (ink_colors.contains(&p.rgba) || shade.is_some_and(|s| p.rgba == s.rgba)) {
+            return None;
+        }
+        visible.bits[idx(band, x, y)] = u8::from(exposed);
+        colors.push(p.rgba);
+    }
+    let border = [band.top - 1, band.bottom]
+        .into_iter()
+        .flat_map(|y| (0..image.width).map(move |x| (x, y)))
+        .map(|(x, y)| visible_color(image, x, y).map(|p| p.rgba))
+        .collect::<Option<Vec<_>>>()?;
+    let mut layers = vec![layer(image, LayerKind::Primary, ink.clone()).ok()?];
+    if cast {
+        layers.push(layer(image, LayerKind::Shadow, shadow).ok()?)
+    }
+    let proved = ProvedLine {
+        line: line.clone(),
+        rect: field,
+        ink,
+        paper: None,
+        layers,
+        protected: vec![],
+        issue: Some("共享纸带等待独立原始图像".into()),
+    };
+    Some(SharedBand {
+        source: source.clone(),
+        frame,
+        transform: image.transform,
+        band,
+        field,
+        visible,
+        colors,
+        border,
+        view_size: [image.width, image.height],
+        proved,
+    })
+}
+
+pub(crate) fn shared_observations(
+    image: &ScanImage,
+    line: &Line,
+    source: &SourceIdentity,
+    frame: FrameSpec,
+) -> Vec<SharedBand> {
+    [false, true]
+        .into_iter()
+        .filter_map(|cast| shared_observation_model(image, line, source, frame, cast))
+        .collect()
+}
+/// Exactly combine original *visible* data, refusing order-dependent voting,
+/// aliases and disagreement. Missing cells cannot be filled by other hidden
+/// cells, even if recognition rendered the same text.
+pub(crate) fn combine_shared_bands(bands: &[SharedBand]) -> Option<Vec<Rgba>> {
+    let first = bands.first()?;
+    let key = first.key();
+    let unique: HashSet<_> = bands
+        .iter()
+        .map(|b| b.source.fingerprint.as_str())
+        .collect();
+    if unique.len() < 2
+        || bands.iter().any(|b| {
+            b.key() != key
+                || b.visible.rect != b.band
+                || b.colors.len() != first.colors.len()
+                || b.visible.bits.len() != first.colors.len()
+        })
+    {
+        return None;
+    }
+    let mut pixels = vec![None; first.colors.len()];
+    for band in bands {
+        for (i, &c) in band.colors.iter().enumerate() {
+            if band.visible.bits[i] != 1 {
+                continue;
+            }
+            if pixels[i].is_some_and(|p| p != c) {
+                return None;
+            }
+            pixels[i] = Some(c)
+        }
+    }
+    pixels.into_iter().collect()
+}
+fn proven_palette_color(
+    image: &ScanImage,
+    rgba: Rgba,
+    seen: &HashSet<PixelColor>,
+) -> Option<PixelColor> {
+    if !image.native_indexed {
+        return Some(PixelColor { rgba, index: None });
+    }
+    let mut found = seen.iter().filter(|p| p.rgba == rgba);
+    if let Some(&p) = found.next() {
+        if found.next().is_none() {
+            return Some(p);
+        } else {
+            return None;
+        }
+    }
+    let mut i = image
+        .palette
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| **p == rgba);
+    let (n, _) = i.next()?;
+    if i.next().is_some() {
+        return None;
+    }
+    Some(PixelColor {
+        rgba,
+        index: Some(n as u8),
+    })
+}
+pub(crate) fn finish_shared(
+    image: &ScanImage,
+    target: &SharedBand,
+    bands: &[SharedBand],
+) -> Option<ProvedLine> {
+    let surface = combine_shared_bands(bands)?;
+    let r = target.field;
+    let mut exposed = PixelMask::zeros(r).ok()?;
+    let mut pixels = vec![];
+    let seen: HashSet<_> = points(target.band)
+        .filter(|&(x, y)| target.visible.get(x, y))
+        .map(|(x, y)| image.pixel(x, y))
+        .collect::<Option<HashSet<_>>>()?;
+    for (x, y) in points(r) {
+        let original = image.pixel(x, y)?;
+        let rgba = surface[idx(target.band, x, y)];
+        if target.visible.get(x, y) {
+            if rgba != original.rgba {
+                return None;
+            }
+            exposed.bits[idx(r, x, y)] = 1;
+            pixels.push(original)
+        } else {
+            if rgba == original.rgba {
+                return None;
+            }
+            pixels.push(proven_palette_color(image, rgba, &seen)?)
+        }
+    }
+    let mut peer_records = bands.iter().map(SharedBand::witness).collect::<Vec<_>>();
+    peer_records.sort_by(|a, b| {
+        a.source
+            .fingerprint
+            .cmp(&b.source.fingerprint)
+            .then(a.source.relative_path.cmp(&b.source.relative_path))
+    });
+    peer_records.dedup_by(|a, b| a.source.fingerprint == b.source.fingerprint);
+    let witnesses = peer_records
+        .iter()
+        .map(|b| Witness {
+            asset: b.source.fingerprint.clone(),
+            rect: b.band,
+            purpose: "independent original exposed common paper band".into(),
+        })
+        .collect();
+    let mut line = target.proved.clone();
+    line.paper = Some(PaperProof {
+        rect: r,
+        pixels,
+        kind: PaperKind::SharedWitness,
+        witnesses,
+        shared: peer_records,
+        exposed,
+    });
+    line.issue = None;
+    validate_line(image, &line).ok()?;
+    Some(line)
+}
+/// Re-read shared original surfaces through a resolver bound to immutable
+/// originals and exact frame transforms. All overlap and border pixels must
+/// agree again; same-source aliases and one-pixel conflicts are rejected.
+pub(crate) fn revalidate_shared(
+    image: &ScanImage,
+    paint: &PixelMask,
+    record: &PaperProof,
+    identity: &str,
+    resolver: &dyn Fn(&PeerWitness) -> Result<ScanImage>,
+) -> Result<()> {
+    ensure!(
+        record.kind == PaperKind::SharedWitness
+            && record.shared.len() >= 2
+            && record
+                .shared
+                .iter()
+                .any(|p| p.source.fingerprint == identity),
+        "共享底图缺少独立来源"
+    );
+    let mut unique = HashSet::new();
+    let mut combined: Vec<Option<Rgba>> = vec![];
+    let mut border: Option<Vec<Rgba>> = None;
+    let mut own_seen = HashSet::new();
+    let mut own_band = None;
+    for peer in &record.shared {
+        ensure!(
+            unique.insert(peer.source.fingerprint.as_str()),
+            "同一原图不可重复见证"
+        );
+        let source = if peer.source.fingerprint == identity {
+            image.clone()
+        } else {
+            resolver(peer)?
+        };
+        ensure!(
+            source.transform == peer.transform
+                && peer.band.within(source.width, source.height)
+                && peer.band.left == 0
+                && peer.band.right == source.width
+                && peer.band.top > 0
+                && peer.band.bottom < source.height
+                && peer.visible.rect == peer.band
+                && peer.visible.bits.len() == peer.band.area().unwrap_or(0)
+                && peer.visible.bits.iter().all(|&b| b <= 1),
+            "共享带几何失效"
+        );
+        let edge = [peer.band.top - 1, peer.band.bottom]
+            .into_iter()
+            .flat_map(|y| (0..source.width).map(move |x| (x, y)))
+            .map(|(x, y)| visible_color(&source, x, y).map(|p| p.rgba))
+            .collect::<Option<Vec<_>>>()
+            .context("共享带边界含透明")?;
+        if let Some(ref b) = border {
+            ensure!(*b == edge, "共享带边界不一致")
+        } else {
+            border = Some(edge)
+        }
+        if combined.is_empty() {
+            combined.resize(peer.visible.bits.len(), None)
+        }
+        ensure!(
+            combined.len() == peer.visible.bits.len(),
+            "共享带尺寸不一致"
+        );
+        for (x, y) in points(peer.band) {
+            let p = visible_color(&source, x, y).context("共享见证含不确定透明色")?;
+            if peer.source.fingerprint == identity {
+                let own = !paint.get(x, y);
+                ensure!(peer.visible.get(x, y) == own, "源图显露范围不符");
+                if own {
+                    own_seen.insert(p);
+                }
+            }
+            if !peer.visible.get(x, y) {
+                continue;
+            }
+            let i = idx(peer.band, x, y);
+            ensure!(combined[i].is_none_or(|v| v == p.rgba), "共享见证冲突");
+            combined[i] = Some(p.rgba);
+        }
+        if peer.source.fingerprint == identity {
+            own_band = Some(peer.band)
+        }
+    }
+    let band = own_band.context("共享纸面未绑定当前源图")?;
+    ensure!(
+        band.contains_rect(paint.rect) && combined.iter().all(Option::is_some),
+        "共享纸面仍有未见区域"
+    );
+    for (x, y) in points(paint.rect) {
+        let expected = if paint.get(x, y) {
+            proven_palette_color(image, combined[idx(band, x, y)].unwrap(), &own_seen)
+                .context("共享底色索引歧义")?
+        } else {
+            image.pixel(x, y).context("源纸面丢失")?
+        };
+        ensure!(
+            record.pixels[idx(paint.rect, x, y)] == expected,
+            "共享纸面已改变"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+    fn band(id: &str, hide: usize, conflict: bool) -> SharedBand {
+        let r = Rect::new(0, 1, 4, 3);
+        let mut visible = PixelMask::zeros(r).unwrap();
+        visible.bits.fill(1);
+        visible.bits[hide] = 0;
+        let mut colors = (0..8)
+            .map(|i| [i as u8 + 20, 40, 60, 255])
+            .collect::<Vec<_>>();
+        colors[hide] = [240, 240, 240, 255];
+        if conflict {
+            colors[4] = [44, 44, 44, 255]
+        }
+        let source = SourceIdentity {
+            relative_path: format!("{id}.png"),
+            fingerprint: id.into(),
+            format: SourceFormat::Png {
+                color_type: 3,
+                depth: 8,
+            },
+            width: 4,
+            height: 5,
+        };
+        let line = Line {
+            top: 1,
+            size: 8,
+            letters: vec![],
+            column_end: None,
+            column_start: 0,
+            strip: false,
+            unread: vec![],
+        };
+        SharedBand {
+            source,
+            frame: FrameSpec {
+                rect: Rect::new(0, 0, 4, 5),
+                grid: None,
+                number: None,
+            },
+            transform: FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+            band: r,
+            field: r,
+            visible,
+            colors,
+            border: vec![[10, 30, 50, 255]; 8],
+            view_size: [4, 5],
+            proved: ProvedLine {
+                line,
+                rect: r,
+                ink: PixelMask::zeros(r).unwrap(),
+                paper: None,
+                layers: vec![],
+                protected: vec![],
+                issue: None,
+            },
+        }
+    }
+    #[test]
+    fn complementary_original_bands_not_votes() {
+        let a = band("a", 0, false);
+        let b = band("b", 1, false);
+        let truth = (0..8)
+            .map(|i| [i as u8 + 20, 40, 60, 255])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            combine_shared_bands(&[a.clone(), b.clone()]),
+            Some(truth.clone())
+        );
+        assert_eq!(
+            combine_shared_bands(&[b.clone(), a.clone()]),
+            Some(truth.clone())
+        );
+        assert_eq!(combine_shared_bands(&[a.clone(), a.clone()]), None);
+        assert_eq!(
+            combine_shared_bands(&[a.clone(), b.clone(), b.clone()]),
+            Some(truth)
+        );
+        assert_eq!(combine_shared_bands(&[a, b, band("c", 2, true)]), None);
+    }
 }

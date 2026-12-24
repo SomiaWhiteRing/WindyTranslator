@@ -26,6 +26,7 @@ pub(crate) const SCHEMA: u64 = 2;
 pub(crate) struct AssetResult {
     pub rows: Vec<Value>,
     pub candidates: Vec<Value>,
+    pub(crate) shared: Vec<paper::SharedBand>,
 }
 
 fn near_role(role: &RoleEvidence, frame: FrameSpec, image: &ScanImage) -> Option<RoleEvidence> {
@@ -137,13 +138,15 @@ pub(crate) fn exchange_row(field: &render::VerifiedField, resource: &Resource) -
 
 /// Natural per-source entry. No prepared hits, guessed text, or existing layout
 /// can be injected in this path.
-pub(crate) fn scan_source(
+fn scan_source_in_context(
     resource: &Resource,
     source: &SourceRaster,
     plan: &AssetPlan,
     glyphs: &GlyphCatalog,
     tables: &SystemTables,
     banks: &RuntimeBanks,
+    shared: Option<&BTreeMap<paper::SharedKey, Vec<paper::SharedBand>>>,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
 ) -> Result<AssetResult> {
     ensure!(
         source.identity(&resource.name) == plan.identity,
@@ -182,14 +185,46 @@ pub(crate) fn scan_source(
             .iter()
             .filter_map(|r| near_role(r, frame, &image))
             .collect::<Vec<_>>();
-        let proved = lines
-            .iter()
-            .map(|l| paper::prove_line(&image, l, tables, &plan.identity.fingerprint))
-            .collect::<Vec<_>>();
+        let mut proved = vec![];
+        for line in &lines {
+            let mut p = paper::prove_line(&image, line, tables, &plan.identity.fingerprint);
+            if p.paper.is_none() && line.confirmed_text().is_some() {
+                let observations = paper::shared_observations(&image, line, &plan.identity, frame);
+                if let Some(all) = shared {
+                    let mut choices = vec![];
+                    for obs in &observations {
+                        if let Some(group) = all.get(&obs.key()) {
+                            if let Some(candidate) = paper::finish_shared(&image, obs, group) {
+                                choices.push(candidate)
+                            }
+                        }
+                    }
+                    if let Some(first) = choices.first() {
+                        if choices.iter().all(|x| {
+                            x.rect == first.rect
+                                && x.paper.as_ref().map(|p| &p.pixels)
+                                    == first.paper.as_ref().map(|p| &p.pixels)
+                        }) {
+                            p = first.clone();
+                        }
+                    }
+                } else {
+                    out.shared.extend(observations);
+                }
+            }
+            proved.push(p);
+        }
         let fields = fields::fields(&image, proved, &local_roles)?;
         for p in fields {
             if p.status == FieldStatus::Confirmed {
-                match render::certify(&plan.identity, frame, &image, p.clone(), tables) {
+                match render::certify_with_peers(
+                    &plan.identity,
+                    frame,
+                    &image,
+                    p.clone(),
+                    tables,
+                    resolver,
+                ) {
                     Ok(field) => out.rows.push(exchange_row(&field, resource)?),
                     Err(e) => out.candidates.push(reason(
                         &plan.identity,
@@ -210,6 +245,67 @@ pub(crate) fn scan_source(
     Ok(out)
 }
 
+pub(crate) fn scan_source(
+    resource: &Resource,
+    source: &SourceRaster,
+    plan: &AssetPlan,
+    glyphs: &GlyphCatalog,
+    tables: &SystemTables,
+    banks: &RuntimeBanks,
+) -> Result<AssetResult> {
+    scan_source_in_context(resource, source, plan, glyphs, tables, banks, None, None)
+}
+/// Real source-set entry used by the independent suite. The production
+/// prepare uses the same observations and resolver with originals on disk.
+pub(crate) fn scan_batch(
+    inputs: &[(Resource, SourceRaster, AssetPlan)],
+    glyphs: &GlyphCatalog,
+    tables: &SystemTables,
+    banks: &RuntimeBanks,
+) -> Result<Vec<AssetResult>> {
+    let mut results = Vec::new();
+    let mut groups = BTreeMap::<paper::SharedKey, Vec<paper::SharedBand>>::new();
+    for (r, s, p) in inputs {
+        let mut result = scan_source(r, s, p, glyphs, tables, banks)?;
+        for observation in result.shared.drain(..) {
+            groups
+                .entry(observation.key())
+                .or_default()
+                .push(observation)
+        }
+        results.push(result);
+    }
+    groups.retain(|_, v| paper::combine_shared_bands(v).is_some());
+    let resolver = |w: &PeerWitness| -> Result<ScanImage> {
+        let (_, source, _) = inputs
+            .iter()
+            .find(|(r, s, _)| s.identity(&r.name) == w.source)
+            .context("共享原图未在当前输入集")?;
+        let view = source.view(w.frame.rect, w.transform.scale == 2)?;
+        ensure!(view.transform == w.transform, "共享原图转换不同");
+        Ok(view)
+    };
+    let affected: std::collections::HashSet<_> = groups
+        .values()
+        .flatten()
+        .map(|b| b.source.relative_path.as_str())
+        .collect();
+    for ((r, s, p), result) in inputs.iter().zip(&mut results) {
+        if affected.contains(r.name.as_str()) {
+            *result = scan_source_in_context(
+                r,
+                s,
+                p,
+                glyphs,
+                tables,
+                banks,
+                Some(&groups),
+                Some(&resolver),
+            )?;
+        }
+    }
+    Ok(results)
+}
 pub(crate) fn blocks(layout: &Value) -> Value {
     let mut files = BTreeMap::<String, Vec<(usize, usize, String)>>::new();
     for (id, r) in map(&layout["assets"]) {
@@ -286,6 +382,7 @@ pub(crate) fn prepare(
     let banks = RuntimeBanks::prove(&catalog, &program, &load);
     let mut layout = json!({"schema":SCHEMA,"assets":{},"picture_types":{},"atlases":[]});
     let mut records = json!({});
+    let mut groups = BTreeMap::<paper::SharedKey, Vec<paper::SharedBand>>::new();
     for (i, batch) in catalog.files.chunks(32).enumerate() {
         out.running()?;
         out.status(&format!(
@@ -311,7 +408,13 @@ pub(crate) fn prepare(
             if !target.exists(){atomic(&target,|w|{w.write_all(raster.original_bytes())?;Ok(())})?}
             Ok((json!({"schema":SCHEMA,"source":plan.identity.fingerprint,"size":[raster.width,raster.height],"roles":plan.roles,"frames":plan.frames,"candidates":result.candidates}),result))
         }).collect::<Result<Vec<_>>>()?;
-        for (r, (record, found)) in batch.iter().zip(scanned) {
+        for (r, (record, mut found)) in batch.iter().zip(scanned) {
+            for observation in found.shared.drain(..) {
+                groups
+                    .entry(observation.key())
+                    .or_default()
+                    .push(observation)
+            }
             records[&r.name] = record;
             if !found.rows.is_empty() {
                 layout["picture_types"][&r.name] =
@@ -323,6 +426,54 @@ pub(crate) fn prepare(
                     .into();
             }
             for (j, row) in found.rows.into_iter().enumerate() {
+                layout["assets"][format!("{}_{j}", URL_SAFE_NO_PAD.encode(r.name.as_bytes()))] = row
+            }
+        }
+    }
+    groups.retain(|_, v| paper::combine_shared_bands(v).is_some());
+    if !groups.is_empty() {
+        let affected: std::collections::HashSet<_> = groups
+            .values()
+            .flatten()
+            .map(|b| b.source.relative_path.as_str())
+            .collect();
+        out.status(&format!("核对独立共享底图… {}", affected.len()));
+        let resolver = |w: &PeerWitness| -> Result<ScanImage> {
+            let r = catalog
+                .files
+                .iter()
+                .find(|p| p.name == w.source.relative_path)
+                .context("共享图片来源已消失")?;
+            let source = load(r)?;
+            ensure!(source.identity(&r.name) == w.source, "共享原图身份改变");
+            let view = source.view(w.frame.rect, w.transform.scale == 2)?;
+            ensure!(view.transform == w.transform, "共享原图分帧或缩放改变");
+            Ok(view)
+        };
+        for r in catalog
+            .files
+            .iter()
+            .filter(|r| affected.contains(r.name.as_str()))
+        {
+            out.running()?;
+            let source = load(r)?;
+            let plan = roles::plan_asset(r, &source, &frame_index, &program, &banks);
+            let result = scan_source_in_context(
+                r,
+                &source,
+                &plan,
+                &glyphs,
+                &tables,
+                &banks,
+                Some(&groups),
+                Some(&resolver),
+            )?;
+            layout["assets"]
+                .as_object_mut()
+                .context("无效新布局")?
+                .retain(|_, v| v["file"] != r.name);
+            records[&r.name]["candidates"] = result.candidates.into();
+            for (j, row) in result.rows.into_iter().enumerate() {
                 layout["assets"][format!("{}_{j}", URL_SAFE_NO_PAD.encode(r.name.as_bytes()))] = row
             }
         }

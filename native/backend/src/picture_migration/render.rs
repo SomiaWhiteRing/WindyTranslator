@@ -259,12 +259,13 @@ fn semantic_style_text(lines: &[LineRecord], styles: &[InkStyle]) -> String {
 
 /// Turn confirmed proposals into a new exchange record. A readable fragment
 /// without independently validated paper is never promoted to a field.
-pub(crate) fn certify(
+pub(crate) fn certify_with_peers(
     source: &SourceIdentity,
     frame: FrameSpec,
     image: &ScanImage,
     p: FieldProposal,
     tables: &SystemTables,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
 ) -> Result<VerifiedField> {
     ensure!(
         p.status == FieldStatus::Confirmed
@@ -364,10 +365,19 @@ pub(crate) fn certify(
         protected: p.protected,
         alignment,
     };
-    verify_record(image, &record, tables)?;
+    verify_record_with_peers(image, &record, tables, resolver)?;
     Ok(VerifiedField { record })
 }
 
+pub(crate) fn certify(
+    source: &SourceIdentity,
+    frame: FrameSpec,
+    image: &ScanImage,
+    p: FieldProposal,
+    tables: &SystemTables,
+) -> Result<VerifiedField> {
+    certify_with_peers(source, frame, image, p, tables, None)
+}
 fn exact_color(image: &ScanImage, c: PixelColor) -> bool {
     if c.rgba[3] != 255 {
         return false;
@@ -384,6 +394,7 @@ fn validate_line_record(
     l: &LineRecord,
     tables: &SystemTables,
     source: &SourceIdentity,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
 ) -> Result<()> {
     ensure!(
         l.rect.within(image.width, image.height)
@@ -449,10 +460,26 @@ fn validate_line_record(
     }
     // Recompute independent paper inference, including hidden pixels. Source
     // reconstruction by itself could not detect tampering beneath the old ink.
-    paper::revalidate_paper(image, &paint, &l.paper, tables, &source.fingerprint)?;
+    if l.paper.kind == PaperKind::SharedWitness {
+        paper::revalidate_shared(
+            image,
+            &paint,
+            &l.paper,
+            &source.fingerprint,
+            resolver.context("缺少共享原图见证")?,
+        )?;
+    } else {
+        ensure!(l.paper.shared.is_empty(), "非共享证明含共享来源");
+        paper::revalidate_paper(image, &paint, &l.paper, tables, &source.fingerprint)?;
+    }
     Ok(())
 }
-fn verify_record(image: &ScanImage, r: &FieldRecord, tables: &SystemTables) -> Result<()> {
+fn verify_record_with_peers(
+    image: &ScanImage,
+    r: &FieldRecord,
+    tables: &SystemTables,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
+) -> Result<()> {
     ensure!(
         r.transform == image.transform
             && r.rect.within(image.width, image.height)
@@ -467,7 +494,7 @@ fn verify_record(image: &ScanImage, r: &FieldRecord, tables: &SystemTables) -> R
     let mut all = HashSet::new();
     for line in &r.lines {
         ensure!(r.rect.contains_rect(line.rect), "行超出字段");
-        validate_line_record(image, line, tables, &r.source)?;
+        validate_line_record(image, line, tables, &r.source, resolver)?;
         for run in &line.styles {
             ensure!(
                 run.start < run.end
@@ -722,7 +749,7 @@ fn shape_cast(layer: &LayerProof, ink: &PixelMask) -> Result<Vec<(i32, i32)>> {
 
 /// Produce edits already bounded to original source coordinates; callers may
 /// merge only disjoint plans. There is no mutable canvas to roll back on failure.
-pub(crate) fn paint(
+pub(crate) fn paint_with_peers(
     image: &ScanImage,
     r: &FieldRecord,
     text: &str,
@@ -730,8 +757,9 @@ pub(crate) fn paint(
     tables: &SystemTables,
     external: &[RoleEvidence],
     clear: bool,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
 ) -> Result<Vec<PixelEdit>> {
-    verify_record(image, r, tables)?;
+    verify_record_with_peers(image, r, tables, resolver)?;
     let mut paper_map = HashMap::new();
     let mut edits = BTreeMap::new();
     for line in &r.lines {
@@ -904,12 +932,23 @@ pub(crate) fn paint(
     Ok(result)
 }
 
+pub(crate) fn paint(
+    image: &ScanImage,
+    r: &FieldRecord,
+    text: &str,
+    glyphs: &mut impl TargetGlyphs,
+    tables: &SystemTables,
+    external: &[RoleEvidence],
+    clear: bool,
+) -> Result<Vec<PixelEdit>> {
+    paint_with_peers(image, r, text, glyphs, tables, external, clear, None)
+}
 pub(crate) fn from_record(
     image: &ScanImage,
     record: FieldRecord,
     tables: &SystemTables,
 ) -> Result<VerifiedField> {
-    verify_record(image, &record, tables)?;
+    verify_record_with_peers(image, &record, tables, None)?;
     Ok(VerifiedField { record })
 }
 

@@ -1213,6 +1213,7 @@ mod field_evidence_tests {
             paper: Some(PaperProof {
                 rect: r,
                 kind: PaperKind::Solid,
+                shared: vec![],
                 pixels: vec![color(PAPER); bits.len()],
                 exposed: PixelMask::new(r, bits.iter().map(|&x| 1 - x).collect()).unwrap(),
                 witnesses: vec![Witness {

@@ -445,6 +445,16 @@ pub struct Witness {
     pub rect: Rect,
     pub purpose: String,
 }
+/// Independent original exposure in a shared paper surface. Geometry is
+/// scan-local and the immutable original file and frame are bound explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerWitness {
+    pub source: SourceIdentity,
+    pub frame: FrameSpec,
+    pub transform: FrameTransform,
+    pub band: Rect,
+    pub visible: PixelMask,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaperProof {
     pub rect: Rect,
@@ -453,6 +463,8 @@ pub struct PaperProof {
     pub pixels: Vec<PixelColor>,
     pub kind: PaperKind,
     pub witnesses: Vec<Witness>,
+    #[serde(default)]
+    pub shared: Vec<PeerWitness>,
     /// Original observed paper, not inferred/painted pixels.
     pub exposed: PixelMask,
 }
