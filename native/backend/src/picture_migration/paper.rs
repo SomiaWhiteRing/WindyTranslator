@@ -569,7 +569,7 @@ pub(crate) fn validate_line(image: &ScanImage, p: &ProvedLine) -> Result<()> {
                     && c.rgba != paper.pixels[i].rgba,
                 "层重叠、透明或不可见"
             );
-            if l.kind == LayerKind::Primary {
+            if matches!(l.kind, LayerKind::Primary | LayerKind::InlineArt) {
                 ensure!(p.ink.bits[i] == 1, "主墨不匹配");
                 primary += 1;
             }
@@ -823,10 +823,32 @@ fn with_layers(
     identity: &str,
 ) -> Result<Vec<ProvedLine>> {
     let ink = written_mask(r, actual)?;
-    let mut layers = vec![layer(image, LayerKind::Primary, ink.clone())?];
+    let mut art_line = line.clone();
+    art_line.letters.retain(|l| l.ch() == Some('￼'));
+    let art = if art_line.letters.is_empty() {
+        PixelMask::zeros(r)?
+    } else {
+        written_mask(r, &raw_ink(image, &art_line)?)?
+    };
+    let mut primary = ink.clone();
+    for (i, &v) in art.bits.iter().enumerate() {
+        if v != 0 {
+            primary.bits[i] = 0
+        }
+    }
+    ensure!(primary.count() > 0, "仅有图案，没有文字主墨");
+    let mut layers = vec![layer(image, LayerKind::Primary, primary.clone())?];
+    if art.count() > 0 {
+        layers.push(layer(image, LayerKind::InlineArt, art.clone())?);
+    }
     let mut paint = ink.clone();
-    let mut add = |kind: LayerKind, m: PixelMask| -> Result<bool> {
-        if m.count() == 0 || shade(image, &m, &ink).is_none() {
+    let mut add = |kind: LayerKind, mut m: PixelMask| -> Result<bool> {
+        for (i, &v) in art.bits.iter().enumerate() {
+            if v != 0 {
+                m.bits[i] = 0
+            }
+        }
+        if m.count() == 0 || shade(image, &m, &primary).is_none() {
             return Ok(false);
         }
         if m.bits
@@ -843,33 +865,33 @@ fn with_layers(
     match shape {
         0 => {}
         1 => {
-            if !add(LayerKind::Shadow, cast_mask(&ink, 1, 1)?)? {
+            if !add(LayerKind::Shadow, cast_mask(&primary, 1, 1)?)? {
                 return Ok(vec![]);
             }
         }
         2 => {
-            if !add(LayerKind::Outline, rim_mask(&ink, 1, true)?)? {
+            if !add(LayerKind::Outline, rim_mask(&primary, 1, true)?)? {
                 return Ok(vec![]);
             }
         }
         3 => {
-            if !add(LayerKind::Outline, rim_mask(&ink, 1, false)?)? {
+            if !add(LayerKind::Outline, rim_mask(&primary, 1, false)?)? {
                 return Ok(vec![]);
             }
         }
         4 => {
-            if !add(LayerKind::Outline, rim_mask(&ink, 2, true)?)? {
+            if !add(LayerKind::Outline, rim_mask(&primary, 2, true)?)? {
                 return Ok(vec![]);
             }
         }
         5 => {
-            let cast = cast_mask(&ink, 1, 1)?;
+            let cast = cast_mask(&primary, 1, 1)?;
             if !add(LayerKind::Shadow, cast.clone())? {
                 return Ok(vec![]);
             }
             if !add(
                 LayerKind::Outline,
-                rim_mask(&combine(&ink, &cast)?, 1, false)?,
+                rim_mask(&combine(&primary, &cast)?, 1, false)?,
             )? {
                 return Ok(vec![]);
             }
@@ -1152,7 +1174,7 @@ fn shared_observation_model(
     frame: FrameSpec,
     cast: bool,
 ) -> Option<SharedBand> {
-    if line.confirmed_text().is_none() {
+    if line.confirmed_text().is_none() || line.letters.iter().any(|c| c.ch() == Some('￼')) {
         return None;
     }
     let actual = raw_ink(image, line).ok()?;
@@ -1372,12 +1394,29 @@ pub(crate) fn finish_shared(
 /// Re-read shared original surfaces through a resolver bound to immutable
 /// originals and exact frame transforms. All overlap and border pixels must
 /// agree again; same-source aliases and one-pixel conflicts are rejected.
+pub(crate) struct VerifiedPeer {
+    image: ScanImage,
+    witness: PeerWitness,
+}
+impl VerifiedPeer {
+    pub(crate) fn from_natural(
+        image: ScanImage,
+        w: &PeerWitness,
+        catalog: &super::glyph::GlyphCatalog,
+    ) -> Result<Self> {
+        super::pipeline::validate_peer_observation(&image, w, catalog)?;
+        Ok(Self {
+            image,
+            witness: w.clone(),
+        })
+    }
+}
 pub(crate) fn revalidate_shared(
     image: &ScanImage,
     paint: &PixelMask,
     record: &PaperProof,
     identity: &str,
-    resolver: &dyn Fn(&PeerWitness) -> Result<ScanImage>,
+    resolver: &dyn Fn(&PeerWitness) -> Result<VerifiedPeer>,
 ) -> Result<()> {
     ensure!(
         record.kind == PaperKind::SharedWitness
@@ -1410,7 +1449,9 @@ pub(crate) fn revalidate_shared(
         let source = if peer.source.fingerprint == identity {
             image.clone()
         } else {
-            resolver(peer)?
+            let verified = resolver(peer)?;
+            ensure!(verified.witness == *peer, "共享可见证据未经真实原图核验");
+            verified.image
         };
         ensure!(
             source.transform == peer.transform
@@ -1567,4 +1608,140 @@ mod shared_tests {
         );
         assert_eq!(combine_shared_bands(&[a, b, band("c", 2, true)]), None);
     }
+}
+
+/// A larger visible continuation of an already proved physical paper surface.
+/// No erased pixels outside the original are introduced. The candidate box
+/// cannot pass through another source colour, role, frame or measured column.
+pub(crate) fn capacity_proof(
+    image: &ScanImage,
+    line: &ProvedLine,
+    tables: &SystemTables,
+    identity: &str,
+    roles: &[RoleEvidence],
+) -> Option<PaperProof> {
+    let base = line.paper.as_ref()?;
+    let r = base.rect;
+    let max_extend = 320usize.min(image.width);
+    let period = match base.kind {
+        PaperKind::Solid | PaperKind::RowGradient => 1,
+        PaperKind::Periodic { width, .. } if width > 0 && width <= r.width() => width,
+        _ => return None,
+    };
+    // Derive the horizontal phase directly from proved values, not the enum
+    // alone; this also handles diagonals measured on each individual row.
+    if !(r.top..r.bottom).all(|y| {
+        (r.left..r.right).all(|x| {
+            base.pixels[idx(r, x, y)] == base.pixels[idx(r, r.left + (x - r.left) % period, y)]
+        })
+    }) {
+        return None;
+    }
+    let predicted = |x: usize, y: usize| {
+        let phase = (x % period + period - r.left % period) % period;
+        base.pixels[idx(r, r.left + phase, y)]
+    };
+    let protected = |x: usize, y: usize| {
+        roles.iter().chain(&line.protected).any(|v| {
+            !matches!(
+                v.kind,
+                RoleKind::Unreferenced | RoleKind::TranslationCandidate
+            ) && v.rect.is_none_or(|q| q.contains(x, y))
+                && v.mask.as_ref().is_none_or(|m| m.get(x, y))
+        })
+    };
+    let mut left = r.left;
+    let mut right = r.right;
+    while left
+        > line
+            .line
+            .column_start
+            .max(r.left.saturating_sub(max_extend))
+    {
+        let x = left - 1;
+        if !(r.top..r.bottom)
+            .all(|y| !protected(x, y) && image.pixel(x, y) == Some(predicted(x, y)))
+        {
+            break;
+        }
+        left = x
+    }
+    while right
+        < line
+            .line
+            .column_end
+            .unwrap_or(image.width)
+            .min(image.width)
+            .min(r.right.saturating_add(max_extend))
+    {
+        let x = right;
+        if !(r.top..r.bottom)
+            .all(|y| !protected(x, y) && image.pixel(x, y) == Some(predicted(x, y)))
+        {
+            break;
+        }
+        right += 1
+    }
+    let mut top = r.top;
+    let mut bottom = r.bottom;
+    // A solid, physically repeated two-dimensional paper can be extended one
+    // normal line vertically if every new raw source pixel independently matches.
+    let row_period = match base.kind {
+        PaperKind::Solid => Some(1),
+        PaperKind::Periodic { height, .. } if height > 0 && height <= r.height() => Some(height),
+        _ => None,
+    };
+    if let Some(vp) = row_period {
+        let phase_ok = (r.top..r.bottom).all(|y| {
+            (r.left..r.right).all(|x| {
+                base.pixels[idx(r, x, y)] == base.pixels[idx(r, x, r.top + (y - r.top) % vp)]
+            })
+        });
+        if phase_ok {
+            let expected =
+                |x: usize, y: usize| predicted(x, r.top + (y % vp + vp - r.top % vp) % vp);
+            while top > r.top.saturating_sub(line.line.size as usize) {
+                let y = top - 1;
+                if !(left..right)
+                    .all(|x| !protected(x, y) && image.pixel(x, y) == Some(expected(x, y)))
+                {
+                    break;
+                }
+                top = y
+            }
+            while bottom
+                < image
+                    .height
+                    .min(r.bottom.saturating_add(line.line.size as usize))
+            {
+                let y = bottom;
+                if !(left..right)
+                    .all(|x| !protected(x, y) && image.pixel(x, y) == Some(expected(x, y)))
+                {
+                    break;
+                }
+                bottom += 1
+            }
+        }
+    }
+    let cap = Rect::new(left, top, right, bottom);
+    if cap == r {
+        return None;
+    }
+    let paint = PixelMask::new(
+        cap,
+        points(cap)
+            .map(|(x, y)| u8::from(r.contains(x, y) && !base.exposed.get(x, y)))
+            .collect(),
+    )
+    .ok()?;
+    let candidates = possible_paper(image, &paint, tables, identity);
+    let first = candidates.first()?;
+    if candidates.iter().any(|p| p.pixels != first.pixels) {
+        return None;
+    }
+    if points(r).any(|(x, y)| first.pixels[idx(cap, x, y)] != base.pixels[idx(r, x, y)]) {
+        return None;
+    }
+    Some(first.clone())
 }

@@ -39,6 +39,8 @@ pub(crate) struct InlineArt {
     pub number: usize,
     pub row: usize,
     pub offset: [i32; 2],
+    pub source_x: usize,
+    pub source_y: i32,
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<([usize; 2], PixelColor)>,
@@ -52,6 +54,8 @@ pub(crate) struct LineRecord {
     pub text: String,
     pub ink: PixelMask,
     pub paper: PaperProof,
+    #[serde(default)]
+    pub capacity: Option<PaperProof>,
     pub layers: Vec<LayerProof>,
     pub advances: Vec<i16>,
     pub styles: Vec<StyleRun>,
@@ -193,6 +197,94 @@ fn measured_style(
     }
     bail!("字格含无法复现的前景颜色层")
 }
+#[derive(Clone)]
+enum StyleEvidence {
+    Rows(Vec<Option<PixelColor>>),
+    Complete(InkStyle),
+}
+fn style_evidence(
+    samples: &[(usize, usize, PixelColor)],
+    size: u8,
+    tables: &SystemTables,
+) -> Result<StyleEvidence> {
+    let mut rows = vec![None; size as usize];
+    let mut valid = !samples.is_empty();
+    for &(_, y, p) in samples {
+        if y >= rows.len() || rows[y].is_some_and(|c| c != p) {
+            valid = false;
+            break;
+        }
+        rows[y] = Some(p)
+    }
+    if valid {
+        Ok(StyleEvidence::Rows(rows))
+    } else {
+        Ok(StyleEvidence::Complete(measured_style(
+            samples, size, tables,
+        )?))
+    }
+}
+fn merge_style(styles: &mut Vec<StyleEvidence>, new: StyleEvidence) -> Result<usize> {
+    let candidates = styles
+        .iter()
+        .enumerate()
+        .filter_map(|(i, old)| {
+            let compatible = match (old, &new) {
+                (StyleEvidence::Rows(a), StyleEvidence::Rows(b)) if a.len() == b.len() => {
+                    let overlap = a
+                        .iter()
+                        .zip(b)
+                        .filter(|(x, y)| x.is_some() && y.is_some())
+                        .count();
+                    overlap > 0
+                        && a.iter()
+                            .zip(b)
+                            .all(|(a, b)| a.is_none() || b.is_none() || a == b)
+                }
+                (StyleEvidence::Complete(a), StyleEvidence::Complete(b)) => a == b,
+                _ => false,
+            };
+            compatible.then_some(i)
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        candidates.len() <= 1,
+        "同一源字色可对应多个不相容渐变，需人工复核"
+    );
+    if let Some(&i) = candidates.first() {
+        if let (StyleEvidence::Rows(old), StyleEvidence::Rows(new)) = (&mut styles[i], &new) {
+            for (a, b) in old.iter_mut().zip(new) {
+                if a.is_none() {
+                    *a = *b
+                }
+            }
+        }
+        Ok(i)
+    } else {
+        let i = styles.len();
+        styles.push(new);
+        Ok(i)
+    }
+}
+fn finish_style(s: StyleEvidence) -> Result<InkStyle> {
+    match s {
+        StyleEvidence::Complete(v) => Ok(v),
+        StyleEvidence::Rows(v) => {
+            let c = (0..v.len())
+                .map(|i| {
+                    v[i].or_else(|| {
+                        (0..v.len())
+                            .filter(|&j| v[j].is_some())
+                            .min_by_key(|&j| i.abs_diff(j))
+                            .and_then(|j| v[j])
+                    })
+                })
+                .collect::<Option<Vec<_>>>()
+                .context("整列没有源色观测")?;
+            Ok(InkStyle::Rows(c))
+        }
+    }
+}
 fn same_style(a: &InkStyle, b: &InkStyle) -> bool {
     a == b
 }
@@ -201,7 +293,7 @@ fn style_for_glyph(
     glyph: &Letter,
     colors: &HashMap<(usize, usize), PixelColor>,
     tables: &SystemTables,
-) -> Result<InkStyle> {
+) -> Result<StyleEvidence> {
     let mut samples = vec![];
     let top = p.line.top.checked_add(glyph.dy).context("字形纵向坐标")?;
     ensure!(top == glyph.hit.top, "选择后的字形位置与原证不符");
@@ -222,18 +314,12 @@ fn style_for_glyph(
             samples.push((rx, ry, *color))
         }
     }
-    measured_style(&samples, p.line.size, tables)
+    style_evidence(&samples, p.line.size, tables)
 }
 
 fn semantic_style_text(lines: &[LineRecord], styles: &[InkStyle]) -> String {
-    if styles.len() <= 1 {
-        return lines
-            .iter()
-            .map(|l| l.text.replace('\\', "\\\\"))
-            .collect::<Vec<_>>()
-            .join("\n");
-    }
     let mut active = 0;
+    let mut art = 0;
     let mut out = vec![];
     for l in lines {
         let mut row = String::new();
@@ -243,20 +329,24 @@ fn semantic_style_text(lines: &[LineRecord], styles: &[InkStyle]) -> String {
                 .iter()
                 .find(|r| r.start <= i && i < r.end)
                 .map_or(active, |r| r.style);
-            if next != active {
+            if styles.len() > 1 && next != active {
                 row.push_str(&format!("\\C[{next}]"));
                 active = next;
+            }
+            if c == '￼' {
+                art += 1;
+                row.push_str(&format!("⟦{art}⟧"));
+                continue;
             }
             if c == '\\' {
                 row.push('\\')
             }
             row.push(c)
         }
-        out.push(row);
+        out.push(row)
     }
     out.join("\n")
 }
-
 /// Turn confirmed proposals into a new exchange record. A readable fragment
 /// without independently validated paper is never promoted to a field.
 pub(crate) fn certify_with_peers(
@@ -265,7 +355,7 @@ pub(crate) fn certify_with_peers(
     image: &ScanImage,
     p: FieldProposal,
     tables: &SystemTables,
-    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<paper::VerifiedPeer>>,
 ) -> Result<VerifiedField> {
     ensure!(
         p.status == FieldStatus::Confirmed
@@ -275,9 +365,10 @@ pub(crate) fn certify_with_peers(
         "未完整确认的文字字段"
     );
     let mut lines = vec![];
-    let mut styles: Vec<InkStyle> = vec![];
+    let mut style_evidence: Vec<StyleEvidence> = vec![];
+    let mut inline_art: Vec<InlineArt> = vec![];
     let mut occupied = HashSet::new();
-    for line in &p.lines {
+    for (line_index, line) in p.lines.iter().enumerate() {
         paper::validate_line(image, line)?;
         let text = line.line.confirmed_text().context("未确认字符")?;
         ensure!(!text.contains('\u{fffd}'), "未确定读法");
@@ -287,22 +378,57 @@ pub(crate) fn certify_with_peers(
             .find(|x| x.kind == LayerKind::Primary)
             .context("缺少主墨")?;
         let colors = layer_colors(primary);
+        let art_colors = line
+            .layers
+            .iter()
+            .find(|x| x.kind == LayerKind::InlineArt)
+            .map(layer_colors)
+            .unwrap_or_default();
         let mut runs: Vec<StyleRun> = vec![];
         let mut advances = vec![];
         for (i, letter) in line.line.letters.iter().enumerate() {
             let v = letter.variant.as_ref().context("未识别字形")?;
             advances.push(v.advance);
+            if v.ch == '￼' {
+                let mut points = vec![];
+                for (dx, &bits) in letter.hit.shape.columns.iter().enumerate() {
+                    for dy in 0..letter.hit.shape.height {
+                        if bits & (1 << dy) == 0 {
+                            continue;
+                        }
+                        let x = letter.hit.left + dx;
+                        let y = letter.hit.top + i32::from(dy);
+                        ensure!(y >= 0, "原图案越界");
+                        let c = *art_colors
+                            .get(&(x, y as usize))
+                            .context("内嵌图案像素与原层不符")?;
+                        points.push(([dx, dy as usize], c));
+                    }
+                }
+                ensure!(
+                    !points.is_empty() && v.advance > 0,
+                    "原图案格为空或宽度无效"
+                );
+                inline_art.push(InlineArt {
+                    number: inline_art.len() + 1,
+                    row: line_index,
+                    source_x: letter.hit.left,
+                    source_y: letter.hit.top,
+                    offset: [
+                        letter.hit.left as i32 - letter.origin(),
+                        letter.hit.top - line.line.top,
+                    ],
+                    width: v.advance as usize,
+                    height: letter.hit.shape.height as usize,
+                    pixels: points,
+                });
+                continue;
+            }
             if letter.hit.shape.area == 0 || v.ch.is_whitespace() {
                 continue;
             }
             let style = style_for_glyph(line, letter, &colors, tables)?;
-            let k = styles
-                .iter()
-                .position(|x| same_style(x, &style))
-                .unwrap_or_else(|| {
-                    styles.push(style);
-                    styles.len() - 1
-                });
+            let k = merge_style(&mut style_evidence, style)?;
             if let Some(old) = runs.last_mut().filter(|old| old.style == k && old.end <= i) {
                 old.end = i + 1
             } else {
@@ -327,6 +453,7 @@ pub(crate) fn certify_with_peers(
             text,
             ink: line.ink.clone(),
             paper: line.paper.clone().context("纸面缺失")?,
+            capacity: paper::capacity_proof(image, line, tables, &source.fingerprint, &p.protected),
             layers: line.layers.clone(),
             advances,
             styles: runs,
@@ -351,6 +478,10 @@ pub(crate) fn certify_with_peers(
     } else {
         Alignment::Left
     };
+    let styles = style_evidence
+        .into_iter()
+        .map(finish_style)
+        .collect::<Result<Vec<_>>>()?;
     let text = semantic_style_text(&lines, &styles);
     let record = FieldRecord {
         source: source.clone(),
@@ -361,7 +492,7 @@ pub(crate) fn certify_with_peers(
         text,
         lines,
         styles,
-        inline_art: vec![],
+        inline_art,
         protected: p.protected,
         alignment,
     };
@@ -394,7 +525,7 @@ fn validate_line_record(
     l: &LineRecord,
     tables: &SystemTables,
     source: &SourceIdentity,
-    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<paper::VerifiedPeer>>,
 ) -> Result<()> {
     ensure!(
         l.rect.within(image.width, image.height)
@@ -441,7 +572,7 @@ fn validate_line_record(
                 "颜色层不完整/重复"
             );
             paint.bits[k] = 1;
-            if layer.kind == LayerKind::Primary {
+            if matches!(layer.kind, LayerKind::Primary | LayerKind::InlineArt) {
                 ensure!(l.ink.bits[k] == 1, "主墨掩模被修改");
                 primary += 1
             }
@@ -472,13 +603,49 @@ fn validate_line_record(
         ensure!(l.paper.shared.is_empty(), "非共享证明含共享来源");
         paper::revalidate_paper(image, &paint, &l.paper, tables, &source.fingerprint)?;
     }
+    if let Some(cap) = &l.capacity {
+        ensure!(
+            cap.rect.within(image.width, image.height)
+                && cap.rect.contains_rect(l.rect)
+                && cap.pixels.len() == cap.rect.area().context("扩域过大")?
+                && cap.exposed.rect == cap.rect
+                && cap.exposed.bits.len() == cap.pixels.len()
+                && cap.shared.is_empty(),
+            "扩域证明不完整"
+        );
+        let expanded = PixelMask::new(
+            cap.rect,
+            coords(cap.rect)
+                .map(|(x, y)| u8::from(paint.get(x, y)))
+                .collect(),
+        )?;
+        for (x, y) in coords(cap.rect) {
+            let k = pos(cap.rect, x, y);
+            ensure!(
+                cap.exposed.bits[k] == 1 - expanded.bits[k] && exact_color(image, cap.pixels[k]),
+                "扩域掩模或颜色无效"
+            );
+            if l.rect.contains(x, y) {
+                ensure!(
+                    cap.pixels[k] == l.paper.pixels[pos(l.rect, x, y)],
+                    "扩域篡改原纸色"
+                )
+            } else {
+                ensure!(
+                    image.pixel(x, y) == Some(cap.pixels[k]),
+                    "扩域触及没有证据的源像素"
+                )
+            }
+        }
+        paper::revalidate_paper(image, &expanded, cap, tables, &source.fingerprint)?;
+    }
     Ok(())
 }
 fn verify_record_with_peers(
     image: &ScanImage,
     r: &FieldRecord,
     tables: &SystemTables,
-    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<paper::VerifiedPeer>>,
 ) -> Result<()> {
     ensure!(
         r.transform == image.transform
@@ -509,6 +676,53 @@ fn verify_record_with_peers(
             }
         }
     }
+    let markers = r
+        .lines
+        .iter()
+        .map(|l| l.text.matches('￼').count())
+        .sum::<usize>();
+    ensure!(markers == r.inline_art.len(), "图案占位符数量不符");
+    let mut art_points = HashSet::new();
+    for (i, art) in r.inline_art.iter().enumerate() {
+        ensure!(
+            art.number == i + 1
+                && art.row < r.lines.len()
+                && art.width > 0
+                && art.height > 0
+                && !art.pixels.is_empty(),
+            "图案证明无效"
+        );
+        let line = &r.lines[art.row];
+        let source_art = line
+            .layers
+            .iter()
+            .find(|l| l.kind == LayerKind::InlineArt)
+            .context("缺少原图案层")?;
+        let colors = layer_colors(source_art);
+        for (p, c) in &art.pixels {
+            ensure!(p[0] < art.width && p[1] < art.height, "图案点超出原格");
+            let x = art.source_x.checked_add(p[0]).context("图案横坐标")?;
+            let y = art
+                .source_y
+                .checked_add(i32::try_from(p[1])?)
+                .context("图案纵坐标")?;
+            ensure!(
+                y >= 0
+                    && line.rect.contains(x, y as usize)
+                    && colors.get(&(x, y as usize)) == Some(c)
+                    && art_points.insert((x, y as usize)),
+                "源图案颜色、原位或遮罩不符"
+            );
+        }
+    }
+    let count = r
+        .lines
+        .iter()
+        .flat_map(|l| &l.layers)
+        .filter(|l| l.kind == LayerKind::InlineArt)
+        .map(|l| l.mask.count())
+        .sum::<usize>();
+    ensure!(count == art_points.len(), "图案层有未证像素");
     for style in &r.styles {
         match style {
             InkStyle::Rows(v) => ensure!(
@@ -706,6 +920,13 @@ fn role_blocks(roles: &[RoleEvidence], x: usize, y: usize) -> bool {
     })
 }
 fn shape_cast(layer: &LayerProof, ink: &PixelMask) -> Result<Vec<(i32, i32)>> {
+    shape_cast_excluding(layer, ink, None)
+}
+fn shape_cast_excluding(
+    layer: &LayerProof,
+    ink: &PixelMask,
+    art: Option<&PixelMask>,
+) -> Result<Vec<(i32, i32)>> {
     let mut expected = HashSet::new();
     let actual: HashSet<_> = coords(layer.mask.rect)
         .filter(|&(x, y)| layer.mask.get(x, y))
@@ -735,7 +956,7 @@ fn shape_cast(layer: &LayerProof, ink: &PixelMask) -> Result<Vec<(i32, i32)>> {
                     continue;
                 }
                 let (a, b) = (a as usize, b as usize);
-                if ink.rect.contains(a, b) && !ink.get(a, b) {
+                if ink.rect.contains(a, b) && !ink.get(a, b) && art.is_none_or(|m| !m.get(a, b)) {
                     expected.insert((a, b));
                 }
             }
@@ -749,7 +970,13 @@ fn shape_cast(layer: &LayerProof, ink: &PixelMask) -> Result<Vec<(i32, i32)>> {
 
 /// Produce edits already bounded to original source coordinates; callers may
 /// merge only disjoint plans. There is no mutable canvas to roll back on failure.
-pub(crate) fn paint_with_peers(
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PaintOptions {
+    pub fit: bool,
+    pub bounds: Option<Rect>,
+    pub alignment: Option<Alignment>,
+}
+pub(crate) fn paint_with_options(
     image: &ScanImage,
     r: &FieldRecord,
     text: &str,
@@ -757,7 +984,8 @@ pub(crate) fn paint_with_peers(
     tables: &SystemTables,
     external: &[RoleEvidence],
     clear: bool,
-    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<paper::VerifiedPeer>>,
+    options: PaintOptions,
 ) -> Result<Vec<PixelEdit>> {
     verify_record_with_peers(image, r, tables, resolver)?;
     let mut paper_map = HashMap::new();
@@ -778,7 +1006,74 @@ pub(crate) fn paint_with_peers(
         }
     }
     if !clear {
-        let parsed = styled(text, r.styles.len())?;
+        let mut source_bounds: Vec<_> = r.lines.iter().map(|l| l.rect).collect();
+        let use_capacity = options.fit || options.bounds.is_some();
+        if use_capacity {
+            for (i, l) in r.lines.iter().enumerate() {
+                if let Some(cap) = &l.capacity {
+                    for (x, y) in coords(cap.rect) {
+                        let c = cap.pixels[pos(cap.rect, x, y)];
+                        if let Some(old) = paper_map.get(&(x, y)) {
+                            ensure!(*old == c, "扩域与另一行原纸冲突");
+                        } else if !role_blocks(&r.protected, x, y) && !role_blocks(external, x, y) {
+                            paper_map.insert((x, y), c);
+                        }
+                    }
+                    source_bounds[i] = cap.rect;
+                }
+            }
+        }
+        let mut y_offset = 0i32;
+        if let Some(request) = options.bounds {
+            ensure!(
+                request.within(image.width, image.height),
+                "手动放置超出原图"
+            );
+            y_offset = i32::try_from(request.top)? - i32::try_from(r.rect.top)?;
+            for (i, b) in source_bounds.iter_mut().enumerate() {
+                let y0 = r.lines[i].rect.top as i32 + y_offset;
+                let y1 = r.lines[i].rect.bottom as i32 + y_offset;
+                ensure!(y0 >= 0 && y1 > y0, "手动纵向定位无效");
+                let clipped = b
+                    .intersect(Rect::new(
+                        request.left,
+                        y0 as usize,
+                        request.right,
+                        y1 as usize,
+                    ))
+                    .context("手动布局不在已验证纸面")?;
+                ensure!(
+                    clipped.top == y0 as usize
+                        && clipped.bottom == y1 as usize
+                        && clipped.left == request.left
+                        && clipped.right == request.right,
+                    "手动框跨出独立证据"
+                );
+                *b = clipped;
+            }
+        }
+        ensure!(
+            !text.chars().any(|c| matches!(c as u32, 0xe000..=0xe0ff)),
+            "图案内部标记无效"
+        );
+        let mut input = text.to_owned();
+        for a in &r.inline_art {
+            ensure!(a.number <= 256, "图案数量超出安全上限");
+            let token = format!("⟦{}⟧", a.number);
+            ensure!(
+                input.matches(&token).count() == 1,
+                "每个源图案应保留恰好一个占位符"
+            );
+            input = input.replace(
+                &token,
+                &char::from_u32(0xe000 + a.number as u32 - 1)
+                    .context("图案编号")?
+                    .to_string(),
+            );
+        }
+        ensure!(!input.contains(['⟦', '⟧']), "未知或重复图案占位符");
+        let parsed = styled(&input, r.styles.len())?;
+
         let size = r.lines[0].size;
         ensure!(
             r.lines.iter().all(|l| l.size == size),
@@ -789,7 +1084,24 @@ pub(crate) fn paint_with_peers(
         for row in parsed {
             let mut units = vec![];
             for u in row {
-                let g = glyphs.measure(size, u.ch)?;
+                let g = if (0xe000..=0xe0ff).contains(&(u.ch as u32)) {
+                    let art = r
+                        .inline_art
+                        .get((u.ch as u32 - 0xe000) as usize)
+                        .context("图案编号不存在")?;
+                    TargetGlyph {
+                        advance: art.width as i32,
+                        dots: art
+                            .pixels
+                            .iter()
+                            .map(|(p, _)| {
+                                (p[0] as i32 + art.offset[0], p[1] as i32 + art.offset[1])
+                            })
+                            .collect(),
+                    }
+                } else {
+                    glyphs.measure(size, u.ch)?
+                };
                 ensure!(g.advance > 0 && g.advance <= 64, "目标字体字宽无效");
                 units.push(Unit {
                     style: u.style,
@@ -800,7 +1112,7 @@ pub(crate) fn paint_with_peers(
             all.extend(units.iter().cloned());
             explicit.push(units);
         }
-        let limits = r.lines.iter().map(|l| l.rect.width()).collect::<Vec<_>>();
+        let limits = source_bounds.iter().map(|b| b.width()).collect::<Vec<_>>();
         let preferred = explicit
             .iter()
             .scan(0, |s, l| {
@@ -808,11 +1120,15 @@ pub(crate) fn paint_with_peers(
                 Some(*s)
             })
             .collect::<Vec<_>>();
-        let rows = if explicit.len() <= r.lines.len()
+        let rows = if r.kind == FieldKind::Vertical {
+            ensure!(all.len() <= r.lines.len(), "竖排译文超出已验证格数");
+            all.into_iter().map(|u| vec![u]).collect()
+        } else if explicit.len() <= r.lines.len()
             && explicit.iter().zip(&limits).all(|(row, &w)| {
                 let (l, r) = row_span(row);
                 r - l <= w as i32
-            }) {
+            })
+        {
             explicit
         } else if matches!(r.kind, FieldKind::Paragraph | FieldKind::Horizontal) {
             wrap(&all, &limits, &preferred).context("译文按原测量范围不能排入段落")?
@@ -825,34 +1141,65 @@ pub(crate) fn paint_with_peers(
         let used: BTreeSet<_> = rows
             .iter()
             .flatten()
-            .filter(|u| !u.ch.is_whitespace())
+            .filter(|u| !u.ch.is_whitespace() && !(0xe000..=0xe0ff).contains(&(u.ch as u32)))
             .map(|u| u.style)
             .collect();
         ensure!(
             r.styles.len() <= 1 || used.len() == r.styles.len(),
             "译文须保留全部源颜色段"
         );
-        ensure!(r.inline_art.is_empty(), "内嵌图案必须通过专用占位符布局");
+        let mut art_target = HashMap::<(usize, usize), PixelColor>::new();
         let mut primary = HashMap::new();
         let mut secondary: HashMap<(usize, usize), PixelColor> = HashMap::new();
-        for (line, units) in r.lines.iter().zip(rows) {
+        for ((line, units), cap) in r.lines.iter().zip(rows).zip(source_bounds) {
             let (l, h) = row_span(&units);
             let width = h - l;
-            let left = line.rect.left as i32;
-            let mut pen = match r.alignment {
-                Alignment::Left => line.origin.max(left - l),
-                Alignment::Center => left + (line.rect.width() as i32 - width) / 2 - l,
-                Alignment::Right => line.rect.right as i32 - h,
+            let chosen = if options.bounds.is_some() || width > line.rect.width() as i32 {
+                cap
+            } else {
+                line.rect
+            };
+            let left = chosen.left as i32;
+            let base_origin = if options.bounds.is_some() {
+                left
+            } else {
+                line.origin
+            };
+            let baseline = line.baseline + y_offset;
+            let mut pen = match options.alignment.unwrap_or(r.alignment) {
+                Alignment::Left => base_origin.max(left - l).min(chosen.right as i32 - h),
+                Alignment::Center => left + (chosen.width() as i32 - width) / 2 - l,
+                Alignment::Right => chosen.right as i32 - h,
             };
             let mut row_ink = HashMap::new();
             for u in units {
+                if (0xe000..=0xe0ff).contains(&(u.ch as u32)) {
+                    let art = &r.inline_art[(u.ch as u32 - 0xe000) as usize];
+                    for (p, c) in &art.pixels {
+                        let x = pen + art.offset[0] + p[0] as i32;
+                        let y = baseline + art.offset[1] + p[1] as i32;
+                        ensure!(x >= 0 && y >= 0, "译文图案越界");
+                        let p = (x as usize, y as usize);
+                        ensure!(
+                            cap.contains(p.0, p.1)
+                                && paper_map.contains_key(&p)
+                                && art_target.insert(p, *c).is_none(),
+                            "译文图案超出独立底图或重叠"
+                        );
+                    }
+                    pen += u.glyph.advance;
+                    continue;
+                }
                 for &(dx, dy) in &u.glyph.dots {
                     let color = style_color(&r.styles[u.style], dx, dy)?;
                     for bold in 0..=i32::from(line.bold) {
-                        let (x, y) = (pen + dx + bold, line.baseline + dy);
+                        let (x, y) = (pen + dx + bold, baseline + dy);
                         ensure!(x >= 0 && y >= 0, "目标字形偏移越界");
                         let pt = (x as usize, y as usize);
-                        ensure!(paper_map.contains_key(&pt), "目标笔画超出独立证明纸面");
+                        ensure!(
+                            cap.contains(pt.0, pt.1) && paper_map.contains_key(&pt),
+                            "目标笔画超出独立证明纸面"
+                        );
                         if let Some(old) = row_ink.insert(pt, color) {
                             ensure!(old == color, "重叠目标笔画颜色冲突")
                         }
@@ -860,13 +1207,26 @@ pub(crate) fn paint_with_peers(
                 }
                 pen += u.glyph.advance;
             }
-            let mut base_mask = line.ink.clone();
+            let mut base_mask = line
+                .layers
+                .iter()
+                .find(|l| l.kind == LayerKind::Primary)
+                .context("缺少主墨层")?
+                .mask
+                .clone();
             for layer in line
                 .layers
                 .iter()
                 .filter(|x| matches!(x.kind, LayerKind::Shadow | LayerKind::Outline))
             {
-                let offsets = shape_cast(layer, &base_mask)?;
+                let offsets = shape_cast(layer, &base_mask).or_else(|_| {
+                    let art = line
+                        .layers
+                        .iter()
+                        .find(|l| l.kind == LayerKind::InlineArt)
+                        .map(|l| &l.mask);
+                    shape_cast_excluding(layer, &base_mask, art)
+                })?;
                 let color = *layer.colors.first().context("空影层")?;
                 ensure!(
                     layer.colors.iter().all(|&p| p == color),
@@ -889,7 +1249,10 @@ pub(crate) fn paint_with_peers(
                         if row_ink.contains_key(&p) {
                             continue;
                         }
-                        ensure!(paper_map.contains_key(&p), "译文投影超出独立证明纸面");
+                        ensure!(
+                            cap.contains(p.0, p.1) && paper_map.contains_key(&p),
+                            "译文投影超出独立证明纸面"
+                        );
                         if let Some(old) = secondary.insert(p, color) {
                             ensure!(old == color, "目标图层冲突")
                         }
@@ -905,7 +1268,17 @@ pub(crate) fn paint_with_peers(
                 }
             }
         }
-        for (p, c) in secondary.into_iter().chain(primary.into_iter()) {
+        ensure!(
+            art_target
+                .keys()
+                .all(|p| !secondary.contains_key(p) && !primary.contains_key(p)),
+            "图案与目标墨影发生重叠"
+        );
+        for (p, c) in secondary
+            .into_iter()
+            .chain(primary.into_iter())
+            .chain(art_target.into_iter())
+        {
             let bg = paper_map.get(&p).context("写回超出证明范围")?;
             ensure!(
                 c.rgba != bg.rgba
@@ -932,6 +1305,28 @@ pub(crate) fn paint_with_peers(
     Ok(result)
 }
 
+pub(crate) fn paint_with_peers(
+    image: &ScanImage,
+    r: &FieldRecord,
+    text: &str,
+    glyphs: &mut impl TargetGlyphs,
+    tables: &SystemTables,
+    external: &[RoleEvidence],
+    clear: bool,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<paper::VerifiedPeer>>,
+) -> Result<Vec<PixelEdit>> {
+    paint_with_options(
+        image,
+        r,
+        text,
+        glyphs,
+        tables,
+        external,
+        clear,
+        resolver,
+        PaintOptions::default(),
+    )
+}
 pub(crate) fn paint(
     image: &ScanImage,
     r: &FieldRecord,

@@ -112,6 +112,13 @@ pub(crate) fn exchange_row(field: &render::VerifiedField, resource: &Resource) -
         .transform
         .original_rect(p.rect)
         .context("字段原坐标无效")?;
+    let limit = p
+        .lines
+        .iter()
+        .map(|l| l.capacity.as_ref().map_or(l.rect, |p| p.rect))
+        .reduce(Rect::union)
+        .and_then(|b| p.transform.original_rect(b))
+        .unwrap_or(r);
     let align = match p.alignment {
         render::Alignment::Left => "left",
         render::Alignment::Center => "center",
@@ -123,7 +130,7 @@ pub(crate) fn exchange_row(field: &render::VerifiedField, resource: &Resource) -
         "file":resource.name,"resource_aliases":resource.aliases,
         "text":p.text,"x":r.left,"y":r.top,"width":r.width(),"height":r.height(),"scale":1,
         "kind":human_kind(p.kind),"font_size":p.lines[0].size,
-        "limits":r.xyxy(),"placement":{"align":align,"bounds":r.xyxy()},
+        "limits":limit.xyxy(),"placement":{"align":align,"bounds":r.xyxy()},
         "advances":p.lines.iter().map(|l|&l.advances).collect::<Vec<_>>(),
         "evidence":p,
     });
@@ -146,7 +153,7 @@ fn scan_source_in_context(
     tables: &SystemTables,
     banks: &RuntimeBanks,
     shared: Option<&BTreeMap<paper::SharedKey, Vec<paper::SharedBand>>>,
-    resolver: Option<&dyn Fn(&PeerWitness) -> Result<ScanImage>>,
+    resolver: Option<&dyn Fn(&PeerWitness) -> Result<paper::VerifiedPeer>>,
 ) -> Result<AssetResult> {
     ensure!(
         source.identity(&resource.name) == plan.identity,
@@ -154,7 +161,17 @@ fn scan_source_in_context(
     );
     let mut out = AssetResult::default();
     if plan.frames.is_empty() {
-        out.candidates.push(json!({"source":plan.identity.fingerprint,"file":resource.name,"status":FieldStatus::Protected,"roles":plan.roles}));
+        let status = if plan.roles.iter().any(|r| {
+            matches!(
+                r.kind,
+                RoleKind::UnsupportedFrame | RoleKind::AmbiguousResource | RoleKind::Unknown
+            )
+        }) {
+            FieldStatus::Pending
+        } else {
+            FieldStatus::Protected
+        };
+        out.candidates.push(json!({"source":plan.identity.fingerprint,"file":resource.name,"status":status,"roles":plan.roles}));
         return Ok(out);
     }
     let verified = source.verified()?;
@@ -167,12 +184,18 @@ fn scan_source_in_context(
         // geometry; source roles remain absolute until mapped to this frame.
         let cells: Vec<_> = lines
             .iter()
+            .filter(|l| {
+                image.transform.scale == 1
+                    && l.confirmed_text()
+                        .is_some_and(|t| t.split_whitespace().all(|w| w.chars().count() == 1))
+            })
             .filter_map(|l| {
                 l.rect().and_then(|r| {
                     let r = physical_rect(&image, r).ok()?;
                     let cells = l
                         .letters
                         .iter()
+                        .filter(|g| g.ch().is_some_and(|c| !c.is_whitespace()))
                         .filter_map(|g| {
                             physical_rect(&image, g.hit.rect().intersect(image.bounds())?).ok()
                         })
@@ -277,15 +300,14 @@ pub(crate) fn scan_batch(
         results.push(result);
     }
     groups.retain(|_, v| paper::combine_shared_bands(v).is_some());
-    let resolver = |w: &PeerWitness| -> Result<ScanImage> {
+    let resolver = |w: &PeerWitness| -> Result<paper::VerifiedPeer> {
         let (_, source, _) = inputs
             .iter()
             .find(|(r, s, _)| s.identity(&r.name) == w.source)
             .context("共享原图未在当前输入集")?;
         let view = source.view(w.frame.rect, w.transform.scale == 2)?;
         ensure!(view.transform == w.transform, "共享原图转换不同");
-        validate_peer_observation(&view, w, glyphs)?;
-        Ok(view)
+        paper::VerifiedPeer::from_natural(view, w, glyphs)
     };
     let affected: std::collections::HashSet<_> = groups
         .values()
@@ -478,7 +500,7 @@ pub(crate) fn prepare(
             .map(|b| b.source.relative_path.as_str())
             .collect();
         out.status(&format!("核对独立共享底图… {}", affected.len()));
-        let resolver = |w: &PeerWitness| -> Result<ScanImage> {
+        let resolver = |w: &PeerWitness| -> Result<paper::VerifiedPeer> {
             let r = catalog
                 .files
                 .iter()
@@ -488,8 +510,7 @@ pub(crate) fn prepare(
             ensure!(source.identity(&r.name) == w.source, "共享原图身份改变");
             let view = source.view(w.frame.rect, w.transform.scale == 2)?;
             ensure!(view.transform == w.transform, "共享原图分帧或缩放改变");
-            validate_peer_observation(&view, w, &glyphs)?;
-            Ok(view)
+            paper::VerifiedPeer::from_natural(view, w, &glyphs)
         };
         for r in catalog
             .files

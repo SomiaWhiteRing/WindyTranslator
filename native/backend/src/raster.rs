@@ -273,14 +273,37 @@ impl Raster {
         }
         let view = source.view(record.frame.rect, record.transform.scale == 2)?;
         ensure!(view.transform == record.transform, "原始分帧/缩放证据失效");
-        let _ = fit;
-        if place.is_object() && place.get("bounds").is_some() {
+        let placement = if place.is_object() && place.get("bounds").is_some() {
             let after = rect(region, place);
-            ensure!(
-                after == frame_rect.xyxy().map(|v| v as i32),
-                "拖动区域需要新纸面授权；不能写入未证明背景"
-            );
-        }
+            if after == frame_rect.xyxy().map(|v| v as i32) {
+                None
+            } else {
+                let [l, t, r, b] = after;
+                ensure!(l >= 0 && t >= 0 && l < r && t < b, "无效手动区域");
+                let tr = record.transform;
+                let raw = Rect::new(l as usize, t as usize, r as usize, b as usize);
+                ensure!(record.frame.rect.contains_rect(raw), "手动放置跨越原帧");
+                let deltas = [
+                    raw.left - tr.origin_x,
+                    raw.top - tr.origin_y,
+                    raw.right - tr.origin_x,
+                    raw.bottom - tr.origin_y,
+                ];
+                ensure!(
+                    deltas.iter().all(|&d| d % tr.scale == 0),
+                    "手动框不符合原像素缩放"
+                );
+                Some(Rect::from(deltas.map(|d| d / tr.scale)))
+            }
+        } else {
+            None
+        };
+        let align = match place["align"].as_str() {
+            Some("left") => Some(render::Alignment::Left),
+            Some("right") => Some(render::Alignment::Right),
+            Some("center") => Some(render::Alignment::Center),
+            _ => None,
+        };
         let mut guards = vec![];
         for area in protected {
             let [l, t, r, b] = *area;
@@ -358,7 +381,7 @@ impl Raster {
             None
         };
         let originals = glyphs.pictures.join("original");
-        let peer = |w: &PeerWitness| -> Result<ScanImage> {
+        let peer = |w: &PeerWitness| -> Result<crate::picture_migration::paper::VerifiedPeer> {
             let original = child(&originals, &w.source.relative_path)?;
             let source = SourceRaster::read(&original)?;
             ensure!(
@@ -367,14 +390,13 @@ impl Raster {
             );
             let img = source.view(w.frame.rect, w.transform.scale == 2)?;
             ensure!(img.transform == w.transform, "共享原图坐标已改变");
-            crate::picture_migration::pipeline::validate_peer_observation(
-                &img,
+            crate::picture_migration::paper::VerifiedPeer::from_natural(
+                img,
                 w,
                 recognition.as_deref().context("共享原图字模库缺失")?,
-            )?;
-            Ok(img)
+            )
         };
-        let edits = render::paint_with_peers(
+        let edits = render::paint_with_options(
             &view,
             &record,
             text,
@@ -383,6 +405,11 @@ impl Raster {
             &guards,
             clear,
             Some(&peer),
+            render::PaintOptions {
+                fit,
+                bounds: placement,
+                alignment: align,
+            },
         )?;
         let mut combined = self.migration_edits.clone();
         for e in edits {
