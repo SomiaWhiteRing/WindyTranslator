@@ -286,14 +286,54 @@ pub fn publish(p: &Project, name: &str, regions: &Regions) -> Result<()> {
         package["assets"].as_object_mut().unwrap().remove(id);
         placements.as_object_mut().unwrap().remove(id);
     }
-    let mut blocks = String::new();
+    let frame_key = |r: &Value| format!("{}|{}", r["grid"], r["frame"]);
+    let mut frame_refs = BTreeMap::<String, BTreeSet<String>>::new();
+    for (id, row) in &old {
+        let refs = p
+            .catalog
+            .references(id)?
+            .into_iter()
+            .map(|(n, _)| n.to_owned())
+            .collect::<BTreeSet<_>>();
+        let key = frame_key(row);
+        if let Some(previous) = frame_refs.get(&key) {
+            ensure!(
+                previous == &refs,
+                "同一原帧的文字引用范围不同，必须先确认归属"
+            )
+        } else {
+            frame_refs.insert(key, refs);
+        }
+    }
+    let mut insertions = BTreeMap::<String, BTreeMap<String, String>>::new();
+    let mut manual_files = BTreeSet::new();
     for (id, r) in &added {
         package["assets"][id] = (*r).clone();
+        let key = frame_key(r);
         let text = s(&r["text"]);
-        blocks += &format!(
+        let block = format!(
             "#PictureText# {} {id}\n{text}\n##\n",
             text.matches('\n').count() + 1
         );
+        let refs = if let Some(refs) = frame_refs.get(&key).filter(|v| !v.is_empty()) {
+            refs.clone()
+        } else {
+            let file = format!(
+                "PictureText/Manual/{}.txt",
+                URL_SAFE_NO_PAD.encode(format!("{name}|{key}").as_bytes())
+            );
+            manual_files.insert(file.clone());
+            BTreeSet::from([file])
+        };
+        for file in refs {
+            files.insert(file.clone());
+            insertions
+                .entry(file)
+                .or_default()
+                .entry(key.clone())
+                .or_default()
+                .push_str(&block);
+        }
         if let Some(idx) = id.rsplit('_').next().and_then(|k| k.parse::<u64>().ok()) {
             record["next"] = (idx + 1).max(record["next"].as_u64().unwrap_or(0)).into();
         }
@@ -307,26 +347,7 @@ pub fn publish(p: &Project, name: &str, regions: &Regions) -> Result<()> {
     let mut changes = BTreeMap::new();
     let origin = p.paths.game.join("StringScripts_Origin");
     ensure!(origin.is_dir(), "缺少原始脚本");
-    if files.is_empty() {
-        files.insert(format!(
-            "PictureText/Manual/{}.txt",
-            URL_SAFE_NO_PAD.encode(name)
-        ));
-    }
     let mut owners = BTreeMap::new();
-    let mut occurrence_files: Option<BTreeSet<String>> = None;
-    for id in old.keys() {
-        let refs = p
-            .catalog
-            .references(id)?
-            .into_iter()
-            .map(|(n, _)| n.to_owned())
-            .collect::<BTreeSet<_>>();
-        if let Some(current) = &occurrence_files {
-            ensure!(current == &refs, "同一图片的文字引用范围不同，不能合并写回");
-        }
-        occurrence_files = Some(refs);
-    }
     for file in files {
         for dir in [&origin, &p.paths.scripts] {
             let path = child(dir, &file)?;
@@ -343,26 +364,36 @@ pub fn publish(p: &Project, name: &str, regions: &Regions) -> Result<()> {
                 String::new()
             };
             let mut last = 0;
-            let mut inserted = false;
-            for b in scripts::parse(text, false)? {
-                let Some(id) = b.picture else { continue };
-                if !old.contains_key(id) {
+            let mut inserted = BTreeSet::new();
+            let additions = insertions.get(&file);
+            for block in scripts::parse(text, false)? {
+                let Some(id) = block.picture else { continue };
+                let Some(previous) = old.get(id) else {
                     continue;
-                }
-                next += &text[last..b.span.start];
-                if !inserted {
-                    next += &blocks.replace('\n', nl);
-                    inserted = true;
+                };
+                next += &text[last..block.span.start];
+                let key = frame_key(previous);
+                if let Some(new) = additions.and_then(|m| m.get(&key)) {
+                    if inserted.insert(key) {
+                        next += &new.replace('\n', nl);
+                    }
                 }
                 if !retired.contains(id) {
-                    next += &text[b.span.clone()];
+                    next += &text[block.span.clone()];
                 }
-                last = b.span.end;
+                last = block.span.end;
             }
             next += &text[last..];
-            if !inserted {
-                ensure!(old.is_empty(), "原始脚本与图片引用不一致");
-                next += &blocks.replace('\n', nl);
+            if let Some(additions) = additions {
+                for (key, blocks) in additions {
+                    if !inserted.contains(key) {
+                        ensure!(
+                            manual_files.contains(&file),
+                            "原始脚本与相应图片帧引用不一致"
+                        );
+                        next += &blocks.replace('\n', nl);
+                    }
+                }
             }
             if dir == &origin {
                 let mut rows = serde_json::Map::new();
@@ -428,6 +459,35 @@ pub fn publish(p: &Project, name: &str, regions: &Regions) -> Result<()> {
         p.paths.pictures.join("decisions.json"),
         serde_json::to_vec(&decisions)?,
     );
+    let mut inventory = p.album.records.clone();
+    if let Some(candidates) = inventory[name]["candidates"].as_array_mut() {
+        for candidate in candidates {
+            if !matches!(candidate["status"].as_str(), Some("Pending" | "Unreadable")) {
+                continue;
+            }
+            let Ok(area) = serde_json::from_value::<[i32; 4]>(candidate["bounds"].clone()) else {
+                continue;
+            };
+            let resolved = regions.iter().find(|(_, row)| {
+                let b = crate::photos::bounds(row);
+                row["source"] == candidate["source"]
+                    && b[0] <= area[0]
+                    && b[1] <= area[1]
+                    && b[2] >= area[2]
+                    && b[3] >= area[3]
+            });
+            if let Some((id, _)) = resolved {
+                candidate["resolved_by"] = id.clone().into();
+            } else if let Some(obj) = candidate.as_object_mut() {
+                obj.remove("resolved_by");
+            }
+        }
+    }
+    changes.insert(
+        p.paths.pictures.join("inventory.json"),
+        serde_json::to_vec(&inventory)?,
+    );
+
     changes.insert(p.paths.source.clone(), serde_json::to_vec_pretty(&source)?);
     if p.paths.output.exists() {
         changes.insert(p.paths.output.clone(), serde_json::to_vec_pretty(&results)?);

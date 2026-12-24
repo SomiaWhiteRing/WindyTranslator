@@ -647,4 +647,112 @@ mod d_pipeline_source_fixture {
         );
         assert_eq!(fs::read(game.join("Picture/sheet.png")).unwrap(), png);
     }
+    #[test]
+    fn manual_publication_preserves_distinct_frame_owners_and_resolves_only_its_pending_area() {
+        use crate::{
+            storage::{Engine, Paths},
+            Events,
+        };
+        use std::sync::{atomic::AtomicBool, mpsc, Arc};
+        let root = tempfile::tempdir().unwrap();
+        let game = root.path().join("game");
+        let work = root.path().join("work");
+        fs::create_dir_all(game.join("Picture")).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let paths = Paths {
+            game: game.clone(),
+            work: work.clone(),
+            key: "fixture".into(),
+            engine: Engine::Rm,
+            scripts: game.join("StringScripts"),
+            pictures: work.join("PictureText"),
+            source: work.join("source.json"),
+            output: work.join("output.json"),
+        };
+        let modules = root.path().join("Modules");
+        fs::create_dir_all(modules.join("PictureFonts")).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../modules/PictureFonts/misaki-gothic.zip"),
+            modules.join("PictureFonts/misaki-gothic.zip"),
+        )
+        .unwrap();
+        let (w, h) = (144usize, 32usize);
+        let mut raw = vec![0; w * h];
+        paint(&mut raw, w, h, 8, 10, "通常攻撃");
+        paint(&mut raw, w, h, 80, 10, "項目選択");
+        fs::write(
+            game.join("Picture/two.png"),
+            png_indexed(w, h, &raw, png::BitDepth::Four),
+        )
+        .unwrap();
+        let index = game.join("frames.json");
+        fs::write(
+            &index,
+            serde_json::to_vec(&json!({"two":[{"Item1":2,"Item2":1,"Item3":0}]})).unwrap(),
+        )
+        .unwrap();
+        let (queue, _rx) = mpsc::channel();
+        let events = Events {
+            queue,
+            send: Box::new(|_, _| {}),
+            epoch: 0,
+            stop: Arc::new(AtomicBool::new(false)),
+            logfile: None,
+        };
+        let package = paths.scripts.join("PictureText");
+        fs::create_dir_all(&package).unwrap();
+        let mut inventory =
+            pipeline::prepare(&paths, &modules, &package, &index, "932", &events).unwrap();
+        let layout: Value =
+            serde_json::from_slice(&fs::read(package.join("layout.json")).unwrap()).unwrap();
+        let rows = layout["assets"].as_object().unwrap();
+        assert_eq!(rows.len(), 2);
+        let frame1 = rows.iter().find(|(_, r)| r["frame"] == 1).unwrap();
+        let frame2 = rows.iter().find(|(_, r)| r["frame"] == 2).unwrap();
+        let rect = crate::photos::bounds(frame1.1);
+        inventory["two.png"]["candidates"] =
+            json!([{"source":frame1.1["source"],"status":"Pending","bounds":rect}]);
+        crate::storage::save(&paths.pictures.join("inventory.json"), &inventory).unwrap();
+        let origin = game.join("StringScripts_Origin");
+        fs::create_dir_all(origin.join("PictureText")).unwrap();
+        fs::copy(
+            package.join("layout.json"),
+            origin.join("PictureText/layout.json"),
+        )
+        .unwrap();
+        for (file, (id, row)) in [("first.txt", frame1), ("second.txt", frame2)] {
+            let text = format!(
+                "#PictureText# 1 {id}
+{}
+##
+",
+                row["text"].as_str().unwrap()
+            );
+            fs::write(paths.scripts.join(file), &text).unwrap();
+            fs::write(origin.join(file), &text).unwrap();
+        }
+        crate::storage::save(&paths.settings(),&json!({"game_paths":{"fixture":{"source_encoding":"932","picture_text_scan_schema":pipeline::SCHEMA}}})).unwrap();
+        assert_eq!(crate::scripts::create(&paths).unwrap(), 2);
+        let p = crate::project::Project::open(&paths).unwrap();
+        let mut regions = crate::correction::original(&p, "two.png");
+        let old = frame1.0.clone();
+        let old_row = regions.remove(&old).unwrap();
+        let new_id = format!("{old}_manual");
+        regions.insert(new_id.clone(), old_row);
+        crate::correction::publish(&p, "two.png", &regions).unwrap();
+        let first = fs::read_to_string(paths.scripts.join("first.txt")).unwrap();
+        let second = fs::read_to_string(paths.scripts.join("second.txt")).unwrap();
+        assert!(first.contains(&new_id));
+        assert!(!second.contains(&new_id));
+        assert!(second.contains(frame2.0));
+        let updated: Value =
+            serde_json::from_slice(&fs::read(paths.pictures.join("inventory.json")).unwrap())
+                .unwrap();
+        assert_eq!(updated["two.png"]["candidates"][0]["resolved_by"], new_id);
+        assert_eq!(
+            fs::read(game.join("Picture/two.png")).unwrap(),
+            fs::read(paths.pictures.join("original/two.png")).unwrap()
+        );
+    }
 }

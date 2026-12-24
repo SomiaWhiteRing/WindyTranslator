@@ -305,6 +305,11 @@ pub(crate) fn catalog_rows(
 pub fn create(paths: &Paths) -> Result<usize> {
     let _lock = paths.lock()?;
     let layout = object(&paths.scripts.join("PictureText/layout.json"))?;
+    ensure!(
+        layout["assets"].as_object().is_none_or(|m| m.is_empty())
+            || layout["schema"] == crate::picture_migration::pipeline::SCHEMA,
+        "旧图片布局已弃用，请重新从原图导出后再建立翻译目录"
+    );
     let mut owners = HashMap::<String, (String, String)>::new();
     let mut docs = json!({});
     let mut total = 0;

@@ -284,6 +284,8 @@ pub enum VariantKind {
     ManualObserved,
     /// Exact surviving two-layer imprint of a clipped first glyph.
     InitialImprint,
+    /// A same-grid single glyph independently witnessed by its fully visible donor.
+    GridObserved,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GlyphVariant {
@@ -478,6 +480,8 @@ pub enum LayerKind {
     Shadow,
     Outline,
     InlineArt,
+    /// Only the target grid cell's actually visible source stroke.
+    GridObserved,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerProof {
@@ -485,6 +489,25 @@ pub struct LayerProof {
     pub mask: PixelMask,
     /// Colors only at set mask points, in row-major order.
     pub colors: Vec<PixelColor>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridWitness {
+    pub donor: Rect,
+    pub target: Rect,
+    pub donor_ink: PixelMask,
+    pub donor_shadow: PixelMask,
+    pub donor_paper: PixelColor,
+    pub target_paper: PixelColor,
+    pub shade: PixelColor,
+    pub donor_origin: i32,
+    pub donor_baseline: i32,
+    pub donor_columns: Vec<u16>,
+    pub donor_left: usize,
+    pub donor_top: i32,
+    pub size: u8,
+    pub ch: char,
+    pub face: u8,
+    pub cells: Vec<Rect>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvedLine {
@@ -495,6 +518,7 @@ pub struct ProvedLine {
     pub layers: Vec<LayerProof>,
     pub protected: Vec<RoleEvidence>,
     pub issue: Option<String>,
+    pub grid: Option<GridWitness>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FieldKind {

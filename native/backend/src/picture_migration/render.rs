@@ -388,10 +388,9 @@ fn style_for_glyph(
 fn source_advances(glyphs: &[GlyphRecord]) -> Result<Vec<i16>> {
     let mut steps = vec![];
     for (i, g) in glyphs.iter().enumerate() {
-        let right = g.left.checked_add(g.columns.len()).context("源字格右界")? as i32;
         let next = glyphs
             .get(i + 1)
-            .map_or(g.origin + i32::from(g.advance), |n| n.origin.max(right));
+            .map_or(g.origin + i32::from(g.advance), |n| n.origin);
         let step = next - g.origin;
         ensure!(step >= 0 && step <= 128, "实际原字距无法确定");
         steps.push(i16::try_from(step)?)
@@ -743,6 +742,45 @@ fn validate_line_record(
                 cast.mask.get(x, y) == regular,
                 "首字范围外的源投影与字形不符"
             );
+        }
+    }
+    // Validate the actual source shadow/outline silhouette even for clear-only
+    // operations; valid hidden paper alone does not authorize extra erasure.
+    let mut base = l
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Primary)
+        .context("缺原主墨")?
+        .mask
+        .clone();
+    let art = l
+        .layers
+        .iter()
+        .find(|v| v.kind == LayerKind::InlineArt)
+        .map(|v| &v.mask);
+    for effect in l
+        .layers
+        .iter()
+        .filter(|v| matches!(v.kind, LayerKind::Shadow | LayerKind::Outline))
+    {
+        let uniform = effect
+            .colors
+            .first()
+            .is_some_and(|c| effect.colors.iter().all(|d| c == d));
+        ensure!(uniform, "源影层颜色不一致");
+        let regular = shape_cast_excluding(effect, &base, art).is_ok();
+        let source_only = effect.kind == LayerKind::Shadow
+            && art.is_none()
+            && l.paper.kind == PaperKind::Solid
+            && paper::valid_observed_cast(&base, &effect.mask);
+        ensure!(
+            regular
+                || source_only
+                || effect.kind == LayerKind::Shadow && l.initial_imprint.is_some(),
+            "实际源投影/外描未获独立形状证明"
+        );
+        for (i, &v) in effect.mask.bits.iter().enumerate() {
+            base.bits[i] |= v;
         }
     }
     // Recompute independent paper inference, including hidden pixels. Source
@@ -1616,7 +1654,11 @@ pub(crate) fn paint_with_options(
                 .iter()
                 .filter(|x| matches!(x.kind, LayerKind::Shadow | LayerKind::Outline))
             {
-                let offsets = if layer.kind == LayerKind::Shadow && line.initial_imprint.is_some() {
+                let offsets = if layer.kind == LayerKind::Shadow
+                    && (line.initial_imprint.is_some()
+                        || line.paper.kind == PaperKind::Solid
+                            && paper::valid_observed_cast(&base_mask, &layer.mask))
+                {
                     vec![(1, 1)]
                 } else {
                     shape_cast(layer, &base_mask).or_else(|_| {
@@ -1972,7 +2014,10 @@ pub(crate) fn paint_banner(
     }
     let mut shadows = HashMap::new();
     if let Some(cast) = cast {
-        let offsets = if line.initial_imprint.is_some() {
+        let offsets = if line.initial_imprint.is_some()
+            || line.paper.kind == PaperKind::Solid
+                && paper::valid_observed_cast(&line.ink, &cast.mask)
+        {
             vec![(1, 1)]
         } else {
             shape_cast(cast, &line.ink)?

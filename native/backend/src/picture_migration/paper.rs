@@ -111,6 +111,81 @@ fn cast_mask(ink: &PixelMask, dx: i32, dy: i32) -> Result<PixelMask> {
     }
     Ok(m)
 }
+/// A screenshot may retain an exactly observed one-pixel cast with a
+/// locally displaced/missing stroke. This is a source-only measured shape,
+/// not permission to guess a pixel under neighboring art.
+pub(crate) fn valid_observed_cast(ink: &PixelMask, observed: &PixelMask) -> bool {
+    if ink.rect != observed.rect || ink.bits.len() != observed.bits.len() {
+        return false;
+    }
+    let Ok(expected) = cast_mask(ink, 1, 1) else {
+        return false;
+    };
+    let mut supported = 0usize;
+    let mut changed = 0usize;
+    let mut extra = vec![];
+    for (x, y) in points(ink.rect) {
+        let a = expected.get(x, y);
+        let b = observed.get(x, y);
+        if b && ink.get(x, y) {
+            return false;
+        }
+        if a && b {
+            supported += 1
+        }
+        if a != b {
+            changed += 1;
+        }
+        if b && !a {
+            extra.push((x, y))
+        }
+    }
+    if supported < 4 || changed == 0 || changed >= supported {
+        return false;
+    }
+    // A displaced pixel must stay immediately connected to the real
+    // font/correct cast. A run of unrelated shade-colored decoration cannot
+    // be adopted merely because it lies in the same rectangle.
+    extra.into_iter().all(|(x, y)| {
+        let r = Rect::new(
+            x.saturating_sub(1),
+            y.saturating_sub(1),
+            x.saturating_add(2),
+            y.saturating_add(2),
+        );
+        r.intersect(ink.rect).is_some_and(|r| {
+            points(r)
+                .any(|(xx, yy)| ink.get(xx, yy) || (expected.get(xx, yy) && observed.get(xx, yy)))
+        })
+    })
+}
+fn observed_cast(image: &ScanImage, ink: &PixelMask) -> Option<PixelMask> {
+    let expected = cast_mask(ink, 1, 1).ok()?;
+    let shade_samples = points(ink.rect)
+        .filter(|&(x, y)| expected.get(x, y))
+        .filter_map(|(x, y)| image.pixel(x, y))
+        .fold(HashMap::<PixelColor, usize>::new(), |mut m, c| {
+            *m.entry(c).or_default() += 1;
+            m
+        });
+    let mut colors = shade_samples.into_iter().collect::<Vec<_>>();
+    colors.sort_by_key(|(c, n)| (std::cmp::Reverse(*n), c.rgba, c.index));
+    if colors.len() > 1 && colors[0].1 == colors[1].1 {
+        return None;
+    }
+    let (color, _) = *colors.first()?;
+    let mask = PixelMask::new(
+        ink.rect,
+        points(ink.rect)
+            .map(|(x, y)| u8::from(image.pixel(x, y) == Some(color) && !ink.get(x, y)))
+            .collect(),
+    )
+    .ok()?;
+    if !valid_observed_cast(ink, &mask) || shade(image, &mask, ink).is_none() {
+        return None;
+    }
+    Some(mask)
+}
 fn rim_mask(ink: &PixelMask, radius: i32, diamond: bool) -> Result<PixelMask> {
     let mut m = PixelMask::zeros(ink.rect)?;
     for (x, y) in points(ink.rect).filter(|&(x, y)| ink.get(x, y)) {
@@ -909,10 +984,24 @@ fn with_layers(
                 return Ok(vec![]);
             }
         }
+        6 => {
+            if art.count() != 0 {
+                return Ok(vec![]);
+            }
+            let Some(cast) = observed_cast(image, &primary) else {
+                return Ok(vec![]);
+            };
+            if !add(LayerKind::Shadow, cast)? {
+                return Ok(vec![]);
+            }
+        }
         _ => return Ok(vec![]),
     }
     let mut out = vec![];
     for paper in possible_paper(image, &paint, tables, identity) {
+        if shape == 6 && paper.kind != PaperKind::Solid {
+            continue;
+        }
         let p = ProvedLine {
             line: line.clone(),
             rect: r,
@@ -921,6 +1010,7 @@ fn with_layers(
             layers: layers.clone(),
             protected: vec![],
             issue: None,
+            grid: None,
         };
         if validate_line(image, &p).is_ok() {
             out.push(p)
@@ -949,6 +1039,7 @@ pub(crate) fn prove_line(
         layers: vec![],
         protected: vec![],
         issue: Some(why.into()),
+        grid: None,
     };
     let actual = match raw_ink(image, line) {
         Ok(v) => v,
@@ -999,6 +1090,14 @@ pub(crate) fn prove_line(
         }
         if let Ok(mut p) = with_layers(image, line, r, &actual, shape, tables, identity) {
             results.append(&mut p)
+        }
+    }
+    if results.is_empty() {
+        let r = expanded(base, image, 0, 0, 1, 1);
+        if r.left >= line.column_start && line.column_end.is_none_or(|x| r.right <= x) {
+            if let Ok(mut p) = with_layers(image, line, r, &actual, 6, tables, identity) {
+                results.append(&mut p);
+            }
         }
     }
     if results.is_empty() {
@@ -1256,6 +1355,7 @@ fn shared_observation_model(
         layers,
         protected: vec![],
         issue: Some("共享纸带等待独立原始图像".into()),
+        grid: None,
     };
     Some(SharedBand {
         source: source.clone(),
@@ -1596,6 +1696,7 @@ mod shared_tests {
                 layers: vec![],
                 protected: vec![],
                 issue: None,
+                grid: None,
             },
         }
     }

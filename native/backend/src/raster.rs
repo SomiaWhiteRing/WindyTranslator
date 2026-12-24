@@ -351,6 +351,30 @@ pub(crate) fn guard_boxes(p: &Project, name: &str, id: &str) -> Result<Vec<[i32;
         .iter()
         .map(|v| serde_json::from_value(v.clone()))
         .collect::<Result<Vec<[i32; 4]>, _>>()?;
+    for candidate in list(&p.album.records[name]["candidates"]) {
+        if matches!(
+            candidate["status"].as_str(),
+            Some("Pending" | "Protected" | "Unreadable")
+        ) {
+            if let Ok(area) = serde_json::from_value::<[i32; 4]>(candidate["bounds"].clone()) {
+                if candidate["resolved_by"].as_str() == Some(id) {
+                    let row = &p.album.layout["assets"][id];
+                    let b = crate::photos::bounds(row);
+                    if candidate["source"] == row["source"]
+                        && b[0] <= area[0]
+                        && b[1] <= area[1]
+                        && b[2] >= area[2]
+                        && b[3] >= area[3]
+                    {
+                        continue;
+                    }
+                }
+                if area[2] > area[0] && area[3] > area[1] {
+                    boxes.push(area)
+                }
+            }
+        }
+    }
     for other in p.album.grouped.get(name).into_iter().flatten() {
         if other != id {
             boxes.push(crate::photos::bounds(&p.album.layout["assets"][other]));

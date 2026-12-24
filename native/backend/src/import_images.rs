@@ -57,6 +57,7 @@ impl Plan {
                     return Ok(("skip", state.into()));
                 }
                 if state == "replaced"
+                    && a.records[name]["schema"] != crate::picture_migration::pipeline::SCHEMA
                     && choice != "use-source"
                     && list(&a.decisions[name]["awaiting"])
                         .iter()

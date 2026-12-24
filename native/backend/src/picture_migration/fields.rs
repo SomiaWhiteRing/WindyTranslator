@@ -1714,6 +1714,7 @@ mod field_evidence_tests {
             }],
             protected: vec![],
             issue: None,
+            grid: None,
         }
     }
     #[test]
