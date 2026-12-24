@@ -47,6 +47,12 @@ pub(crate) struct FreshProject {
     /// field is loaded from a previously saved layout.
     pub measured: IndexMap<String, String>,
     pub picture_types: IndexMap<String, String>,
+    /// Fresh original field ordinal before the old keyboard filter. Retain
+    /// holes exactly as original record_regions IDs did; never loaded from a layout.
+    pub region_ordinals: IndexMap<String, Vec<usize>>,
+    /// Actual old keyboard role rectangles removed from fresh fields. These
+    /// remain protected in the physical source for the separate writer proof.
+    pub protected_roles: IndexMap<String, Vec<super::native_source_types::Rect>>,
 }
 struct PendingSource<P> {
     name: String,
@@ -61,7 +67,11 @@ fn backup_path(originals: &Path, name: &str) -> Result<PathBuf> {
     );
     Ok(originals.join(name))
 }
-fn actual_source(inputs: &ProjectInputs, name: &str, originals: &Path) -> Result<PathBuf> {
+pub(crate) fn actual_source(
+    inputs: &ProjectInputs,
+    name: &str,
+    originals: &Path,
+) -> Result<PathBuf> {
     let saved = backup_path(originals, name)?;
     if saved.is_file() {
         Ok(saved)
@@ -95,6 +105,9 @@ fn record_regions(out: &mut FreshProject, name: &str, mut regions: Vec<Value>, s
         region["file"] = name.into();
         region["scale"] = scale.into();
     }
+    let ordinals = out.region_ordinals.entry(name.into()).or_default();
+    let next = ordinals.last().map_or(0, |n| n + 1);
+    ordinals.extend(next..next + regions.len());
     out.regions.entry(name.into()).or_default().extend(regions);
 }
 fn remove_candidates(info: &mut Value) {
@@ -487,10 +500,49 @@ where
             if removed.is_empty() {
                 continue;
             }
-            let retained = entries
-                .into_iter()
-                .filter_map(|(k, v)| (!removed.contains(&k)).then_some(v))
-                .collect::<Vec<_>>();
+            let ordinals = out
+                .region_ordinals
+                .get_mut(&name)
+                .context("missing original fresh ordinals")?;
+            ensure!(
+                ordinals.len() == entries.len(),
+                "original ordinal/source row mismatch"
+            );
+            let mut retained_ordinals = vec![];
+            let mut retained = vec![];
+            for ((k, v), &ordinal) in entries.into_iter().zip(ordinals.iter()) {
+                if removed.contains(&k) {
+                    let n = |key: &str| -> Result<usize> {
+                        Ok(usize::try_from(
+                            v[key].as_u64().context("missing keyboard role geometry")?,
+                        )?)
+                    };
+                    let (x, y, w, h, scale) =
+                        (n("x")?, n("y")?, n("width")?, n("height")?, n("scale")?);
+                    let right = x.checked_add(w).context("keyboard role width overflow")?;
+                    let bottom = y.checked_add(h).context("keyboard role height overflow")?;
+                    let mul =
+                        |v: usize| v.checked_mul(scale).context("keyboard role scale overflow");
+                    let rect = super::native_source_types::Rect::new(
+                        mul(x)?,
+                        mul(y)?,
+                        mul(right)?,
+                        mul(bottom)?,
+                    );
+                    ensure!(
+                        rect.within(image.rgba.width, image.rgba.height),
+                        "keyboard role outside actual source"
+                    );
+                    out.protected_roles
+                        .entry(name.clone())
+                        .or_default()
+                        .push(rect);
+                } else {
+                    retained.push(v);
+                    retained_ordinals.push(ordinal);
+                }
+            }
+            *ordinals = retained_ordinals;
             let info = out
                 .inventory
                 .get_mut(&name)
@@ -508,6 +560,8 @@ where
             *regions = retained;
         }
         out.regions.retain(|_, rows| !rows.is_empty());
+        out.region_ordinals
+            .retain(|_, ordinals| !ordinals.is_empty());
     }
     // f788 write() performs fresh family classification, text-space
     // verification and center layout after the pending and keyboard stages.
