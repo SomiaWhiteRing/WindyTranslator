@@ -278,7 +278,7 @@ mod tests {
             );
             let without = chars
                 .iter()
-                .filter(|x| !new.contains_key(x))
+                .filter(|x| !new.contains_key(*x))
                 .map(|c| *c as u32)
                 .collect::<Vec<_>>();
             assert_eq!(
