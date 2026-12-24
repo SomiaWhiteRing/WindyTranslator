@@ -24,3 +24,6 @@ pub(crate) mod region;
 pub(crate) mod stage_oracle;
 
 pub(crate) mod layout;
+
+#[cfg(test)]
+mod isolated_scan;
