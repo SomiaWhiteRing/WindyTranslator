@@ -356,7 +356,21 @@ where
                 continue;
             }
             let source = actual_source(inputs, &name, originals)?;
-            let image = decode::load_image(&fs::read(source)?)?;
+            // Old record_regions had already saved the exact original by
+            // now. This read-only port deliberately defers that write, so
+            // recheck path + raw fingerprint before post-filtering instead
+            // of allowing newer disk pixels to classify older regions.
+            ensure!(
+                out.source_paths.get(&name) == Some(&source),
+                "original picture path changed during scan: {name}"
+            );
+            let raw = fs::read(&source)?;
+            ensure!(
+                out.inventory[&name]["source"].as_str()
+                    == Some(crate::raster::fingerprint(&raw).as_str()),
+                "original picture pixels changed during scan: {name}"
+            );
+            let image = decode::load_image(&raw)?;
             let entries = regions
                 .iter()
                 .enumerate()
@@ -689,6 +703,84 @@ mod tests {
             48
         );
         assert!(out.regions.is_empty());
+    }
+    #[test]
+    fn post_keyboard_filter_requires_the_same_original_and_48_real_bank_shapes() {
+        let d = tempfile::tempdir().unwrap();
+        let g = d.path().join("game");
+        let pics = g.join("Picture");
+        fs::create_dir_all(&pics).unwrap();
+        fs::write(g.join("RPG_RT.ldb"), real_event_bank(4)).unwrap();
+        let glyph = |i: usize| {
+            let mut p = [false; 16];
+            for x in 0..4 {
+                p[x] = true;
+                p[12 + x] = true;
+            }
+            for b in 0..6 {
+                p[(1 + b / 3) * 4 + b % 3] = (i & (1 << b)) != 0;
+            }
+            p
+        };
+        let mut raw = vec![0; 16 * (48 * 8 + 8)];
+        for i in 0..48 {
+            let mut cell = vec![0; 144];
+            let p = glyph(i);
+            for y in 0..4 {
+                for x in 0..4 {
+                    if p[y * 4 + x] {
+                        cell[(y + 2) * 12 + x + 2] = 1;
+                        raw[(i * 8 + y + 1) * 16 + x + 1] = 1;
+                    }
+                }
+            }
+            fs::write(pics.join(format!("glyph{i}.png")), indexed(12, 12, &cell)).unwrap();
+        }
+        let keyboard = pics.join("keyboard.png");
+        let source = indexed(16, 48 * 8 + 8, &raw);
+        fs::write(&keyboard, &source).unwrap();
+        let inputs = ProjectInputs::discover(&g, IndexMap::new(), BTreeMap::new()).unwrap();
+        let run = |mutate: bool| {
+            scan_project::<(), (), ()>(
+                &inputs,
+                &d.path().join("originals"),
+                "932",
+                true,
+                false,
+                || Ok(()),
+                |image, _, _| {
+                    assert_eq!(image.rgba.width, 16);
+                    let rows=(0..48).map(|i|json!({"text":"字","x":1,"y":i*8+1,"width":4,"height":4,"advances":[[4]]})).collect();
+                    if mutate {
+                        let mut changed = raw.clone();
+                        changed[0] = 1;
+                        fs::write(&keyboard, indexed(16, 48 * 8 + 8, &changed))?;
+                    }
+                    Ok(FreshRecognition {
+                        scale: 1,
+                        regions: rows,
+                        review: vec![],
+                        pending: None,
+                    })
+                },
+                |_| (),
+                |_| None,
+                |_, _, _| Ok(None),
+            )
+        };
+        let safe = run(false).unwrap();
+        assert_eq!(safe.inventory["keyboard.png"]["issue"], "runtime");
+        assert!(!safe.regions.contains_key("keyboard.png"));
+        let stale = run(true).unwrap_err();
+        assert!(format!("{stale:#}").contains("changed during scan"));
+    }
+    #[test]
+    fn rendered_source_must_have_real_original_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let names = BTreeSet::from(["a.png".to_owned()]);
+        assert!(verify_originals(d.path(), &names).is_err());
+        fs::write(d.path().join("a.png"), b"original bytes").unwrap();
+        verify_originals(d.path(), &names).unwrap();
     }
     #[test]
     fn optional_inventory_failure_retries_actual_frame_only() {
