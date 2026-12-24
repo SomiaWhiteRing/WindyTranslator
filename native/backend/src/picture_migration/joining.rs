@@ -1511,13 +1511,15 @@ fn profiled_periods(
             let cols = &first.columns;
             let lo = cols.iter().position(|&c| c != 0).unwrap();
             let hi = cols.iter().rposition(|&c| c != 0).unwrap() + 1;
-            // Equal raw codepoints of several providers are equivalent;
-            // different actual codepoints with the very same complete
-            // advance mask are not decided by a nearby number.
+            // Discovery uses the measured compatible preceding provider;
+            // competition covers *all* loaded complete cells of this size
+            // and advance. Mixed-font text can have physically identical
+            // marks from a different font. Same-codepoint duplicates are
+            // equivalent, but a nearby number does not choose other codepoints.
             let variants = catalog
                 .cells
                 .iter()
-                .filter(|g| g.height == 12 && faces.contains(&g.face) && g.columns == *cols)
+                .filter(|g| g.height == 12 && g.columns == *cols)
                 .map(|g| GlyphVariant {
                     face: g.face,
                     ch: g.ch,
@@ -4218,12 +4220,14 @@ mod initial_tests {
             (5, "森高1.2道", Some("森高12道")),
             (6, "森高1.2道", None),
             (7, "森高1.2道", None),
+            (8, "森高1.2道", None),
+            (9, "森高1.2道", Some("森高1.2道")),
         ] {
             let mut cells = base.clone();
-            if mode == 6 {
+            if matches!(mode, 6 | 8 | 9) {
                 cells.push(GlyphCell {
-                    face: 3,
-                    ch: 'x',
+                    face: if mode == 6 { 3 } else { 4 },
+                    ch: if mode == 9 { '.' } else { 'x' },
                     height: 12,
                     columns: vec![0, 1 << 9],
                 });
@@ -4337,7 +4341,7 @@ mod initial_tests {
                         .map(|p| (&p.text, p.status, &p.issues))
                         .collect::<Vec<_>>()
                 );
-                if mode == 6 {
+                if matches!(mode, 6 | 8) {
                     assert!(lines
                         .iter()
                         .flat_map(|l| &l.letters)
