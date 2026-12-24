@@ -1554,6 +1554,22 @@ mod d_pipeline_source_fixture {
             verify_natural_scene(0, 8, &scene);
         }
 
+        #[test]
+        fn measured_rail_preserves_both_actual_glyphs_and_complete_exterior_cast() {
+            let words = labels(0, 8);
+            // The last visible primary column is not the actual divider.
+            // Paint two real bitmap-label owners, with their observed +1
+            // cast and empty bearings between actual ink and the rail.
+            // The original divider is an independent raw palette index.
+            for transparent in [false, true] {
+                let mut scene = Scene::new(132, 32, transparent);
+                scene.rail(Rect::new(64, 3, 65, 29));
+                scene.label(0, 8, &words[0], 8, 10, 0);
+                scene.label(0, 8, &words[1], 80, 10, 0);
+                verify_natural_scene(0, 8, &scene);
+            }
+        }
+
         #[cfg(windows)]
         #[test]
         fn actual_windows_literal_punctuation_alias_diagnostics() {

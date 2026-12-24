@@ -442,20 +442,30 @@ fn space(x: i32, gap: i32, top: i32, size: u8, face: u8, ch: char) -> Option<Let
         unresolved: false,
     })
 }
-fn vertical_rail(im: &ScanImage, left: usize, right: usize, top: usize, bottom: usize) -> bool {
+/// Return the *measured source columns* of a physical divider, not the
+/// edges of the glyphs that happen to be on either side. The glyph's
+/// full nominal advance and its real cast still belong to its own side
+/// of the divider. Truncating the proof at tight primary ink would discard
+/// a legitimate external cast before the paper solver can inspect it.
+fn vertical_rail(
+    im: &ScanImage,
+    left: usize,
+    right: usize,
+    top: usize,
+    bottom: usize,
+) -> Option<(usize, usize)> {
     if right <= left + 2 || top >= bottom || bottom > im.height || right > im.width {
-        return false;
+        return None;
     }
-    for x in left + 1..right - 1 {
+    let mut rails = (left + 1..right - 1).filter(|&x| {
         let col = index_or_rgba(im, x, top);
-        if (top..bottom).all(|y| index_or_rgba(im, x, y) == col)
+        (top..bottom).all(|y| index_or_rgba(im, x, y) == col)
             && (top..bottom).all(|y| index_or_rgba(im, x - 1, y) != col)
             && (top..bottom).all(|y| index_or_rgba(im, x + 1, y) != col)
-        {
-            return true;
-        }
-    }
-    false
+    });
+    let first = rails.next()?;
+    let last = rails.last().unwrap_or(first);
+    Some((first, last + 1))
 }
 /// A low score cannot make an alternative spelling impossible. Check for
 /// a contiguous competing sequence that accounts for exactly the same ink
@@ -1791,13 +1801,14 @@ fn aligned_runs(im: &ScanImage, mut lines: Vec<Line>) -> Vec<Line> {
                         .is_some_and(|(a, b)| a.face == b.face)
                     && (prose || quoted_icon)
                     && clear_side
-                    && !vertical_rail(
+                    && vertical_rail(
                         im,
                         a.hit.right,
                         b.hit.left,
                         line.top.max(0) as usize,
                         (line.top + sz).max(0).min(im.height as i32) as usize,
                     )
+                    .is_none()
                 {
                     let l = a.end().max(0) as usize;
                     let r = b.origin().max(0) as usize;
@@ -3452,7 +3463,7 @@ pub(crate) fn join(
         let mut begin = 0;
         for j in 1..=winners.len() {
             let last = j == winners.len();
-            let mut rail = false;
+            let mut rail = None;
             if !last {
                 let (a, b) = (&winners[j - 1].0, &winners[j].0);
                 rail = vertical_rail(
@@ -3462,16 +3473,13 @@ pub(crate) fn join(
                     top.max(0) as usize,
                     (top + i32::from(size)).max(0).min(im.height as i32) as usize,
                 );
-                if !rail && (b.left <= a.right + 1 || gap_min(a, b) <= i64::from(size) / 2) {
+                if rail.is_none() && (b.left <= a.right + 1 || gap_min(a, b) <= i64::from(size) / 2)
+                {
                     continue;
                 }
             }
             let slice = &winners[start..j];
-            let end = if !last && rail {
-                Some(winners[j - 1].0.right)
-            } else {
-                None
-            };
+            let end = rail.map(|(left, _)| left);
             if let Some(line) = make_line(im, slice, top, size, begin, end) {
                 if slice.iter().any(|(h, _)| strong_letter(h)) {
                     let score = slice
@@ -3486,7 +3494,7 @@ pub(crate) fn join(
                 }
             }
             if !last {
-                begin = if rail { winners[j].0.left } else { 0 };
+                begin = rail.map_or(0, |(_, right)| right);
             }
             start = j;
         }
