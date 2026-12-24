@@ -37,3 +37,8 @@ pub(crate) mod indexed_canvas;
 pub(crate) mod render_helpers;
 
 pub(crate) mod paint_geometry;
+
+pub(crate) mod paint_error;
+pub(crate) mod palette_style;
+pub(crate) mod paint_strokes;
+pub(crate) mod renderer;

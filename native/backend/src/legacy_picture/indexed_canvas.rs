@@ -113,6 +113,9 @@ impl IndexedCanvas {
     }
     // render.py:721. Lowest genuinely unused index, preserving Python's
     // duplicate-RGB last-entry lookup and removal of overwritten lookup only.
+    pub(crate) fn available_is_empty(&self) -> bool {
+        self.available.is_empty()
+    }
     pub(crate) fn palette_index(&mut self, color: Rgb) -> Option<u8> {
         if let Some(&i) = self.lookup.get(&color) {
             if let Some(j) = self.available.iter().position(|&v| v == i) {
