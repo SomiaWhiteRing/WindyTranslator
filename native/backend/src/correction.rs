@@ -43,14 +43,7 @@ pub fn change(
         "add" => {
             let b = area.context("请先框选文字")?;
             if text.trim().is_empty() {
-                let detected = recognition::recognize_scoped(
-                    &img,
-                    file,
-                    modules,
-                    p.album.records[file]["local_scan"]
-                        .as_bool()
-                        .unwrap_or(false),
-                )?;
+                let detected = recognition::recognize(&img, file, modules)?;
                 add.extend(
                     detected
                         .into_iter()
@@ -90,12 +83,6 @@ pub fn change(
         }
         "merge" => {
             ensure!(keys.len() >= 2, "请至少选择两项");
-            ensure!(
-                !keys
-                    .iter()
-                    .any(|k| regions.get(k).is_some_and(|v| v["exact_local"] == true)),
-                "不能合并已验证独立底纹的自动文字框；请分别校对原文"
-            );
             let mut b = bounds(&keys[0])?;
             let mut merged = String::new();
             for k in keys {
@@ -113,10 +100,6 @@ pub fn change(
         }
         "split" => {
             let k = keys.first().context("请先选择文字")?;
-            ensure!(
-                !regions.get(k).is_some_and(|v| v["exact_local"] == true),
-                "不能拆分已验证独立底纹的自动文字框；请保留完整源框并校对原文"
-            );
             let [l, t, r, b] = bounds(k)?;
             ensure!(
                 cursor > 0 && cursor < text.len() && text.is_char_boundary(cursor),
@@ -135,14 +118,7 @@ pub fn change(
             add.push(recognition::region(&img, file, [mid, t, r, b], right)?);
         }
         "rescan" | "reset" => {
-            add = recognition::recognize_scoped(
-                &img,
-                file,
-                modules,
-                p.album.records[file]["local_scan"]
-                    .as_bool()
-                    .unwrap_or(false),
-            )?;
+            add = recognition::recognize(&img, file, modules)?;
             ensure!(!add.is_empty(), "未识别到文字");
             result.clear();
         }
