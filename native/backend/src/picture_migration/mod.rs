@@ -2,6 +2,7 @@
 //! Full picture backend migration, kept separate until complete acceptance.
 pub(crate) mod fields;
 pub(crate) mod glyph;
+pub(crate) mod grid;
 pub(crate) mod joining;
 pub(crate) mod locator;
 pub(crate) mod paper;

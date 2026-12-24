@@ -116,6 +116,8 @@ pub(crate) struct LineRecord {
     pub bold: bool,
     #[serde(default)]
     pub initial_imprint: Option<Rect>,
+    #[serde(default)]
+    pub grid: Option<GridWitness>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ContinuationRow {
@@ -385,6 +387,17 @@ fn style_for_glyph(
     style_evidence(&samples, p.line.size, tables)
 }
 
+fn grid_samples(image: &ScanImage, w: &GridWitness) -> Result<Vec<(usize, usize, PixelColor)>> {
+    coords(w.donor)
+        .filter(|&(x, y)| w.donor_ink.get(x, y))
+        .map(|(x, y)| {
+            let dx = (x as i32 - w.donor_origin).rem_euclid(16) as usize;
+            let dy = (y as i32 - w.donor_baseline).clamp(0, w.size as i32 - 1) as usize;
+            Ok((dx, dy, image.pixel(x, y).context("独立供体原笔缺失")?))
+        })
+        .collect()
+}
+
 fn source_advances(glyphs: &[GlyphRecord]) -> Result<Vec<i16>> {
     let mut steps = vec![];
     for (i, g) in glyphs.iter().enumerate() {
@@ -445,7 +458,7 @@ pub(crate) fn certify_with_peers(
         "未完整确认的文字字段"
     );
     let mut lines = vec![];
-    let mut style_evidence: Vec<StyleEvidence> = vec![];
+    let mut style_proofs: Vec<StyleEvidence> = vec![];
     let mut inline_art: Vec<InlineArt> = vec![];
     let mut occupied = HashSet::new();
     for (line_index, line) in p.lines.iter().enumerate() {
@@ -455,7 +468,7 @@ pub(crate) fn certify_with_peers(
         let primary = line
             .layers
             .iter()
-            .find(|x| x.kind == LayerKind::Primary)
+            .find(|x| matches!(x.kind, LayerKind::Primary | LayerKind::GridObserved))
             .context("缺少主墨")?;
         let colors = layer_colors(primary);
         let art_colors = line
@@ -507,8 +520,18 @@ pub(crate) fn certify_with_peers(
             if letter.hit.shape.area == 0 || v.ch.is_whitespace() {
                 continue;
             }
-            let style = style_for_glyph(line, letter, &colors, tables)?;
-            let k = merge_style(&mut style_evidence, style)?;
+            let style = if let Some(w) = &line.grid {
+                ensure!(
+                    line.line.letters.len() == 1
+                        && v.ch == w.ch
+                        && v.kind == VariantKind::GridObserved,
+                    "同色格原字与供体证据不符"
+                );
+                style_evidence(&grid_samples(image, w)?, w.size, tables)?
+            } else {
+                style_for_glyph(line, letter, &colors, tables)?
+            };
+            let k = merge_style(&mut style_proofs, style)?;
             if let Some(old) = runs.last_mut().filter(|old| old.style == k && old.end <= i) {
                 old.end = i + 1
             } else {
@@ -540,7 +563,12 @@ pub(crate) fn certify_with_peers(
             text,
             ink: line.ink.clone(),
             paper: line.paper.clone().context("纸面缺失")?,
-            capacity: paper::capacity_proof(image, line, tables, &source.fingerprint, &p.protected),
+            capacity: if line.grid.is_none() {
+                paper::capacity_proof(image, line, tables, &source.fingerprint, &p.protected)
+            } else {
+                None
+            },
+            grid: line.grid.clone(),
             layers: line.layers.clone(),
             advances,
             glyphs: glyph_records,
@@ -576,7 +604,7 @@ pub(crate) fn certify_with_peers(
     } else {
         Alignment::Left
     };
-    let styles = style_evidence
+    let styles = style_proofs
         .into_iter()
         .map(finish_style)
         .collect::<Result<Vec<_>>>()?;
@@ -706,7 +734,10 @@ fn validate_line_record(
                 "颜色层不完整/重复"
             );
             paint.bits[k] = 1;
-            if matches!(layer.kind, LayerKind::Primary | LayerKind::InlineArt) {
+            if matches!(
+                layer.kind,
+                LayerKind::Primary | LayerKind::InlineArt | LayerKind::GridObserved
+            ) {
                 ensure!(l.ink.bits[k] == 1, "主墨掩模被修改");
                 primary += 1
             }
@@ -723,6 +754,28 @@ fn validate_line_record(
             "源图层不能逐点重构"
         );
     }
+    if let Some(w) = &l.grid {
+        ensure!(
+            l.rect == w.target
+                && l.layers.len() == 1
+                && l.layers[0].kind == LayerKind::GridObserved
+                && l.capacity.is_none()
+                && l.initial_imprint.is_none()
+                && l.paper.kind == PaperKind::Solid
+                && l.paper.shared.is_empty()
+                && l.paper.pixels.iter().all(|p| *p == w.target_paper)
+                && l.glyphs.len() == 1
+                && l.glyphs[0].kind == VariantKind::GridObserved,
+            "同色格不允许扩域或篡改其原图层"
+        );
+        super::grid::verify(image, w, &l.ink)?;
+        return Ok(());
+    }
+    ensure!(
+        l.layers.iter().all(|l| l.kind != LayerKind::GridObserved)
+            && l.glyphs.iter().all(|g| g.kind != VariantKind::GridObserved),
+        "无同色格来源证明"
+    );
     if let Some(first) = l.initial_imprint {
         ensure!(
             l.baseline == 0
@@ -894,7 +947,7 @@ pub(crate) fn override_source_label(record: &mut FieldRecord, text: &str) -> Res
     record.text = text.to_owned();
     Ok(())
 }
-fn verify_original_glyphs(line: &LineRecord, styles: &[InkStyle]) -> Result<()> {
+fn verify_original_glyphs(image: &ScanImage, line: &LineRecord, styles: &[InkStyle]) -> Result<()> {
     ensure!(
         line.glyphs.len() == line.advances.len()
             && line.glyphs.iter().map(|g| g.ch).eq(line.text.chars()),
@@ -907,7 +960,7 @@ fn verify_original_glyphs(line: &LineRecord, styles: &[InkStyle]) -> Result<()> 
     let primary = layer_colors(
         line.layers
             .iter()
-            .find(|l| l.kind == LayerKind::Primary)
+            .find(|l| matches!(l.kind, LayerKind::Primary | LayerKind::GridObserved))
             .context("缺原字主墨")?,
     );
     let art = line
@@ -944,6 +997,10 @@ fn verify_original_glyphs(line: &LineRecord, styles: &[InkStyle]) -> Result<()> 
                 continue;
             }
             let si = style_runs[i].context("可见字格没有实测色段")?;
+            if line.grid.is_some() {
+                ensure!(primary.contains_key(&(x, y)), "同色格可见原墨未被证实");
+                continue;
+            }
             let color = style_color(
                 &styles[si],
                 dx.rem_euclid(16),
@@ -953,6 +1010,30 @@ fn verify_original_glyphs(line: &LineRecord, styles: &[InkStyle]) -> Result<()> 
             ensure!(
                 color.rgba == actual.rgba && (color.index.is_none() || color.index == actual.index),
                 "色段与原始字形的实际笔画像素不一致"
+            );
+        }
+    }
+    if let Some(w) = &line.grid {
+        let g = &line.glyphs[0];
+        ensure!(
+            g.ch == w.ch
+                && g.face == w.face
+                && g.left == w.target.left
+                && g.top == w.target.top as i32
+                && g.origin == w.target.left as i32
+                && g.height == w.size
+                && g.advance == w.size as i16
+                && !g.bold
+                && line.baseline == w.target.top as i32
+                && !line.bold,
+            "同色格原字码点或位置与供体证据不符"
+        );
+        let style = &styles[style_runs[0].context("同色格缺供体字色")?];
+        for (x, y, p) in grid_samples(image, w)? {
+            let c = style_color(style, x as i32, y as i32)?;
+            ensure!(
+                c.rgba == p.rgba && (c.index.is_none() || c.index == p.index),
+                "同色格样式不是实际供体颜色"
             );
         }
     }
@@ -985,7 +1066,7 @@ fn verify_record_with_peers(
     for line in &r.lines {
         ensure!(r.rect.contains_rect(line.rect), "行超出字段");
         validate_line_record(image, line, tables, &r.source, resolver)?;
-        verify_original_glyphs(line, &r.styles)?;
+        verify_original_glyphs(image, line, &r.styles)?;
         for run in &line.styles {
             ensure!(
                 run.start < run.end
@@ -1368,6 +1449,16 @@ pub(crate) fn paint_with_options(
     options: PaintOptions,
 ) -> Result<Vec<PixelEdit>> {
     verify_record_with_peers(image, r, tables, resolver)?;
+    if r.lines.iter().any(|l| l.grid.is_some()) {
+        ensure!(
+            r.lines.len() == 1
+                && r.inline_art.is_empty()
+                && r.banner.is_none()
+                && r.continuation.is_empty()
+                && options.bounds.is_none_or(|q| q == r.rect),
+            "同色格只允许原格内独立改写"
+        );
+    }
     let mut paper_map = HashMap::new();
     let mut edits = BTreeMap::new();
     for line in &r.lines {
@@ -1641,6 +1732,31 @@ pub(crate) fn paint_with_options(
                     }
                 }
                 pen += step;
+            }
+            if let Some(w) = &line.grid {
+                ensure!(!row_ink.is_empty(), "同色格译字无可见模板");
+                for &(x, y) in row_ink.keys() {
+                    let p = (x + 1, y + 1);
+                    ensure!(
+                        cap.contains(p.0, p.1) && paper_map.contains_key(&p),
+                        "同色格译文投影超出原格"
+                    );
+                    if !row_ink.contains_key(&p) {
+                        ensure!(secondary.insert(p, w.shade).is_none(), "同色格影层重叠");
+                    }
+                }
+                ensure!(!secondary.is_empty(), "同色格译文没有确证可见投影");
+                for (p, c) in row_ink {
+                    if c.rgba == w.target_paper.rgba {
+                        ensure!(
+                            c.index == w.target_paper.index && c.rgba[3] == 255,
+                            "同色格不可混淆调色索引"
+                        );
+                        continue;
+                    }
+                    ensure!(primary.insert(p, c).is_none(), "同色格目标层重叠");
+                }
+                continue;
             }
             let mut base_mask = line
                 .layers

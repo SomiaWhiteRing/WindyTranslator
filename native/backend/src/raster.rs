@@ -154,6 +154,16 @@ impl Raster {
             )?;
         }
 
+        if record.lines.iter().any(|l| l.grid.is_some()) {
+            let catalog = glyphs.recognition_catalog()?;
+            for line in &record.lines {
+                if let Some(w) = &line.grid {
+                    crate::picture_migration::grid::verify_with_catalog(
+                        &view, w, &line.ink, &catalog,
+                    )?;
+                }
+            }
+        }
         let placement = if place.is_object() && place.get("bounds").is_some() {
             let after = rect(region, place);
             if after == frame_rect.xyxy().map(|v| v as i32) {

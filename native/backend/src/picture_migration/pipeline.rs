@@ -249,6 +249,14 @@ fn scan_source_in_context(
             p.protected.extend(decorations);
             proved.push(p);
         }
+        let cells = super::grid::recover(
+            &image,
+            &proved,
+            glyphs,
+            &local_roles,
+            &plan.identity.fingerprint,
+        )?;
+        super::grid::integrate(&mut proved, cells);
         let fields = fields::fields(&image, proved, &local_roles)?;
         for p in fields {
             if p.status == FieldStatus::Confirmed {

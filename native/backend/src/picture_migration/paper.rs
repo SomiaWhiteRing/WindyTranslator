@@ -643,6 +643,22 @@ pub(crate) fn validate_line(image: &ScanImage, p: &ProvedLine) -> Result<()> {
             && !paper.witnesses.is_empty(),
         "不完整的底图证明"
     );
+    if let Some(witness) = &p.grid {
+        super::grid::verify(image, witness, &p.ink)?;
+        ensure!(
+            p.rect == witness.target
+                && p.layers.len() == 1
+                && p.layers[0].kind == LayerKind::GridObserved
+                && paper.kind == PaperKind::Solid
+                && paper.pixels.iter().all(|c| *c == witness.target_paper),
+            "同色格原纸或图层与证据不符"
+        );
+    } else {
+        ensure!(
+            p.layers.iter().all(|l| l.kind != LayerKind::GridObserved),
+            "无同色格证据"
+        );
+    }
     let mut observed = vec![None; n];
     let mut primary = 0;
     for l in &p.layers {
@@ -665,7 +681,10 @@ pub(crate) fn validate_line(image: &ScanImage, p: &ProvedLine) -> Result<()> {
                     && c.rgba != paper.pixels[i].rgba,
                 "层重叠、透明或不可见"
             );
-            if matches!(l.kind, LayerKind::Primary | LayerKind::InlineArt) {
+            if matches!(
+                l.kind,
+                LayerKind::Primary | LayerKind::InlineArt | LayerKind::GridObserved
+            ) {
                 ensure!(p.ink.bits[i] == 1, "主墨不匹配");
                 primary += 1;
             }
