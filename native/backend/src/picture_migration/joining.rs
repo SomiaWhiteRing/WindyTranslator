@@ -291,6 +291,32 @@ fn ambiguous_spelling(
     }
     None
 }
+// Only an opted-in bounded source-frame test records actual reading rivals.
+// No alternative reading is recomputed for the sake of the trace.
+#[cfg(test)]
+thread_local! {
+    static READING_RIVALS_TRACE:std::cell::RefCell<Option<(Vec<serde_json::Value>,bool)>>=const{std::cell::RefCell::new(None)};
+}
+#[cfg(test)]
+pub(super) fn start_reading_rivals_trace(enabled: bool) {
+    READING_RIVALS_TRACE.with(|q| *q.borrow_mut() = enabled.then(|| (Vec::new(), false)));
+}
+#[cfg(test)]
+pub(super) fn take_reading_rivals_trace() -> Option<serde_json::Value> {
+    READING_RIVALS_TRACE.with(|q|q.borrow_mut().take().map(|(records,truncated)|serde_json::json!({"records":records,"truncated":truncated,"max_records":4096})))
+}
+#[cfg(test)]
+fn trace_reading_rivals(h: &GlyphHit, contested: bool, chosen: usize, rivals: &[usize]) {
+    READING_RIVALS_TRACE.with(|q|{
+        let mut prior=q.borrow_mut();let Some((records,truncated))=prior.as_mut()else{return};
+        if records.len()>=4096{*truncated=true;return}
+        let v=|v:&GlyphVariant|serde_json::json!({"ch":v.ch,"face":v.face,"bearing":v.bearing,"advance":v.advance,"bold":v.bold,"kind":v.kind,"cropped_bottom":v.cropped_bottom,"missing_column":v.missing_column});
+        records.push(serde_json::json!({"left":h.left,"right":h.right,"top":h.top,"baseline":h.baseline,"line_size":h.line_size,
+            "height":h.shape.height,"columns":h.shape.columns,"area":h.shape.area,"contested":contested,
+            "selected":v(&h.shape.variants[chosen]),"actual_best_rivals":rivals.iter().map(|&i|v(&h.shape.variants[i])).collect::<Vec<_>>() }));
+    });
+}
+
 fn resolve(part: &[(GlyphHit, bool)]) -> Option<Vec<Letter>> {
     let seq: Vec<_> = part
         .iter()
@@ -328,6 +354,10 @@ fn resolve(part: &[(GlyphHit, bool)]) -> Option<Vec<Letter>> {
         let v = picked
             .and_then(|c| p.rivals[i].iter().copied().find(|&j| seq[i].1[j].ch == c))
             .unwrap_or(p.primary[i]);
+        #[cfg(test)]
+        if *contested || set[i].len() != 1 {
+            trace_reading_rivals(h, *contested, v, &p.rivals[i]);
+        }
         letters.push(Letter {
             hit: h.clone(),
             variant: Some(h.shape.variants[v].clone()),
@@ -385,7 +415,22 @@ mod literal_ambiguity {
                 observation(8, &['0', 'O']),
                 observation(16, &context[1..]),
             ];
+            start_reading_rivals_trace(true);
             let letters = resolve(&sequence).unwrap();
+            let receipt = take_reading_rivals_trace().unwrap();
+            let rs = receipt["records"].as_array().unwrap();
+            assert_eq!(rs.len(), 1);
+            assert_eq!(rs[0]["left"], 8);
+            assert_eq!(rs[0]["contested"], false);
+            let raw = rs[0]["actual_best_rivals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["ch"].as_str().unwrap())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(raw, BTreeSet::from(["0", "O"]));
+            assert_eq!(receipt["truncated"], false);
+            assert!(take_reading_rivals_trace().is_none());
             assert!(letters[1].unresolved);
             assert!(!letters[0].unresolved && !letters[2].unresolved);
             assert_eq!(
