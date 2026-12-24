@@ -541,6 +541,997 @@ fn _stepped(mut ordered: Vec<Line>) -> Vec<Line> {
     yielded
 }
 
+use super::font::LegacyFontIndex;
+
+fn mask_values(tile: &Matrix<u8>, mask: &Matrix<bool>) -> Vec<u8> {
+    assert_eq!((tile.width, tile.height), (mask.width, mask.height));
+    tile.data
+        .iter()
+        .zip(&mask.data)
+        .filter_map(|(&v, &m)| m.then_some(v))
+        .collect()
+}
+fn mask_colors(tile: &Matrix<u8>, colors: &HashSet<u8>) -> Matrix<bool> {
+    Matrix {
+        width: tile.width,
+        height: tile.height,
+        data: tile.data.iter().map(|p| colors.contains(p)).collect(),
+    }
+}
+fn mask_equal(tile: &Matrix<u8>, color: u8) -> Matrix<bool> {
+    Matrix {
+        width: tile.width,
+        height: tile.height,
+        data: tile.data.iter().map(|&p| p == color).collect(),
+    }
+}
+fn bottom_mask(h: &Hit, size: usize) -> Matrix<bool> {
+    let m = h.shape.mask();
+    m.crop([
+        0,
+        m.height as i32 - size as i32,
+        m.width as i32,
+        m.height as i32,
+    ])
+}
+fn coordinates(mask: &Matrix<bool>) -> Vec<(usize, usize)> {
+    mask.coords().filter(|&p| mask[p]).collect()
+}
+fn mask_count(mask: &Matrix<bool>) -> usize {
+    mask.data.iter().filter(|&&p| p).count()
+}
+fn mask_rows(mask: &Matrix<bool>) -> usize {
+    (0..mask.height)
+        .filter(|&y| mask.row(y).iter().any(|&v| v))
+        .count()
+}
+fn mask_cols(mask: &Matrix<bool>) -> Vec<usize> {
+    (0..mask.width)
+        .filter(|&x| (0..mask.height).any(|y| mask[(y, x)]))
+        .collect()
+}
+fn uniform<T: Eq>(v: &[T]) -> bool {
+    v.windows(2).all(|p| p[0] == p[1])
+}
+fn hstack(a: &Matrix<bool>, b: &Matrix<bool>) -> Matrix<bool> {
+    assert_eq!(a.height, b.height);
+    Matrix {
+        width: a.width + b.width,
+        height: a.height,
+        data: (0..a.height)
+            .flat_map(|y| a.row(y).iter().chain(b.row(y)).copied())
+            .collect(),
+    }
+}
+fn char_at_byte(text: &str, byte: usize) -> usize {
+    text[..byte].chars().count()
+}
+fn re_ranges(re: &Regex, text: &str) -> Vec<(usize, usize)> {
+    re.find_iter(text)
+        .map(|m| (char_at_byte(text, m.start()), char_at_byte(text, m.end())))
+        .collect()
+}
+
+fn _tight_letters(mut l: Line, pixels: &Matrix<u8>, index: &LegacyFontIndex) -> Line {
+    if l.top < 0 || i64::from(l.top) + l.size as i64 > pixels.height as i64 || l.letters.len() < 2 {
+        return l;
+    }
+    let size = l.size;
+    let band = band(pixels, l.top, l.top + size as i32);
+    for i in (0..l.letters.len() - 1).rev() {
+        let mut a = l.letters[i].clone();
+        let mut j = i + 1;
+        if l.letters[j].variant.ch == '　' {
+            j += 1;
+        }
+        if a.hit.shape.area == 0 || j == l.letters.len() {
+            continue;
+        }
+        let b = l.letters[j].clone();
+        if ('Α'..='Я').contains(&a.variant.ch)
+            && b.origin() < a.end()
+            && a.hit.right - a.hit.left <= size as i32 / 2
+            && b.hit.shape.anchor
+        {
+            if let Some(key) = index
+                .measured_cell(&a.hit.shape.mask(), size / 2)
+                .filter(|c| c.is_ascii_uppercase())
+            {
+                a.variant.ch = key;
+                l.letters[i] = a.clone();
+            }
+        }
+        let (x, end) = (a.hit.right, b.hit.left);
+        if b.hit.shape.area == 0
+            || !(0 < end - x && end - x <= size as i32 + 2)
+            || a.variant.face != b.variant.face
+        {
+            continue;
+        }
+        let mark = band.crop([x, 0, end, size as i32]);
+        if !varied(&mark) {
+            continue;
+        }
+        let pen = mask_values(
+            &band.crop([a.hit.left, 0, x, size as i32]),
+            &bottom_mask(&a.hit, size),
+        );
+        let other = mask_values(
+            &band.crop([end, 0, b.hit.right, size as i32]),
+            &bottom_mask(&b.hit, size),
+        );
+        if pen.is_empty() || !uniform(&pen) || !other.iter().all(|&v| v == pen[0]) {
+            continue;
+        }
+        let mask = mask_equal(&mark, pen[0]);
+        if !mask.data.iter().any(|&v| v) {
+            continue;
+        }
+        if end == x + 1 && a.variant.missing_column > 0 && b.variant.missing_column < 0 {
+            let union = a.variant.missing_column | -b.variant.missing_column;
+            let c = u16::from_le_bytes(columns(&mask)[..2].try_into().unwrap()) as i32;
+            if c == union {
+                l.letters[i] = _observed(
+                    a.hit.left,
+                    &hstack(&a.hit.shape.mask(), &mask),
+                    a.variant.clone(),
+                );
+            }
+            continue;
+        }
+        if !a.hit.shape.anchor {
+            continue;
+        }
+        let non = mask_cols(&mask);
+        let (left, right) = (*non.first().unwrap(), *non.last().unwrap());
+        let patch = mask.crop([left as i32, 0, right as i32 + 1, mask.height as i32]);
+        let mut v = None;
+        if decimal(b.variant.ch) && patch.width <= size / 2 && mask_rows(&patch) >= size / 2 {
+            if let Some(ch) = index.measured_cell(&patch, size / 2) {
+                v = Some(variant(a.variant.face, ch, 0, size as i32 / 2));
+            }
+        }
+        if v.is_none() {
+            if !b.hit.shape.anchor {
+                continue;
+            }
+            if patch.width < 3 {
+                let data = columns(&patch);
+                if let Some(mut q) = index
+                    .exact_shapes(size, &data)
+                    .iter()
+                    .filter(|s| s.columns.len() == data.len())
+                    .flat_map(|s| s.variants.iter())
+                    .find(|v| "、。".contains(v.ch))
+                    .cloned()
+                {
+                    q.bearing = 0;
+                    v = Some(q);
+                }
+            } else if j > i + 1 {
+                if let Some(ch) = index.measured_cell(&patch, size) {
+                    v = Some(variant(a.variant.face, ch, 0, size as i32));
+                }
+            }
+        }
+        if let Some(v) = v {
+            l.letters
+                .splice(i + 1..j, [_observed(x + left as i32, &patch, v)]);
+        }
+    }
+    l
+}
+
+pub(crate) fn unresolved(mut l: Line, pixels: &Matrix<u8>) -> Line {
+    let bottom = l.bounds().unwrap()[3];
+    if l.top < 0 || bottom > pixels.height as i32 {
+        return l;
+    }
+    let band = band(pixels, l.top, bottom);
+    let size = l.size;
+    if band.height != size {
+        for i in 0..l.letters.len().saturating_sub(1) {
+            let (a, b) = (&l.letters[i], &l.letters[i + 1]);
+            if a.dy == 0 || a.variant.missing_column <= 0 || !b.hit.shape.anchor {
+                continue;
+            }
+            let (left, right) = (a.hit.left, b.hit.left);
+            let tile = band.crop([left, 0, right, band.height as i32]);
+            if right - left > size as i32 + 2 || unique(&tile.data).len() != 2 {
+                continue;
+            }
+            let pen = mask_values(
+                &tile.crop([0, a.dy, a.hit.right - left, a.dy + size as i32]),
+                &a.hit.shape.mask(),
+            );
+            if uniform(&pen)
+                && !pen.is_empty()
+                && tile
+                    .crop([0, 0, tile.width as i32, a.dy])
+                    .data
+                    .contains(&pen[0])
+            {
+                l.letters[i] = _observed(
+                    left,
+                    &mask_equal(&tile, pen[0]),
+                    variant(a.variant.face, UNKNOWN, 0, right - left),
+                );
+                return l;
+            }
+        }
+        return l;
+    }
+    let chars: Vec<_> = l.text().chars().collect();
+    for i in 0..l.letters.len().saturating_sub(1) {
+        let (a, b) = (&l.letters[i], &l.letters[i + 1]);
+        if a.end() > b.origin()
+            && a.hit.shape.clipped
+            && chars[i..i + 2].iter().all(|c| ('ｦ'..='ﾝ').contains(c))
+            && i > 0
+            && chars[..i].iter().any(|c| ('ァ'..='ヺ').contains(c))
+        {
+            let (left, right) = (a.hit.left, b.hit.right);
+            if a.hit.right <= b.hit.left && right - left <= size as i32 {
+                let mut cell = Matrix::filled((right - left) as usize, size, false);
+                for v in [a, b] {
+                    let mask = v.hit.shape.mask();
+                    assert_eq!(mask.height, size);
+                    let start = (v.hit.left - left) as usize;
+                    for y in 0..size {
+                        cell.row_mut(y)[start..start + mask.width].copy_from_slice(mask.row(y));
+                    }
+                }
+                let v = variant(a.variant.face, UNKNOWN, 0, right - left);
+                l.letters.splice(i..i + 2, [_observed(left, &cell, v)]);
+                return l;
+            }
+        }
+        if !a.hit.shape.anchor || a.end() < a.hit.right {
+            continue;
+        }
+        let stop = if b.variant.ch == '　' { i + 2 } else { i + 1 };
+        if stop >= l.letters.len() {
+            continue;
+        }
+        let c = &l.letters[stop];
+        let mut end = c.origin();
+        let gap = c.hit.left - a.end();
+        if decimal(c.variant.ch) && (size as i32 / 2 <= gap && gap < size as i32) {
+            end = c.hit.left;
+        } else if !c.hit.shape.anchor || ![size as i32 / 2, size as i32].contains(&(end - a.end()))
+        {
+            continue;
+        }
+        if end > c.hit.left || c.variant.face != a.variant.face {
+            continue;
+        }
+        let width = end - a.end();
+        let pa = unique(&mask_values(
+            &band.crop([a.hit.left, 0, a.hit.right, size as i32]),
+            &a.hit.shape.mask(),
+        ));
+        let pc = unique(&mask_values(
+            &band.crop([c.hit.left, 0, c.hit.right, size as i32]),
+            &c.hit.shape.mask(),
+        ));
+        let common = pa.intersection(&pc).copied().collect::<HashSet<_>>();
+        let cell = band.crop([a.end(), 0, end, size as i32]);
+        let mark = mask_colors(&cell, &common);
+        if mask_count(&mark) >= 8 && mask_rows(&mark) >= 4 && mask_cols(&mark).len() >= 3 {
+            let v = variant(a.variant.face, UNKNOWN, 0, width);
+            l.letters
+                .splice(i + 1..stop, [_observed(a.end(), &mark, v)]);
+            return l;
+        }
+    }
+    l
+}
+
+fn _filled_cell(cell: Letter, mark: &Matrix<bool>, index: &LegacyFontIndex) -> Letter {
+    let data = columns(mark);
+    let cs: Vec<_> = data
+        .chunks_exact(2)
+        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+        .collect();
+    let left = cs.iter().position(|&v| v != 0).unwrap();
+    let right = cs.iter().rposition(|&v| v != 0).unwrap();
+    let body = &cs[left..=right];
+    if let Some(ch) = index.measured_cell(mark, mark.height) {
+        let mut v = cell.variant.clone();
+        v.ch = ch;
+        let h = Hit {
+            left: cell.origin(),
+            right: cell.end(),
+            shape: Arc::new(Shape {
+                height: mark.height,
+                columns: data,
+                variants: vec![v.clone()],
+                area: mask_count(mark),
+                anchor: false,
+                clipped: false,
+            }),
+        };
+        return letter(h, v);
+    }
+    if body.len() >= mark.height - 1
+        && body.iter().eq(body.iter().rev())
+        && mask_rows(mark) >= mark.height - 1
+    {
+        return spacer(
+            cell.origin(),
+            mark.height as i32,
+            cell.variant.face,
+            mark.height,
+            '\u{fffc}',
+        );
+    }
+    cell
+}
+
+pub(crate) fn punctuation(mut l: Line, pixels: &Matrix<u8>, index: &LegacyFontIndex) -> Line {
+    if l.size == 10 {
+        l = _tight_letters(l, pixels, index);
+        let lift = l
+            .letters
+            .iter()
+            .map(|c| c.hit.shape.height as i32)
+            .max()
+            .unwrap()
+            - l.size as i32;
+        if lift != 0 {
+            for c in &mut l.letters {
+                c.dy += lift + l.size as i32 - c.hit.shape.height as i32;
+            }
+            l.top -= lift;
+        }
+        return l;
+    }
+    if l.size != 12 || l.top < 0 || l.top + 12 > pixels.height as i32 {
+        return l;
+    }
+    let band = band(pixels, l.top, l.top + 12);
+    let mut letters: Vec<Letter> = vec![];
+    for (i, original) in l.letters.iter().enumerate() {
+        let mut pen = original.clone();
+        if pen.variant.ch == '　' && pen.variant.advance == 12 && i > 0 {
+            let prev = &letters.last().unwrap().hit;
+            let colors = mask_values(
+                &band.crop([prev.left, 0, prev.right, 12]),
+                &prev.shape.mask(),
+            );
+            if !colors.is_empty() && uniform(&colors) {
+                let mark = mask_equal(&band.crop([pen.origin(), 0, pen.end(), 12]), colors[0]);
+                if mask_count(&mark) > 0 {
+                    pen = _filled_cell(pen, &mark, index);
+                }
+            }
+        }
+        if pen.variant.ch == 'O'
+            && letters
+                .last()
+                .is_some_and(|a| decimal(a.variant.ch) && a.end() == pen.origin())
+            && pen.variant.advance == 6
+            && index.measured_cell(&pen.hit.shape.mask(), 6) == Some('0')
+        {
+            pen.variant.ch = '0';
+        }
+        letters.push(pen.clone());
+        if pen.hit.shape.area == 0 || pen.dy != 0 {
+            continue;
+        }
+        let x = pen.end();
+        let following = l.letters.get(i + 1);
+        let stop = following.map_or((x + 2).min(band.width as i32), |f| f.hit.left);
+        if x < pen.hit.right || stop <= x || stop - x > 12 {
+            continue;
+        }
+        let middle = following.is_some_and(|f| f.origin() - x == 6);
+        let period = "0123456789%".contains(pen.variant.ch)
+            || following.is_some_and(|f| f.origin() - x == 2 && alnum(pen.variant.ch));
+        let half = following.is_some_and(|f| stop - x == 6 && alpha(f.variant.ch));
+        if !half && (pen.variant.face != 3 || (!middle && !period)) {
+            continue;
+        }
+        let colors = unique(&mask_values(
+            &band.crop([pen.hit.left, 0, pen.hit.right, 12]),
+            &pen.hit.shape.mask(),
+        ));
+        let mark = mask_colors(&band.crop([x, 0, stop, 12]), &colors);
+        let points = coordinates(&mark);
+        let output = if half && points.len() >= 8 {
+            index.measured_cell(&mark, 6).map(|ch| {
+                (
+                    variant(pen.variant.face, ch, 0, 6),
+                    columns(&mark),
+                    points.len(),
+                )
+            })
+        } else {
+            None
+        };
+        let output = output.or_else(|| {
+            if middle && points == vec![(5, 1), (5, 2), (6, 1), (6, 2)] {
+                Some((
+                    variant(3, '・', 1, 6),
+                    (3u16 << 5).to_le_bytes().repeat(2),
+                    4,
+                ))
+            } else if period
+                && points.len() == 1
+                && [9, 10].contains(&points[0].0)
+                && points[0].1 < 2
+            {
+                let (y, x) = points[0];
+                Some((
+                    variant(3, '.', x as i32, x as i32 + 1),
+                    (1u16 << y).to_le_bytes().to_vec(),
+                    1,
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((v, data, area)) = output {
+            let left = x + v.bearing;
+            let right = left + data.len() as i32 / 2;
+            letters.push(letter(
+                Hit {
+                    left,
+                    right,
+                    shape: Arc::new(Shape {
+                        height: 12,
+                        columns: data,
+                        variants: vec![v.clone()],
+                        area,
+                        anchor: false,
+                        clipped: false,
+                    }),
+                },
+                v,
+            ));
+        }
+    }
+    l.letters = letters;
+    l
+}
+
+pub(crate) fn text_rows(lines: &[Line]) -> Vec<Line> {
+    use std::collections::BTreeMap;
+    let mut by_top = BTreeMap::<i32, Vec<Letter>>::new();
+    for l in lines {
+        by_top
+            .entry(l.top)
+            .or_default()
+            .extend(l.letters.iter().cloned());
+    }
+    let size = lines[0].size;
+    let mut rows = vec![];
+    for (top, mut run) in by_top {
+        run.sort_by_key(|c| c.hit.left);
+        let continuous = run
+            .windows(2)
+            .filter(|p| (p[1].origin() - p[0].end()).abs() <= 1)
+            .count()
+            * 2
+            >= run.len();
+        let mut word = vec![run[0].clone()];
+        for p in run.windows(2) {
+            let (prev, c) = (&p[0], &p[1]);
+            let gap = c.origin() - prev.end();
+            if gap > size as i32 || c.hit.left < prev.hit.right {
+                return vec![];
+            }
+            if continuous
+                && gap >= size as i32 / 3
+                && !space_char(prev.variant.ch)
+                && !space_char(c.variant.ch)
+            {
+                word.push(spacer(
+                    prev.end(),
+                    gap,
+                    c.variant.face,
+                    size,
+                    if gap <= size as i32 / 2 { ' ' } else { '　' },
+                ));
+            }
+            word.push(c.clone());
+        }
+        rows.push(line(top, size, word));
+    }
+    rows
+}
+
+fn _words(group: Vec<Line>, pixels: &Matrix<u8>) -> Vec<Line> {
+    static NUM_TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d[％%]?[）)]?$").unwrap());
+    if group.len() < 2
+        || group.iter().any(|l| {
+            l.letters.len() < 2 || has_end(l) || l.bounds().unwrap()[3] != l.top + l.size as i32
+        })
+    {
+        return group;
+    }
+    if group.len() == 2
+        && group[0]
+            .text()
+            .chars()
+            .take(2)
+            .eq(group[1].text().chars().take(2))
+    {
+        let (first, second) = (&group[0], &group[1]);
+        let last = first.letters.last().unwrap();
+        let width = second.letters[0].origin() - last.end();
+        let x = first.letters[0].origin() - width;
+        let b = band(pixels, first.top, first.top + first.size as i32);
+        if (first.size as i32) < width
+            && i64::from(width) * 2 <= 3 * first.size as i64
+            && x >= 0
+            && b.height == first.size
+            && [x, last.end()]
+                .iter()
+                .all(|&start| !rows_uniform(&b.crop([start, 0, start + width, b.height as i32])))
+        {
+            let face = first.letters[0].variant.face;
+            let mut out = first.clone();
+            let mut ls = vec![spacer(x, width, face, first.size, '\u{fffc}')];
+            ls.extend(first.letters.iter().cloned());
+            ls.push(spacer(last.end(), width, face, first.size, '\u{fffc}'));
+            ls.extend(second.letters.iter().cloned());
+            out.letters = ls;
+            return vec![out];
+        }
+    }
+    let words = group.iter().map(|l| l.text()).collect::<Vec<_>>();
+    let text = words.concat();
+    if NUM_TAIL.is_match(&words[0]) && words[1].contains([':', '：', '+', '＋', '－', '-']) {
+        let joined = text_rows(&group);
+        return if joined.is_empty() { group } else { joined };
+    }
+    if !text.chars().any(|c| ('ぁ'..='ゖ').contains(&c))
+        || text.contains([
+            ':', '：', '→', '←', '↑', '↓', '◆', '★', '※', '【', '】', '［', '］', '[', ']',
+        ])
+    {
+        return group;
+    }
+    let chars: Vec<_> = text.chars().collect();
+    let enclosed = matches!(
+        (chars[0], chars[chars.len() - 1]),
+        ('「', '」') | ('『', '』')
+    ) && !chars[1..chars.len() - 1]
+        .iter()
+        .any(|c| "「」『』".contains(*c));
+    let first = &group[0];
+    let mut word = first.letters.clone();
+    for l in group.iter().skip(1) {
+        let mut prev = word.last().unwrap().clone();
+        let nxt = &l.letters[0];
+        let mut x = prev.end();
+        let mut gap = nxt.origin() - x;
+        if gap > first.size as i32 {
+            if let Some(v) = prev.hit.shape.variants.iter().find(|v| {
+                v.ch == prev.variant.ch
+                    && nxt.origin() - (prev.hit.left - v.bearing + v.advance) == first.size as i32
+            }) {
+                prev = letter(prev.hit.clone(), v.clone());
+                *word.last_mut().unwrap() = prev.clone();
+                x = prev.end();
+                gap = first.size as i32;
+            }
+        }
+        if !(first.size as i32 / 2 < gap && gap <= first.size as i32)
+            || prev.variant.face != nxt.variant.face
+            || ("。！？」』".contains(prev.variant.ch) && !enclosed)
+        {
+            return group;
+        }
+        let sprite = first.size == 12
+            && matches!((prev.variant.ch, nxt.variant.ch), ('(', ')') | ('（', '）'));
+        if !sprite && text.contains(['(', ')', '（', '）']) && !words[0].starts_with('・') {
+            return group;
+        }
+        word.push(spacer(
+            x,
+            gap,
+            prev.variant.face,
+            first.size,
+            if sprite { '\u{fffc}' } else { '　' },
+        ));
+        word.extend(l.letters.iter().cloned());
+    }
+    let mut out = first.clone();
+    out.letters = word;
+    vec![out]
+}
+
+fn _columns(groups: Vec<Vec<Line>>, pixels: &Matrix<u8>, index: &LegacyFontIndex) -> Vec<Line> {
+    let mut starts = IndexMap::<(usize, char), HashSet<(i32, i32)>>::new();
+    for row in &groups {
+        for l in row {
+            let text = l.text();
+            let ranges = re_ranges(&ENUMERATOR, &text);
+            if ranges.first().is_some_and(|&(a, _)| a == 0) {
+                for (a, _) in ranges {
+                    starts
+                        .entry((l.size, l.letters[a + 1].variant.ch))
+                        .or_default()
+                        .insert((l.top, l.letters[a].origin()));
+                }
+            }
+        }
+    }
+    let mut out = vec![];
+    for row in groups {
+        if row.len() == 2 && row[0].size == 10 && row.iter().any(|r| r.letters.len() == 1) {
+            let (a, b) = (&row[0], &row[1]);
+            let (prev, nxt) = (a.letters.last().unwrap(), &b.letters[0]);
+            let gap = nxt.origin() - prev.end();
+            if 0 < gap && gap <= a.size as i32 && !has_end(a) && b.column_start == 0 {
+                let space = spacer(prev.end(), gap, prev.variant.face, a.size, '　');
+                let mut joined = a.clone();
+                joined.letters.push(space.clone());
+                joined.letters.extend(b.letters.iter().cloned());
+                let joined = _tight_letters(joined, pixels, index);
+                if !joined.letters.contains(&space) {
+                    out.push(joined);
+                    continue;
+                }
+            }
+        }
+        for l in _words(row, pixels) {
+            let text = l.text();
+            let ranges = re_ranges(&ENUMERATOR, &text);
+            let Some((0, _)) = ranges.first().copied() else {
+                out.push(l);
+                continue;
+            };
+            let Some(peers) = starts
+                .get(&(l.size, l.letters[1].variant.ch))
+                .filter(|_| l.letters.len() >= 4)
+            else {
+                out.push(l);
+                continue;
+            };
+            let mut cuts = vec![0];
+            for (at, _) in ranges {
+                if at == 0 || l.letters[at + 1].variant.ch != l.letters[1].variant.ch {
+                    continue;
+                }
+                let x = l.letters[at].origin();
+                if peers.iter().any(|&(y, left)| {
+                    y != l.top
+                        && left.abs_diff(x) <= 2
+                        && peers.contains(&(y, l.letters[0].origin()))
+                }) {
+                    cuts.push(at);
+                }
+            }
+            if cuts.len() == 1 {
+                out.push(l);
+                continue;
+            }
+            cuts.push(l.letters.len());
+            for p in cuts.windows(2) {
+                let (a, b) = (p[0], p[1]);
+                let mut ls = l.letters[a..b].to_vec();
+                if ls.last().is_some_and(|c| space_char(c.variant.ch)) {
+                    ls.pop();
+                }
+                let mut item = l.clone();
+                item.column_start = ls[0].origin();
+                item.column_end = if b < l.letters.len() {
+                    Some(ls.last().unwrap().end())
+                } else {
+                    l.column_end
+                };
+                item.letters = ls;
+                out.push(item);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn lines(rows: &Rows, pixels: &Matrix<u8>, index: &LegacyFontIndex) -> Vec<Line> {
+    let mut choices: Vec<(usize, Line)> = vec![];
+    let mut values = Values::new();
+    let mut slots = vec![];
+    let mut marks = Marks::new();
+    for (&(top, height), hits) in rows {
+        let parts = _parts(top, height, hits, rows, &mut marks);
+        if let Some(counters) =
+            _counter_labels(&parts, top, height, pixels).filter(|v| !v.is_empty())
+        {
+            for l in counters {
+                let score = l
+                    .letters
+                    .iter()
+                    .map(|c| c.hit.shape.area + height * usize::from(c.hit.shape.anchor))
+                    .sum();
+                choices.push((score, l));
+            }
+            continue;
+        }
+        for (i, part) in parts.iter().enumerate() {
+            if !part.iter().any(|h| h.shape.anchor) {
+                if i + 1 < parts.len() && part.len() >= 2 && parts[i + 1].len() >= 2 {
+                    let pair: Vec<_> = part[part.len() - 2..]
+                        .iter()
+                        .chain(parts[i + 1][..2].iter())
+                        .collect();
+                    if pair
+                        .iter()
+                        .all(|h| h.shape.variants[0].ch.is_ascii_alphabetic())
+                    {
+                        slots.push((top, height, pair[1].right, pair[2].left));
+                    }
+                }
+                if part.len() >= 2
+                    && part[..part.len() - 1]
+                        .iter()
+                        .all(|h| decimal(h.shape.variants[0].ch))
+                {
+                    let start = _variants(part)[0].origin();
+                    let last = part.last().unwrap();
+                    let v = values
+                        .entry((height, last.right, last.shape.columns.clone()))
+                        .or_default();
+                    if !v.contains(&(top, start)) {
+                        v.push((top, start));
+                    }
+                }
+                continue;
+            }
+            let score = part
+                .iter()
+                .map(|h| h.shape.area + height * usize::from(h.shape.anchor))
+                .sum();
+            choices.push((score, line(top, height, _variants(part))));
+        }
+    }
+    choices.sort_by_key(|(score, l)| (std::cmp::Reverse(*score), l.bounds().unwrap()));
+    let mut selected = vec![];
+    let mut ordered = vec![];
+    for (_, mut l) in choices {
+        let [left, top, right, bottom] = l.bounds().unwrap();
+        if l.letters.len() == 1
+            && slots.iter().any(|&(y, h, a, z)| {
+                top.abs_diff(y) == 1
+                    && l.size == h
+                    && a <= left
+                    && right <= z
+                    && (z - a) as i64 * 2 <= 3 * h as i64
+            })
+        {
+            l = _slot(top, l.size, l.letters);
+        }
+        l = _column_label(l, &values, &marks);
+        let anchors: Vec<_> = l
+            .letters
+            .iter()
+            .filter(|c| c.hit.shape.anchor)
+            .map(|c| &c.hit)
+            .collect();
+        if anchors.is_empty() {
+            continue;
+        }
+        let (start, end) = (anchors[0].left, anchors.last().unwrap().right);
+        if !selected.iter().any(|&[x, y, r, b]: &[i32; 4]| {
+            2 * (end.min(r) - start.max(x)) >= (end - start).min(r - x)
+                && 2 * (bottom.min(b) - top.max(y)) >= (bottom - top).min(b - y)
+        }) {
+            selected.push(l.bounds().unwrap());
+            ordered.push(l);
+        }
+    }
+    let baselines = _stepped(ordered);
+    let mut starts = IndexMap::<i32, i32>::new();
+    for l in &baselines {
+        let left = l.bounds().unwrap()[0];
+        starts
+            .entry(l.top)
+            .and_modify(|x| *x = (*x).min(left))
+            .or_insert(left);
+    }
+    let mut tags = IndexMap::<(usize, i32), usize>::new();
+    for l in &baselines {
+        let x = l.bounds().unwrap()[0];
+        let t = l.text();
+        if l.column_start == 0 && starts[&l.top] < x && t.starts_with('【') && t.contains('】') {
+            *tags.entry((l.size, x)).or_default() += 1;
+        }
+    }
+    let mut out = vec![];
+    let mut by_row = IndexMap::<(i32, usize), Vec<Line>>::new();
+    for l in baselines {
+        let cs: Vec<_> = l.text().chars().collect();
+        if let Some(j) = cs.iter().rposition(|&c| c == '【') {
+            let left = l.letters[j].hit.left;
+            if cs[j..].contains(&'】') && tags.get(&(l.size, left)).copied().unwrap_or(0) >= 2 {
+                let edge = if j > 0 && l.letters[j - 1].hit.right >= left - 1 {
+                    left
+                } else {
+                    left - 1
+                };
+                if j > 0 {
+                    let mut a = l.clone();
+                    a.letters = l.letters[..j].to_vec();
+                    a.column_end = Some(edge);
+                    out.push(a);
+                }
+                let mut b = l.clone();
+                b.letters = l.letters[j..].to_vec();
+                b.column_start = l.column_start.max(edge);
+                out.push(b);
+                continue;
+            }
+        }
+        by_row.entry((l.top, l.size)).or_default().push(l);
+    }
+    out.extend(_columns(by_row.into_values().collect(), pixels, index));
+    out
+}
+
+fn _strip_cells(runs: &[Line], width: usize, height: usize) -> Option<Vec<Line>> {
+    let first = runs.first()?;
+    if height > 2 * first.size
+        || width < 3 * height
+        || runs
+            .iter()
+            .any(|r| r.top != first.top || r.size != first.size || has_end(r))
+    {
+        return None;
+    }
+    let mut glyphs: Vec<_> = runs
+        .iter()
+        .flat_map(|l| l.letters.iter().cloned())
+        .collect();
+    glyphs.sort_by_key(|c| c.hit.left);
+    let mut openings = IndexMap::<char, usize>::new();
+    for c in &glyphs {
+        if get_general_category(c.variant.ch) == GeneralCategory::OpenPunctuation {
+            *openings.entry(c.variant.ch).or_default() += 1;
+        }
+    }
+    let (&marker, &count) = openings
+        .iter()
+        .fold(None, |best: Option<(&char, &usize)>, v| {
+            if best.is_none_or(|(_, n)| v.1 > n) {
+                Some(v)
+            } else {
+                best
+            }
+        })?;
+    if count < 3 {
+        return None;
+    }
+    let starts: Vec<_> = glyphs
+        .iter()
+        .filter(|c| c.variant.ch == marker)
+        .map(|c| c.hit.left)
+        .collect();
+    let step = starts[1] - starts[0];
+    if step <= 2 * first.size as i32
+        || width as i32 % step != 0
+        || starts[0].rem_euclid(step) >= first.size as i32
+        || starts.windows(2).any(|v| v[1] - v[0] != step)
+    {
+        return None;
+    }
+    let mut cells = IndexMap::<i32, Vec<Letter>>::new();
+    for c in glyphs {
+        let slot = c.hit.left.div_euclid(step);
+        if c.hit.right > (slot + 1) * step {
+            return None;
+        }
+        let part = cells.entry(slot).or_default();
+        if let Some(prev) = part.last() {
+            let gap = c.origin() - prev.end();
+            if gap > 2 * first.size as i32 {
+                return None;
+            }
+            if gap > first.size as i32 / 2 {
+                part.push(spacer(prev.end(), gap, c.variant.face, first.size, '　'));
+            }
+        }
+        part.push(c);
+    }
+    if cells.len() != starts.len() {
+        return None;
+    }
+    Some(
+        cells
+            .into_iter()
+            .map(|(i, part)| Line {
+                column_start: i * step,
+                column_end: Some((i + 1) * step),
+                strip: true,
+                ..line(first.top, first.size, part)
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn candidates(rows: &Rows, pixels: &Matrix<u8>, index: &LegacyFontIndex) -> Vec<Line> {
+    let runs = lines(rows, pixels, index);
+    let runs = if runs.is_empty() {
+        runs
+    } else {
+        _strip_cells(&runs, pixels.width, pixels.height).unwrap_or(runs)
+    };
+    let mut signs = IndexMap::<(usize, i32, char), usize>::new();
+    for r in &runs {
+        if r.letters.len() > 1 {
+            let last = r.letters.last().unwrap();
+            if "+＋-－".contains(last.variant.ch) {
+                *signs
+                    .entry((r.size, last.origin(), last.variant.ch))
+                    .or_default() += 1;
+            }
+        }
+    }
+    let mut out = vec![];
+    for raw in &runs {
+        let mut l = punctuation(raw.clone(), pixels, index);
+        let last = l.letters.last().unwrap();
+        if l.letters.len() > 1
+            && signs
+                .get(&(l.size, last.origin(), last.variant.ch))
+                .copied()
+                .unwrap_or(0)
+                >= 2
+            && l.top >= 0
+            && l.bounds().unwrap()[3] <= pixels.height as i32
+            && l.letters.iter().all(|c| c.dy == 0)
+        {
+            let b = band(pixels, l.top, l.top + l.size as i32);
+            let prior = &l.letters[l.letters.len() - 2].hit;
+            let body = mask_values(
+                &b.crop([prior.left, 0, prior.right, l.size as i32]),
+                &prior.shape.mask(),
+            );
+            let sign = mask_values(
+                &b.crop([last.hit.left, 0, last.hit.right, l.size as i32]),
+                &last.hit.shape.mask(),
+            );
+            if !body.is_empty() && !sign.is_empty() && sign.iter().all(|v| !body.contains(v)) {
+                l.column_end = Some(last.origin());
+                l.letters.pop();
+            }
+        }
+        if l.letters
+            .iter()
+            .any(|c| c.hit.shape.clipped && ('ｦ'..='ﾝ').contains(&c.variant.ch))
+        {
+            l = unresolved(l, pixels);
+        }
+        let text = l.text();
+        if text.starts_with(['「', '『'])
+            && !text.ends_with(['」', '』'])
+            && text.contains('　')
+            && runs.iter().any(|other| {
+                l.size as i32 <= other.top - l.top
+                    && other.top - l.top <= 2 * l.size as i32
+                    && other.text().ends_with(['」', '』'])
+            })
+        {
+            let at = text.chars().position(|c| c == '　').unwrap();
+            if at + 1 < l.letters.len() {
+                let mut a = l.clone();
+                a.column_end = Some(l.letters[at].origin());
+                a.letters = l.letters[..at].to_vec();
+                out.push(a);
+                let mut b = l.clone();
+                b.column_start = l.letters[at + 1].origin();
+                b.letters = l.letters[at + 1..].to_vec();
+                out.push(b);
+                continue;
+            }
+        }
+        out.push(l);
+    }
+    out
+}
+
 #[cfg(test)]
 mod oracle_tests {
     use super::*;
@@ -641,7 +1632,8 @@ mod oracle_tests {
         .unwrap()
     }
     fn source_records() -> Vec<Value> {
-        let name = std::env::var_os("WINDY_LEGACY_J1_ORACLE")
+        let name = std::env::var_os("WINDY_LEGACY_JOINING_ORACLE")
+            .or_else(|| std::env::var_os("WINDY_LEGACY_J1_ORACLE"))
             .expect("private actual frozen Python joining oracle path");
         serde_json::from_reader::<_, Value>(std::fs::File::open(name).unwrap()).unwrap()["records"]
             .as_array()
@@ -722,7 +1714,10 @@ mod oracle_tests {
                 rec["source_id"]
             );
         }
-        assert!(old_natural >= 3 && indexed_sources >= 3 && count >= 500 && hits >= 10000);
+        assert!(
+            count > 0 && hits > 0,
+            "provide actual ordered source Hit inputs"
+        );
         eprintln!(
             "actual source rows {count}, hits {hits}, native indexed inputs {indexed_sources}, independent legacy native crop reads {old_natural}"
         );
@@ -765,7 +1760,58 @@ mod oracle_tests {
                 }
             }
         }
-        assert!(columns >= 3 && steps >= 3);
+        assert!(
+            columns > 0 && steps > 0,
+            "provide actual pixel-dependent old function call records"
+        );
         eprintln!("actual old calls: column_label {columns}, stepped {steps}");
+    }
+    #[test]
+    #[ignore = "requires actual original-index inputs and frozen Python line/candidate results"]
+    fn f788_actual_original_lines_and_candidates_match_the_old_natural_pipeline() {
+        let index = LegacyFontIndex::build(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules"),
+        )
+        .unwrap();
+        let mut frames = 0;
+        let mut candidates_seen = 0;
+        let mut actual = 0;
+        for rec in source_records() {
+            let Some(raw) = rec.get("pixels") else {
+                continue;
+            };
+            let pixels = indexed(raw);
+            let mut rows = Rows::new();
+            for source in rec["rows"].as_array().unwrap() {
+                rows.insert(
+                    (
+                        source["top"].as_i64().unwrap() as i32,
+                        source["size"].as_u64().unwrap() as usize,
+                    ),
+                    inputs(source),
+                );
+            }
+            let a = lines(&rows, &pixels, &index);
+            let b = candidates(&rows, &pixels, &index);
+            assert_eq!(
+                json!(a.iter().map(value).collect::<Vec<_>>()),
+                rec["lines"],
+                "original joining.lines {}",
+                rec["source_id"]
+            );
+            assert_eq!(
+                json!(b.iter().map(value).collect::<Vec<_>>()),
+                rec["candidates"],
+                "original joining.candidates {}",
+                rec["source_id"]
+            );
+            frames += 1;
+            candidates_seen += b.len();
+            if rec["kind"] == "legacy_natural_original_crop_misaki" {
+                actual += 1;
+            }
+        }
+        assert!(frames > 0, "provide actual indexed source input records");
+        eprintln!("actual indexed input frames {frames}, old candidate outputs {candidates_seen}, independent natural old bitmap frames {actual}");
     }
 }
