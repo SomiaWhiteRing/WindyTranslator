@@ -37,6 +37,8 @@ def _inputs():
 def _environment():
     env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
     env.setdefault("CARGO_BUILD_JOBS", "4")
+    from native_build_environment import windows_overrides
+    env.update(windows_overrides(env))
     return env
 
 

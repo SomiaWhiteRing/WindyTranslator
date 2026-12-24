@@ -38,6 +38,9 @@ jobs:
       - name: Validate release metadata
         run: python scripts/release.py validate
 
+      - name: Resolve locked static native dependencies
+        run: python scripts/native_build_environment.py
+
       - name: Compile Rust desktop and backend
         shell: pwsh
         run: |
