@@ -52,15 +52,15 @@ jobs:
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "$PWD/build/windy-desktop"
-          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib
-          if ($LASTEXITCODE -ne 0) { throw "Native picture regressions failed." }
           if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) {
             $cap = Get-WindowsCapability -Online | Where-Object Name -like "Language.Fonts.Jpan*"
             if (!$cap) { throw "Japanese Windows font capability is unavailable." }
             $cap | Where-Object State -ne Installed | Add-WindowsCapability -Online
           }
           if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) { throw "Actual Japanese Windows glyph sources missing; no font substitution permitted." }
-          python -m pip install "Pillow>=10,<14"
+          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib
+          if ($LASTEXITCODE -ne 0) { throw "Native picture regressions failed." }
+          python -m pip install "Pillow==13.0.0"
           if ($LASTEXITCODE -ne 0) { throw "Pillow comparison dependency failed." }
           cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib real_pillow_cell_oracle -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw "Actual Windows font pixels differ from the legacy glyph provider." }

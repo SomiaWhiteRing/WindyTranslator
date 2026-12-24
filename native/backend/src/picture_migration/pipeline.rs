@@ -245,6 +245,8 @@ fn scan_source_in_context(
                     out.shared.extend(observations);
                 }
             }
+            let decorations = joining::edge_guards(&image, &p, glyphs);
+            p.protected.extend(decorations);
             proved.push(p);
         }
         let fields = fields::fields(&image, proved, &local_roles)?;
