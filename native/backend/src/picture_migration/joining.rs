@@ -332,10 +332,68 @@ fn resolve(part: &[(GlyphHit, bool)]) -> Option<Vec<Letter>> {
             hit: h.clone(),
             variant: Some(h.shape.variants[v].clone()),
             dy: h.top - h.baseline,
-            unresolved: *contested || picked.is_none(),
+            // A Latin or numeric neighbour gives a useful review spelling,
+            // not another observed pixel: W0RD and WORD can use precisely
+            // the same face, advances and ink. Never publish that guess.
+            unresolved: *contested || set[i].len() != 1,
         });
     }
     Some(letters)
+}
+#[cfg(test)]
+mod literal_ambiguity {
+    use super::*;
+    fn observation(x: usize, chars: &[char]) -> (GlyphHit, bool) {
+        let variants = chars
+            .iter()
+            .map(|&ch| GlyphVariant {
+                face: 0,
+                ch,
+                bearing: 0,
+                advance: 8,
+                bold: false,
+                cropped_bottom: vec![],
+                missing_column: 0,
+                kind: VariantKind::Exact,
+            })
+            .collect();
+        (
+            GlyphHit {
+                top: 0,
+                baseline: 0,
+                line_size: 8,
+                left: x,
+                right: x + 4,
+                shape: Arc::new(GlyphShape {
+                    height: 8,
+                    columns: vec![14, 81, 72, 46],
+                    variants,
+                    area: 12,
+                    anchor: true,
+                    clipped: false,
+                }),
+                planes: vec![],
+            },
+            false,
+        )
+    }
+    #[test]
+    fn alphabetic_and_decimal_neighbors_cannot_disambiguate_an_identical_raw_cell() {
+        for context in [['W', 'R'], ['1', '2']] {
+            let sequence = [
+                observation(0, &context[..1]),
+                observation(8, &['0', 'O']),
+                observation(16, &context[1..]),
+            ];
+            let letters = resolve(&sequence).unwrap();
+            assert!(letters[1].unresolved);
+            assert!(!letters[0].unresolved && !letters[2].unresolved);
+            assert_eq!(
+                letters[1].ch(),
+                Some(if context[0] == 'W' { 'O' } else { '0' })
+            );
+        }
+    }
 }
 fn index_or_rgba(im: &ScanImage, x: usize, y: usize) -> u64 {
     let i = y * im.width + x;
