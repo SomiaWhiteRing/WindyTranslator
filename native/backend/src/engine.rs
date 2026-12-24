@@ -310,6 +310,35 @@ pub(crate) fn export_args<'a>(code: &'a str, scope: &Value) -> Vec<&'a str> {
     }
     args
 }
+/// Generate only the actual RPGRewriter frame index for a first picture
+/// scan, including projects whose existing text extract is retained.
+pub(crate) fn picture_frames(
+    p: &Paths,
+    modules: &Path,
+    code: &str,
+    stage: &Path,
+    index: &Path,
+) -> Result<()> {
+    lcf_copy(&p.game, stage)?;
+    rewrite(
+        modules,
+        stage,
+        &[
+            "-export",
+            "-pictureframes",
+            index.to_str().context("无效路径")?,
+            "-readcode",
+            code,
+            "-filereadcode",
+            code,
+            "-miscreadcode",
+            code,
+        ],
+        false,
+    )?;
+    ensure!(index.is_file(), "RPGRewriter 未生成图片分帧索引");
+    Ok(())
+}
 fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> Result<()> {
     let temp = tempfile::tempdir_in(&p.game)?;
     let stage = temp.path();
@@ -348,7 +377,7 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
     }
     let mut inventory = supplement::inventory(p, &full, scope)?;
     let picture_folder = stage.join("WindyPictureText");
-    let records = recognition::prepare(p, modules, &picture_folder, out)?;
+    let records = recognition::prepare(p, modules, &picture_folder, &frame_index, code, out)?;
     let index = picture_folder.join("blocks.json");
     if index.is_file() {
         args.extend(["-pictureblocks", index.to_str().context("无效路径")?]);
@@ -386,7 +415,7 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
     save(&p.pictures.join("inventory.json"), &records)?;
     let mut settings = object(&p.settings())?;
     let rec = &mut settings["game_paths"][&p.key];
-    rec["picture_text_scan_schema"] = 1.into();
+    rec["picture_text_scan_schema"] = crate::picture_migration::pipeline::SCHEMA.into();
     rec["picture_catalog_pending"] = true.into();
     save(&p.settings(), &settings)
 }

@@ -1388,6 +1388,15 @@ pub(crate) fn revalidate_shared(
                 .any(|p| p.source.fingerprint == identity),
         "共享底图缺少独立来源"
     );
+    let own = record
+        .shared
+        .iter()
+        .find(|p| p.source.fingerprint == identity)
+        .context("共享带缺自身")?;
+    ensure!(
+        record.shared.iter().all(|p| p.band == own.band),
+        "共享带物理范围不同"
+    );
     let mut unique = HashSet::new();
     let mut combined: Vec<Option<Rgba>> = vec![];
     let mut border: Option<Vec<Rgba>> = None;

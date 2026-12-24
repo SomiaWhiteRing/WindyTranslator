@@ -283,6 +283,7 @@ pub(crate) fn scan_batch(
             .context("共享原图未在当前输入集")?;
         let view = source.view(w.frame.rect, w.transform.scale == 2)?;
         ensure!(view.transform == w.transform, "共享原图转换不同");
+        validate_peer_observation(&view, w, glyphs)?;
         Ok(view)
     };
     let affected: std::collections::HashSet<_> = groups
@@ -305,6 +306,22 @@ pub(crate) fn scan_batch(
         }
     }
     Ok(results)
+}
+pub(crate) fn validate_peer_observation(
+    view: &ScanImage,
+    w: &PeerWitness,
+    glyphs: &GlyphCatalog,
+) -> Result<()> {
+    let hits = locator::locate(view, glyphs)?;
+    let lines = joining::join(view, &hits, glyphs)?;
+    ensure!(
+        lines
+            .iter()
+            .flat_map(|l| paper::shared_observations(view, l, &w.source, w.frame))
+            .any(|b| b.band == w.band && b.transform == w.transform && b.visible == w.visible),
+        "共享见证的原始遮墨范围无法从真实字模重现"
+    );
+    Ok(())
 }
 pub(crate) fn blocks(layout: &Value) -> Value {
     let mut files = BTreeMap::<String, Vec<(usize, usize, String)>>::new();
@@ -346,6 +363,42 @@ pub(crate) fn blocks(layout: &Value) -> Value {
             .into();
     }
     out
+}
+fn filter_counter(
+    catalog: &ResourceCatalog,
+    frame_index: &FrameIndex,
+    r: &Resource,
+    source: &SourceRaster,
+    result: &mut AssetResult,
+) {
+    let mut keep = vec![];
+    for row in result.rows.drain(..) {
+        if catalog.counter_unit(
+            r,
+            source,
+            &raster::strip_colors(s(&row["text"])),
+            frame_index,
+        ) {
+            result.candidates.push(json!({"file":r.name,"status":FieldStatus::Protected,"bounds":[raster::num(&row["x"]),raster::num(&row["y"]),raster::num(&row["x"])+raster::num(&row["width"]),raster::num(&row["y"])+raster::num(&row["height"])],"text":row["text"],"reason":"runtime counter unit"}));
+        } else {
+            keep.push(row)
+        }
+    }
+    result.rows = keep;
+}
+fn classify(layout: &mut Value, name: &str, rows: &[Value]) {
+    if rows.is_empty() {
+        if let Some(map) = layout["picture_types"].as_object_mut() {
+            map.remove(name);
+        }
+    } else {
+        layout["picture_types"][name] = if rows.iter().all(|r| r["kind"] == "banner") {
+            "banner"
+        } else {
+            "complex"
+        }
+        .into();
+    }
 }
 pub(crate) fn prepare(
     p: &Paths,
@@ -397,14 +450,8 @@ pub(crate) fn prepare(
             };
             let plan=roles::plan_asset(r,&raster,&frame_index,&program,&banks);
             let mut result=scan_source(r,&raster,&plan,&glyphs,&tables,&banks)?;
-            let mut keep=vec![];
-            for row in result.rows{
-                if catalog.counter_unit(r,&raster,&raster::strip_colors(s(&row["text"])),&frame_index){
-                    result.candidates.push(json!({"file":r.name,"status":FieldStatus::Protected,"bounds":[raster::num(&row["x"]),raster::num(&row["y"]),raster::num(&row["x"])+raster::num(&row["width"]),raster::num(&row["y"])+raster::num(&row["height"])],"text":row["text"],"reason":"runtime counter unit"}));
-                }else{keep.push(row)}
-            }
-            result.rows=keep;
-            let target=child(&originals,&r.name)?;
+            filter_counter(&catalog,&frame_index,r,&raster,&mut result);
+    let target=child(&originals,&r.name)?;
             if !target.exists(){atomic(&target,|w|{w.write_all(raster.original_bytes())?;Ok(())})?}
             Ok((json!({"schema":SCHEMA,"source":plan.identity.fingerprint,"size":[raster.width,raster.height],"roles":plan.roles,"frames":plan.frames,"candidates":result.candidates}),result))
         }).collect::<Result<Vec<_>>>()?;
@@ -416,15 +463,7 @@ pub(crate) fn prepare(
                     .push(observation)
             }
             records[&r.name] = record;
-            if !found.rows.is_empty() {
-                layout["picture_types"][&r.name] =
-                    if found.rows.iter().all(|r| r["kind"] == "banner") {
-                        "banner"
-                    } else {
-                        "complex"
-                    }
-                    .into();
-            }
+            classify(&mut layout, &r.name, &found.rows);
             for (j, row) in found.rows.into_iter().enumerate() {
                 layout["assets"][format!("{}_{j}", URL_SAFE_NO_PAD.encode(r.name.as_bytes()))] = row
             }
@@ -448,6 +487,7 @@ pub(crate) fn prepare(
             ensure!(source.identity(&r.name) == w.source, "共享原图身份改变");
             let view = source.view(w.frame.rect, w.transform.scale == 2)?;
             ensure!(view.transform == w.transform, "共享原图分帧或缩放改变");
+            validate_peer_observation(&view, w, &glyphs)?;
             Ok(view)
         };
         for r in catalog
@@ -458,7 +498,7 @@ pub(crate) fn prepare(
             out.running()?;
             let source = load(r)?;
             let plan = roles::plan_asset(r, &source, &frame_index, &program, &banks);
-            let result = scan_source_in_context(
+            let mut result = scan_source_in_context(
                 r,
                 &source,
                 &plan,
@@ -468,6 +508,8 @@ pub(crate) fn prepare(
                 Some(&groups),
                 Some(&resolver),
             )?;
+            filter_counter(&catalog, &frame_index, r, &source, &mut result);
+            classify(&mut layout, &r.name, &result.rows);
             layout["assets"]
                 .as_object_mut()
                 .context("无效新布局")?

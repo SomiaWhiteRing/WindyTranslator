@@ -119,13 +119,18 @@ impl Plan {
                                 }
                             }
                         }
-                        canvas.draw(
+                        let protected = list(&a.decisions[name]["protected"])
+                            .iter()
+                            .map(|area| serde_json::from_value(area.clone()))
+                            .collect::<Result<Vec<[i32; 4]>, _>>()?;
+                        canvas.draw_guarded(
                             r,
                             text,
                             &a.placements[k],
                             glyphs,
                             false,
                             a.fit.contains(name),
+                            &protected,
                         )
                     })();
                     match result {

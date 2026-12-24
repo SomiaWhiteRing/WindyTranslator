@@ -311,104 +311,15 @@ fn collect(root: &Path, dir: &Path, entries: &mut BTreeMap<String, PathBuf>) -> 
     Ok(())
 }
 pub fn blocks(layout: &Value) -> Value {
-    let mut files = BTreeMap::<String, Vec<_>>::new();
-    for (id, r) in map(&layout["assets"]) {
-        let name = s(&r["file"]);
-        let suffix = if r["frame"].is_number() {
-            format!("|{}x{}|{}", r["grid"][0], r["grid"][1], r["frame"])
-        } else {
-            String::new()
-        };
-        let text = s(&r["text"]);
-        let block = format!(
-            "#PictureText# {} {id}\n{text}\n##\n",
-            text.matches('\n').count() + 1
-        );
-        for key in [name, name.rsplit_once('.').map(|q| q.0).unwrap_or(name)] {
-            files.entry(format!("{key}{suffix}")).or_default().push((
-                raster::num(&r["y"]),
-                raster::num(&r["x"]),
-                block.clone(),
-            ));
-        }
-    }
-    let mut result = json!({});
-    for (name, mut rows) in files {
-        rows.sort_by_key(|v| (v.0, v.1));
-        result[name] = rows
-            .into_iter()
-            .map(|v| v.2)
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into();
-    }
-    result
+    crate::picture_migration::pipeline::blocks(layout)
 }
-pub fn prepare(p: &Paths, modules: &Path, folder: &Path, out: &Events) -> Result<Value> {
-    let mut entries = BTreeMap::new();
-    for d in ["Picture", "Title", "Panorama"] {
-        collect(&p.game, &p.game.join(d), &mut entries)?;
-    }
-    let previous = p.game.join("StringScripts_Origin/PictureText");
-    let mut layout = object(&previous.join("layout.json"))?;
-    let mut records = object(&p.pictures.join("inventory.json"))?;
-    if layout.is_object() && layout.get("assets").is_none() {
-        layout = json!({"assets":{},"picture_types":{},"atlases":[]});
-    }
-    if entries.is_empty() && map(&layout["assets"]).next().is_none() {
-        return Ok(records);
-    }
-    let mut templates = None;
-    let names = entries.into_iter().collect::<Vec<_>>();
-    for (i, batch) in names.chunks(64).enumerate() {
-        out.running()?;
-        out.status(&format!("正在识别图片文字… {}/{}", i * 64, names.len()));
-        if templates.is_none() && batch.iter().any(|(name, _)| records.get(name).is_none()) {
-            templates = Some(fonts(modules)?);
-        }
-        let found: Vec<_> = batch
-            .par_iter()
-            .map(|(name, path)| -> Result<_> {
-                if records.get(name).is_some() {
-                    return Ok(None);
-                }
-                let data = fs::read(path)?;
-                let id = fingerprint(&data);
-                let Ok(img) = Raster::read(path) else {
-                    return Ok(Some((json!({"source":id,"issue":"decode"}), vec![])));
-                };
-                let rows = scan(&img, name, templates.as_ref().unwrap())?;
-                let target = child(&p.pictures.join("original"), name)?;
-                if !target.exists() {
-                    atomic(&target, |w| {
-                        w.write_all(&data)?;
-                        Ok(())
-                    })?;
-                }
-                Ok(Some((
-                    json!({"source":id,"size":[img.image.width(),img.image.height()]}),
-                    rows,
-                )))
-            })
-            .collect::<Result<_>>()?;
-        for ((name, _), found) in batch.iter().zip(found) {
-            let Some((rec, rows)) = found else { continue };
-            records[name] = rec;
-            if !rows.is_empty() {
-                layout["picture_types"][name] = "complex".into();
-            }
-            for (j, row) in rows.into_iter().enumerate() {
-                layout["assets"][format!("{}_{j}", URL_SAFE_NO_PAD.encode(name))] = row;
-            }
-        }
-    }
-    save(&folder.join("layout.json"), &layout)?;
-    save(&folder.join("blocks.json"), &blocks(&layout))?;
-    if previous.join("placements.json").is_file() {
-        fs::copy(
-            previous.join("placements.json"),
-            folder.join("placements.json"),
-        )?;
-    }
-    Ok(records)
+pub fn prepare(
+    p: &Paths,
+    modules: &Path,
+    folder: &Path,
+    frames: &Path,
+    code: &str,
+    out: &Events,
+) -> Result<Value> {
+    crate::picture_migration::pipeline::prepare(p, modules, folder, frames, code, out)
 }

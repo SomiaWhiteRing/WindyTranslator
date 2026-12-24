@@ -13,7 +13,7 @@ impl Session {
         let record = &self.settings["game_paths"][&p.key];
         let origin = p.game.join("StringScripts_Origin");
         if !record["source_encoding"].is_string()
-            || record["picture_text_scan_schema"] == 1
+            || record["picture_text_scan_schema"] == crate::picture_migration::pipeline::SCHEMA
             || record["picture_catalog_pending"] == true
             || !origin.is_dir()
             || [&p.work, &origin, &p.scripts]
@@ -74,7 +74,7 @@ fn upgrade(
         !cache.exists()
             && !origin.join("PictureText").exists()
             && !p.scripts.join("PictureText").exists()
-            && record["picture_text_scan_schema"] != 1
+            && record["picture_text_scan_schema"] != crate::picture_migration::pipeline::SCHEMA
             && record["picture_catalog_pending"] != true,
         "工程图片数据已变化"
     );
@@ -85,7 +85,15 @@ fn upgrade(
         ..p.clone()
     };
     let package = temp.path().join("package");
-    let inventory = recognition::prepare(&scan, modules, &package, out)?;
+    let code = match s(&record["source_encoding"]) {
+        "" | "auto" => engine::detect_encoding(p, modules)?,
+        v => v.to_owned(),
+    };
+    let frame_stage = temp.path().join("frame-source");
+    fs::create_dir_all(&frame_stage)?;
+    let frames = temp.path().join("frames.json");
+    engine::picture_frames(p, modules, &code, &frame_stage, &frames)?;
+    let inventory = recognition::prepare(&scan, modules, &package, &frames, &code, out)?;
     save(&scan.pictures.join("inventory.json"), &inventory)?;
     out.running()?;
     out.status("正在更新工程…");
@@ -167,7 +175,7 @@ fn upgrade(
         }
     }
     out.running()?;
-    record["picture_text_scan_schema"] = 1.into();
+    record["picture_text_scan_schema"] = crate::picture_migration::pipeline::SCHEMA.into();
     changes.insert(p.settings(), serde_json::to_vec_pretty(&settings)?);
     // Original bitmaps may be large. Move their staged directory on the same
     // volume instead of buffering the entire collection for the text commit.

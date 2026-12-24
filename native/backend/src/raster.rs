@@ -1,4 +1,11 @@
 //! Indexed RM2k image IO and EasyRPG Kai bitmap rendering.
+use crate::picture_migration::{
+    render::{self, FieldRecord, TargetGlyph, TargetGlyphs},
+    source::SourceRaster,
+    types::{
+        PeerWitness, PixelEdit, PixelMask, Rect, RoleEvidence, RoleKind, ScanImage, SystemTables,
+    },
+};
 use crate::{engine, project::*, storage::*};
 use anyhow::{bail, ensure, Context, Result};
 use blake2::{
@@ -53,10 +60,30 @@ pub struct Raster {
     palette: Vec<[u8; 3]>,
     original: Vec<u8>,
     pub(crate) indices: Vec<u8>,
+    migration_source: Option<SourceRaster>,
+    migration_edits: std::collections::BTreeMap<(usize, usize), PixelEdit>,
+    migration_output: Option<Vec<u8>>,
 }
 impl Raster {
     pub fn read(file: &Path) -> Result<Self> {
         let raw = fs::read(file)?;
+        if let Ok(source) = SourceRaster::from_bytes(raw.clone()) {
+            let image = RgbaImage::from_raw(
+                source.width as u32,
+                source.height as u32,
+                source.rgba.iter().flatten().copied().collect(),
+            )
+            .context("源像素尺寸不符")?;
+            return Ok(Self {
+                image,
+                palette: source.palette.iter().map(|c| [c[0], c[1], c[2]]).collect(),
+                indices: source.indices.clone().unwrap_or_default(),
+                original: raw,
+                migration_source: Some(source),
+                migration_edits: Default::default(),
+                migration_output: None,
+            });
+        }
         let (mut palette, mut indices) = (Vec::<[u8; 3]>::new(), Vec::new());
         let image = if raw.starts_with(b"XYZ1") && raw.len() >= 8 {
             let w = u16::from_le_bytes([raw[4], raw[5]]) as u32;
@@ -110,6 +137,9 @@ impl Raster {
             palette,
             original: raw,
             indices,
+            migration_source: None,
+            migration_edits: Default::default(),
+            migration_output: None,
         })
     }
     fn paint(&mut self, x: i32, y: i32, ix: u8) -> Result<()> {
@@ -126,6 +156,12 @@ impl Raster {
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
+        if let Some(b) = &self.migration_output {
+            return Ok(b.clone());
+        }
+        if let Some(src) = &self.migration_source {
+            return Ok(src.original_bytes().to_vec());
+        }
         ensure!(
             self.indices.len() == self.image.width() as usize * self.image.height() as usize,
             "原图不是受支持的索引图"
@@ -173,155 +209,206 @@ impl Raster {
         clear: bool,
         fit: bool,
     ) -> Result<()> {
-        let [x, y, w, h] = ["x", "y", "width", "height"].map(|k| num(&region[k]));
-        let scale = num(&region["scale"]).max(1);
+        self.draw_guarded(region, text, place, glyphs, clear, fit, &[])
+    }
+    pub(crate) fn draw_guarded(
+        &mut self,
+        region: &Value,
+        text: &str,
+        place: &Value,
+        glyphs: &mut Glyphs,
+        clear: bool,
+        fit: bool,
+        protected: &[[i32; 4]],
+    ) -> Result<()> {
         ensure!(
-            x >= 0
-                && y >= 0
-                && w > 0
-                && h > 0
-                && (x + w) * scale <= self.image.width() as i32
-                && (y + h) * scale <= self.image.height() as i32,
-            "图片区域无效"
+            region["recognition_schema"] == crate::picture_migration::pipeline::SCHEMA,
+            "旧图片布局已弃用，请从原图重新导出识别"
         );
-        let paper = unpack(
-            region
-                .get("source_background")
-                .unwrap_or(&region["background"]),
+        let source = self
+            .migration_source
+            .as_ref()
+            .context("此格式尚不能无损写回")?;
+        let record: FieldRecord =
+            serde_json::from_value(region["evidence"].clone()).context("缺少新字段原始像素证明")?;
+        let actual = source.identity(s(&region["file"]));
+        ensure!(
+            actual == record.source
+                && region["text"] == record.text
+                && region["source"] == record.source.fingerprint,
+            "源文件身份或正式文字已改变"
+        );
+        let frame_rect = record
+            .transform
+            .original_rect(record.rect)
+            .context("原文字框无效")?;
+        ensure!(
+            frame_rect.xyxy()
+                == [
+                    num(&region["x"]) as usize,
+                    num(&region["y"]) as usize,
+                    (num(&region["x"]) + num(&region["width"])) as usize,
+                    (num(&region["y"]) + num(&region["height"])) as usize
+                ],
+            "原文字框与证据不一致"
+        );
+        let inventory = object(&glyphs.pictures.join("inventory.json"))?;
+        let entry = &inventory[&record.source.relative_path];
+        let frame: Value = serde_json::to_value(record.frame)?;
+        ensure!(
+            entry["schema"] == crate::picture_migration::pipeline::SCHEMA
+                && entry["source"] == record.source.fingerprint
+                && list(&entry["frames"]).contains(&frame),
+            "图片分帧或扫描记录已改变"
+        );
+        ensure!(
+            region["frame"].as_u64() == record.frame.number.map(|v| v as u64),
+            "原始帧编号不符"
+        );
+        if let Some(grid) = record.frame.grid {
+            ensure!(
+                region["grid"] == serde_json::json!([grid.columns, grid.rows]),
+                "原始帧布局不符"
+            );
+        }
+        let view = source.view(record.frame.rect, record.transform.scale == 2)?;
+        ensure!(view.transform == record.transform, "原始分帧/缩放证据失效");
+        let _ = fit;
+        if place.is_object() && place.get("bounds").is_some() {
+            let after = rect(region, place);
+            ensure!(
+                after == frame_rect.xyxy().map(|v| v as i32),
+                "拖动区域需要新纸面授权；不能写入未证明背景"
+            );
+        }
+        let mut guards = vec![];
+        for area in protected {
+            let [l, t, r, b] = *area;
+            if l < 0 || t < 0 || r <= l || b <= t {
+                continue;
+            }
+            let a = Rect::new(l as usize, t as usize, r as usize, b as usize);
+            if let Some(a) = a.intersect(record.frame.rect) {
+                let sc = record.transform.scale;
+                guards.push(RoleEvidence {
+                    kind: RoleKind::UserProtected,
+                    rect: Some(Rect::new(
+                        (a.left - record.transform.origin_x) / sc,
+                        (a.top - record.transform.origin_y) / sc,
+                        (a.right - record.transform.origin_x).div_ceil(sc),
+                        (a.bottom - record.transform.origin_y).div_ceil(sc),
+                    )),
+                    mask: None,
+                    detail: "用户保护区".into(),
+                });
+            }
+        }
+        // Keep the original per-resource engine roles even when a saved field
+        // was edited. The typed frame evidence, not a mutable checkbox, controls.
+        for role in list(&entry["roles"]) {
+            let role: RoleEvidence = serde_json::from_value(role.clone())?;
+            if matches!(
+                role.kind,
+                RoleKind::TranslationCandidate | RoleKind::Unreferenced
+            ) {
+                continue;
+            }
+            if let Some(a) = role
+                .rect
+                .unwrap_or(record.frame.rect)
+                .intersect(record.frame.rect)
+            {
+                let sc = record.transform.scale;
+                let local = Rect::new(
+                    (a.left - record.transform.origin_x) / sc,
+                    (a.top - record.transform.origin_y) / sc,
+                    (a.right - record.transform.origin_x).div_ceil(sc),
+                    (a.bottom - record.transform.origin_y).div_ceil(sc),
+                );
+                let mask = if let Some(mask) = role.mask {
+                    let mut bits = vec![0; local.area().context("保护区过大")?];
+                    for y in local.top..local.bottom {
+                        for x in local.left..local.right {
+                            let raw = record
+                                .transform
+                                .original_rect(Rect::new(x, y, x + 1, y + 1))
+                                .context("保护区坐标")?;
+                            bits[(y - local.top) * local.width() + x - local.left] = u8::from(
+                                (raw.top..raw.bottom)
+                                    .any(|yy| (raw.left..raw.right).any(|xx| mask.get(xx, yy))),
+                            );
+                        }
+                    }
+                    Some(PixelMask::new(local, bits)?)
+                } else {
+                    None
+                };
+                guards.push(RoleEvidence {
+                    kind: role.kind,
+                    rect: Some(local),
+                    mask,
+                    detail: role.detail,
+                });
+            }
+        }
+        let tables = glyphs.system_tables()?;
+        let recognition = if record.lines.iter().any(|l| !l.paper.shared.is_empty()) {
+            Some(glyphs.recognition_catalog()?)
+        } else {
+            None
+        };
+        let originals = glyphs.pictures.join("original");
+        let peer = |w: &PeerWitness| -> Result<ScanImage> {
+            let original = child(&originals, &w.source.relative_path)?;
+            let source = SourceRaster::read(&original)?;
+            ensure!(
+                source.identity(&w.source.relative_path) == w.source,
+                "共享原图见证身份已改变"
+            );
+            let img = source.view(w.frame.rect, w.transform.scale == 2)?;
+            ensure!(img.transform == w.transform, "共享原图坐标已改变");
+            crate::picture_migration::pipeline::validate_peer_observation(
+                &img,
+                w,
+                recognition.as_deref().context("共享原图字模库缺失")?,
+            )?;
+            Ok(img)
+        };
+        let edits = render::paint_with_peers(
+            &view,
+            &record,
+            text,
+            glyphs,
+            &tables,
+            &guards,
+            clear,
+            Some(&peer),
         )?;
-        let pitch = region["row_pitch"].as_i64().unwrap_or(16) as usize;
-        let mut dots = vec![];
-        for j in 0..h {
-            let k = j as usize;
-            let row = if region.get("source_background").is_some() {
-                k
-            } else {
-                ensure!(pitch > 0, "行高无效");
-                k / pitch * 16 + k % pitch
-            };
-            for i in 0..w {
-                let index = if paper.len() < w as usize * h as usize {
-                    row
-                } else {
-                    row * w as usize + i as usize
-                };
-                let color = *paper.get(index).context("底纹数据不完整")?;
-                dots.push((x + i, y + j, color));
-            }
+        let mut combined = self.migration_edits.clone();
+        for e in edits {
+            ensure!(
+                !combined.contains_key(&(e.x, e.y)),
+                "另一字段已占用该原像素"
+            );
+            combined.insert((e.x, e.y), e);
         }
-        let mut expansion = None;
-        if !clear {
-            let size = region["font_size"].as_i64().unwrap_or(12);
-            let clean = strip_colors(text);
-            glyphs.prepare(size, &clean)?;
-            let ink = unpack(&region["ink_palette"])?;
-            let fg = *ink.first().context("缺少字形颜色")?;
-            let [left, top, mut right, bottom] = rect(region, place);
-            if fit && region["kind"] == "banner" {
-                ensure!(clean.lines().count() <= 1, "横幅只支持单行文字");
-                let measured = clean
-                    .chars()
-                    .map(|c| glyphs.items.get(&(size, c)).map(|g| g.advance).unwrap_or(0))
-                    .sum::<i32>();
-                if measured > right - left {
-                    let amount = (measured - (right - left)) * scale;
-                    let target = self.image.width() as i32 + amount;
-                    ensure!(
-                        target <= 320 && amount > 0,
-                        "横幅宽度{target}像素，超过游戏窗口的320像素"
-                    );
-                    ensure!(
-                        self.indices.len()
-                            == self.image.width() as usize * self.image.height() as usize,
-                        "横幅不是索引图"
-                    );
-                    expansion = Some(((x + w / 2) * scale, amount, dots.len()));
-                    right += amount / scale;
-                }
-            }
-            let mut glyph_pixels = vec![];
-            for (n, line) in clean.split('\n').enumerate() {
-                let glyphs: Vec<_> = line
-                    .chars()
-                    .map(|c| {
-                        glyphs
-                            .items
-                            .get(&(size, c))
-                            .context(format!("缺少字形「{c}」"))
-                    })
-                    .collect::<Result<_>>()?;
-                let width: i32 = glyphs.iter().map(|g| g.advance).sum();
-                let mut pen = match place["align"]
-                    .as_str()
-                    .or_else(|| region["center_layout"]["align"].as_str())
-                    .unwrap_or(s(&region["placement"]["align"]))
-                {
-                    "center" => left + (right - left - width) / 2,
-                    "right" => right - width,
-                    _ => left,
-                };
-                let py = if place.get("bounds").is_some() {
-                    top + ((bottom - top - size as i32) / 2).clamp(0, 2)
-                } else {
-                    y
-                } + n as i32 * pitch as i32;
-                for glyph in glyphs {
-                    for &(dx, dy) in &glyph.pixels {
-                        let (xx, yy) = (pen + dx, py + dy);
-                        ensure!(
-                            xx >= left && xx < right && yy >= top && yy < bottom,
-                            "第{}行：字形超出排版范围",
-                            n + 1
-                        );
-                        glyph_pixels.push((xx, yy, fg));
-                    }
-                    pen += glyph.advance;
-                }
-            }
-            if let Some(color) = region["shadow"].as_u64() {
-                for &(x, y, _) in &glyph_pixels {
-                    if x + 1 < right && y + 1 < bottom {
-                        dots.push((x + 1, y + 1, color as u8));
-                    }
-                }
-            }
-            dots.extend(glyph_pixels);
-        }
-        if let Some((mid, amount, paper_count)) = expansion {
-            // Remove the original letters before extending the centre of the strip.
-            for (x, y, i) in dots.drain(..paper_count) {
-                for j in 0..scale {
-                    for k in 0..scale {
-                        self.paint(x * scale + k, y * scale + j, i)?;
-                    }
-                }
-            }
-            let old = self.image.width() as usize;
-            let mid = mid as usize;
-            let extra = amount as usize;
-            let mut next = Vec::with_capacity((old + extra) * self.image.height() as usize);
-            for row in self.indices.chunks_exact(old) {
-                next.extend_from_slice(&row[..mid]);
-                next.extend(std::iter::repeat_n(row[mid], extra));
-                next.extend_from_slice(&row[mid..]);
-            }
-            self.indices = next;
-            self.image = RgbaImage::from_fn((old + extra) as u32, self.image.height(), |x, y| {
-                let [r, g, b] =
-                    self.palette[self.indices[y as usize * (old + extra) + x as usize] as usize];
-                image::Rgba([r, g, b, 255])
-            });
-        }
-        for (x, y, i) in dots {
-            for j in 0..scale {
-                for k in 0..scale {
-                    self.paint(x * scale + k, y * scale + j, i)?;
-                }
-            }
-        }
+        // Encode and decode every tentative patch before applying it to the
+        // shared preview. An error cannot leave any partial mutation.
+        let bytes = source.encode_patch(&combined.values().copied().collect::<Vec<_>>())?;
+        let checked = SourceRaster::from_bytes(bytes.clone())?;
+        self.image = RgbaImage::from_raw(
+            checked.width as u32,
+            checked.height as u32,
+            checked.rgba.iter().flatten().copied().collect(),
+        )
+        .context("写回重读尺寸不符")?;
+        self.indices = checked.indices.clone().unwrap_or_default();
+        self.migration_edits = combined;
+        self.migration_output = Some(bytes);
         Ok(())
     }
 }
+
 pub fn strip_colors(v: &str) -> String {
     static COLORS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)\\C\[(?:1?[0-9]|#[a-f0-9]{6})\]").unwrap()
@@ -347,6 +434,10 @@ struct Glyph {
 pub struct Glyphs {
     player: PathBuf,
     game: PathBuf,
+    modules: PathBuf,
+    pictures: PathBuf,
+    tables: Option<SystemTables>,
+    recognition_catalog: Option<std::sync::Arc<crate::picture_migration::glyph::GlyphCatalog>>,
     encoding: String,
     lang: String,
     stream: Option<(Child, BufReader<ChildStdout>)>,
@@ -365,6 +456,10 @@ impl Glyphs {
         Self {
             player: modules.join("EasyRPG/Player.exe"),
             game: p.game.clone(),
+            modules: modules.into(),
+            pictures: p.pictures.clone(),
+            tables: None,
+            recognition_catalog: None,
             encoding: encoding.into(),
             lang: lang.into(),
             items: HashMap::new(),
@@ -440,5 +535,41 @@ impl Glyphs {
             }
         }
         Ok(())
+    }
+}
+
+impl Glyphs {
+    fn recognition_catalog(
+        &mut self,
+    ) -> Result<std::sync::Arc<crate::picture_migration::glyph::GlyphCatalog>> {
+        if self.recognition_catalog.is_none() {
+            self.recognition_catalog = Some(std::sync::Arc::new(
+                crate::picture_migration::glyph::GlyphCatalog::build(&self.modules)?,
+            ))
+        }
+        Ok(self.recognition_catalog.as_ref().unwrap().clone())
+    }
+    fn system_tables(&mut self) -> Result<SystemTables> {
+        if self.tables.is_none() {
+            self.tables = Some(SystemTables::load(
+                &self.game,
+                &self.modules,
+                &self.encoding,
+            )?)
+        }
+        Ok(self.tables.as_ref().unwrap().clone())
+    }
+}
+impl TargetGlyphs for Glyphs {
+    fn measure(&mut self, size: u8, c: char) -> Result<TargetGlyph> {
+        self.prepare(i64::from(size), &c.to_string())?;
+        let g = self
+            .items
+            .get(&(i64::from(size), c))
+            .context("目标 EasyRPG 字体缺字")?;
+        Ok(TargetGlyph {
+            advance: g.advance,
+            dots: g.pixels.clone(),
+        })
     }
 }

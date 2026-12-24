@@ -1247,7 +1247,6 @@ mod field_evidence_tests {
                 shared: vec![],
                 pixels: vec![color(PAPER); bits.len()],
                 exposed: PixelMask::new(r, bits.iter().map(|&x| 1 - x).collect()).unwrap(),
-                shared: vec![],
                 witnesses: vec![Witness {
                     asset: "self-generated".into(),
                     rect: r,
