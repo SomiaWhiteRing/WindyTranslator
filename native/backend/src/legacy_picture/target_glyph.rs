@@ -189,4 +189,115 @@ mod tests {
         assert!(parse_glyphs(&table.replace("001000110001", "001"), "936", 8).is_err());
         assert!(parse_glyphs("KAI-GLYPHS-1 932 0\n65 1 0 0 1 1 1\n", "932", 12).is_err());
     }
+    // Actual Windows CI invokes the same exact pinned Player.exe through
+    // original Python and this direct Rust implementation. Never use this
+    // test's external receipt as an input glyph provider for production.
+    #[test]
+    #[ignore = "requires explicitly generated actual Windows original Kai oracle"]
+    fn actual_windows_original_kai_six_tuple_parity() -> Result<()> {
+        use serde_json::{json, Value};
+        use sha2::{Digest, Sha256};
+        let path =
+            std::env::var_os("WINDY_LEGACY_KAI_ORACLE").context("actual original Kai oracle")?;
+        let receipt: Value = serde_json::from_reader(std::fs::File::open(path)?)?;
+        ensure!(
+            receipt["revision"] == "f788f226632c3a51559a296a7ea30961b134e8eb",
+            "wrong original"
+        );
+        ensure!(cfg!(windows), "actual Windows Kai comparison only");
+        let player = Path::new(receipt["player"].as_str().context("actual Player")?);
+        let game = Path::new(receipt["game"].as_str().context("actual silent fixture")?);
+        let actual_sha =
+            |p: &Path| -> Result<String> { Ok(format!("{:x}", Sha256::digest(std::fs::read(p)?))) };
+        ensure!(
+            actual_sha(player)?
+                == receipt["player_identity"]["current"]["sha256"]
+                    .as_str()
+                    .context("Player SHA")?,
+            "Player changed"
+        );
+        let verify_profile = || -> Result<()> {
+            for (name, hash) in receipt["profile"].as_object().context("fixture files")? {
+                ensure!(
+                    actual_sha(&game.join(name))? == hash.as_str().context("fixture SHA")?,
+                    "source fixture changed {name}"
+                );
+            }
+            Ok(())
+        };
+        verify_profile()?;
+        let tuple = |g: &Glyph| -> Value {
+            json!([
+                g.advance,
+                g.dx,
+                g.dy,
+                g.width,
+                g.height,
+                String::from_utf8(g.bits.clone()).unwrap()
+            ])
+        };
+        let values = |table: &IndexMap<char, Glyph>| -> Value {
+            json!(table
+                .iter()
+                .map(|(&c, g)| json!([c as u32, tuple(g)]))
+                .collect::<Vec<_>>())
+        };
+        let mut negative = 0;
+        let mut whitespace = 0;
+        let mut missing = 0;
+        let mut n = 0;
+        let mut total = 0;
+        for case in receipt["cases"].as_array().context("actual cases")? {
+            let encoding = case["encoding"].as_str().context("encoding")?;
+            let language = case["language"].as_str();
+            let size = case["size"].as_u64().context("size")? as usize;
+            let chars = case["requested"]
+                .as_array()
+                .context("actual requested scalars")?
+                .iter()
+                .map(|x| char::from_u32(x.as_u64().unwrap() as u32).context("requested scalar"))
+                .collect::<Result<BTreeSet<_>>>()?;
+            let old_raw = case["raw"].as_str().context("original raw table")?;
+            assert_eq!(
+                values(&parse_glyphs(old_raw, encoding, size)?),
+                case["glyphs"],
+                "old raw parser {encoding}/{language:?}/{size}"
+            );
+            let new = query_glyphs(player, game, encoding, language, size, &chars).with_context(
+                || {
+                    format!(
+                        "actual direct Kai {encoding}/{language:?}/{size}; canonical path {:?}",
+                        game.canonicalize()
+                    )
+                },
+            )?;
+            assert_eq!(
+                values(&new),
+                case["glyphs"],
+                "actual direct full glyph tuple {encoding}/{language:?}/{size}"
+            );
+            let without = chars
+                .iter()
+                .filter(|x| !new.contains_key(x))
+                .map(|c| *c as u32)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                json!(without),
+                case["missing"],
+                "actual missing glyph sentinel filtering"
+            );
+            negative += new.values().filter(|g| g.dx < 0 || g.dy < 0).count();
+            whitespace += new
+                .iter()
+                .filter(|(c, g)| c.is_whitespace() && g.bits.is_empty())
+                .count();
+            missing += without.len();
+            total += new.len();
+            n += 1;
+        }
+        verify_profile()?;
+        ensure!(n == 18 && total > 0, "incomplete actual Kai case coverage");
+        eprintln!("actual original/new Kai {n} cases, {total} complete ordered six tuples, {negative} negative bearings, {whitespace} empty whitespace, {missing} missing requests; source profile unchanged");
+        Ok(())
+    }
 }
