@@ -31,8 +31,14 @@ jobs:
         run: |
           $env:CARGO_TARGET_DIR = "$PWD/build/windy-desktop"
           $messages = cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib --no-run --message-format=json
-          if ($LASTEXITCODE -ne 0) { throw "Isolated scan-only test build failed." }
-          $tests = @($messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq "compiler-artifact" -and $_.target.name -eq "windy_backend" -and $_.profile.test -eq $true -and $_.executable })
+          $buildExit = $LASTEXITCODE
+          $events = @($messages | ForEach-Object { $_ | ConvertFrom-Json })
+          $events | Where-Object { $_.reason -eq "compiler-message" } | ForEach-Object {
+            if ($_.message.rendered) { Write-Host $_.message.rendered }
+            else { Write-Host $_.message.message }
+          }
+          if ($buildExit -ne 0) { throw "Isolated scan-only test build failed." }
+          $tests = @($events | Where-Object { $_.reason -eq "compiler-artifact" -and $_.target.name -eq "windy_backend" -and $_.profile.test -eq $true -and $_.executable })
           if ($tests.Count -ne 1) { throw "Expected exactly one backend test executable." }
           $dir = Join-Path $env:RUNNER_TEMP "isolated-picture-test"
           New-Item -ItemType Directory -Path $dir -Force | Out-Null
