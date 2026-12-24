@@ -266,9 +266,7 @@ fn supplied_fixed_row(
     let x = usize::try_from(a.origin())?;
     let right = usize::try_from(b.end())?;
     ensure!(
-        a.hit.shape.anchor
-            && b.hit.shape.anchor
-            && right <= im.width
+        right <= im.width
             && x.checked_add(size.checked_mul(reading.len()).context("源行过长")?) == Some(right),
         "选区两端必须实测且完整，字数和字距须相符"
     );
@@ -280,6 +278,7 @@ fn supplied_fixed_row(
             .filter(|g| {
                 g.ch == ch
                     && g.advance == size as i16
+                    && (v.hit.shape.anchor || g.kind == VariantKind::Exact)
                     && v.hit.left as i32 - i32::from(g.bearing) == v.origin()
             })
             .map(|g| g.face)
@@ -334,6 +333,7 @@ fn supplied_fixed_row(
     let mut success = vec![];
     'face: for face in faces {
         let mut exact_count = 0;
+        let mut independent = 0;
         let mut letters = Vec::new();
         for (i, &ch) in reading.iter().enumerate() {
             let seen = &cols[i * size..(i + 1) * size];
@@ -362,6 +362,17 @@ fn supplied_fixed_row(
             if !accepted || (i == 0 || i + 1 == reading.len()) && !complete {
                 continue 'face;
             }
+            let measured_anchor = complete
+                && runs.iter().flat_map(|l| &l.letters).any(|s| {
+                    s.hit.shape.anchor
+                        && s.origin() == (x + i * size) as i32
+                        && s.hit
+                            .shape
+                            .variants
+                            .iter()
+                            .any(|v| v.face == face && v.ch == ch && v.advance == size as i16)
+                });
+            independent += usize::from(measured_anchor);
             exact_count += usize::from(complete);
             let v = GlyphVariant {
                 face,
@@ -390,7 +401,7 @@ fn supplied_fixed_row(
                         columns: seen.to_vec(),
                         variants: vec![v.clone()],
                         area: ink,
-                        anchor: complete && (i == 0 || i + 1 == reading.len()),
+                        anchor: measured_anchor,
                         clipped: false,
                     }),
                     planes: vec![],
@@ -400,7 +411,11 @@ fn supplied_fixed_row(
                 unresolved: false,
             });
         }
-        if exact_count * 2 > reading.len() {
+        // Some entire original glyphs are not usable as *search seeds*
+        // (e.g. simple box strokes). They can still close a known fixed
+        // cell if the complete template itself is exact and two distinct
+        // exact strong cells independently establish this line and face.
+        if exact_count * 2 > reading.len() && independent >= 2 {
             success.push(letters);
         }
     }
@@ -805,7 +820,7 @@ mod tests {
             let Some(ch) = char::from_u32(u32::from_le_bytes(row[0..4].try_into().unwrap())) else {
                 continue;
             };
-            if !"春の月山青川辺道旅森".contains(ch) {
+            if !"春の月山青川辺道旅森確認項目".contains(ch) {
                 continue;
             }
             let c = GlyphCell {
@@ -1035,6 +1050,18 @@ mod tests {
         let mut end = original;
         damage(&mut end, 0, (3, 4));
         assert!(call(&end, &c, end.bounds(), text, &[]).is_err());
+    }
+    #[test]
+    fn a_complete_nonseed_endpoint_does_not_discard_two_independent_exact_anchors() {
+        let c = catalog(false);
+        let text = "確認項目";
+        let mut im = image(&c, &[(12, 5, text)]);
+        damage(&mut im, 1, (3, 4));
+        let f = call(&im, &c, im.bounds(), text, &[]).unwrap();
+        let row = &f[0].lines[0].line;
+        assert_eq!(row.text(), text);
+        assert!(!row.letters[3].hit.shape.anchor);
+        assert!(row.letters[0].hit.shape.anchor && row.letters[2].hit.shape.anchor);
     }
     #[test]
     fn roi_discovery_rebases_actual_hits_before_full_frame_proof() {
