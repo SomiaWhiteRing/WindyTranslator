@@ -1320,6 +1320,16 @@ pub(crate) fn stage_rename_catalog(
     let staged_after = capture_stage_rename_sources(stage)?;
     ensure!(staged_after.len() == staged_before.len(), "重命名临时目录原图片集合变化");
     let actual_by_identity = staged_after.iter().map(|(name, (id, _))| (*id, name)).collect::<BTreeMap<_, _>>();
+    // Verify even stage-only physical originals (for example retained
+    // aliases), not just the resources selected by the current catalog.
+    ensure!(
+        staged_before.values().all(|(id, original_hash)| {
+            actual_by_identity.get(id)
+                .and_then(|name| staged_after.get(name.as_str()))
+                .is_some_and(|(_, current_hash)| current_hash == original_hash)
+        }),
+        "实际重命名改变、替换或删除了临时目录中的原图片"
+    );
     let original_physical = project::graphic_files(&p.game)?
         .into_iter()
         .map(|(n, _)| n)
