@@ -119,6 +119,8 @@ pub(crate) enum Transparency {
     None,
     Index(u8),
     Bytes(Vec<u8>),
+    RgbKey([u16; 3]),
+    GrayKey(u16),
 }
 /// Pixel decoder output before the original `_indexed` operation. The
 /// `rgba` member is the result of original image conversion to RGBA; for P

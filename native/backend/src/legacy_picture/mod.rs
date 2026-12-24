@@ -4,6 +4,7 @@
 //! not called by production recognition or rendering before the original
 //! reading pipeline is reproduced. It does not read the old saved layout.
 pub(crate) mod bitmap;
+pub(crate) mod decode;
 pub(crate) mod types;
 
 pub(crate) mod background;
