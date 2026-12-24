@@ -1,0 +1,539 @@
+[
+  {
+    "file": "input/01-p2-bilateral.png",
+    "background": "ground-truth/01-p2-bilateral.background.png",
+    "sha256": "772382bc5284a65bc45681872c408c1e8df997530e02f2cfb69c72300cc083a2",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 2,
+    "vertical_period": null,
+    "shadow": false,
+    "window": [
+      20,
+      14,
+      111,
+      22
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/02-p3-bilateral-row-varying.png",
+    "background": "ground-truth/02-p3-bilateral-row-varying.background.png",
+    "sha256": "a3f8ebd442981d993a61e35f531325f582a72041effaf4a6c263f14de9afeecd",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 3,
+    "vertical_period": null,
+    "shadow": false,
+    "window": [
+      20,
+      14,
+      111,
+      22
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/03-p4-bilateral-shadow.png",
+    "background": "ground-truth/03-p4-bilateral-shadow.background.png",
+    "sha256": "ad1ed10ae089e815b2dbf3dd7fa0516fe0a63aa9707bc080d7517a28f2d6c8ad",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 4,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/04-p2x2-tile-shadow.png",
+    "background": "ground-truth/04-p2x2-tile-shadow.background.png",
+    "sha256": "e84e65f98e63e2f77ffb2ad889d481bf33f047b66b90756fb924baff3fcfc5ba",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 2,
+    "vertical_period": 2,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/05-p4x4-tile-shadow-protected-icon.png",
+    "background": "ground-truth/05-p4x4-tile-shadow-protected-icon.background.png",
+    "sha256": "e30636046ab3e455455107dc1b5566e11968824ef9f78d508ab86fd8f9793e12",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 4,
+    "vertical_period": 4,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": [
+      113,
+      15,
+      118,
+      19
+    ]
+  },
+  {
+    "file": "input/06-p2-tight-highlight.png",
+    "background": "ground-truth/06-p2-tight-highlight.background.png",
+    "sha256": "5c90947c3113cb8f64a92c7e90bf763d18b6aec6eda7462030ef4aaf987e20c7",
+    "word": "いっこいっこ",
+    "bbox_xyxy": [
+      36,
+      14,
+      84,
+      23
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 2,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      34,
+      14,
+      88,
+      23
+    ],
+    "raw_edge": "top",
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/07-p3-tight-highlight.png",
+    "background": "ground-truth/07-p3-tight-highlight.background.png",
+    "sha256": "29c228bfa8792777d11b9e07822a5eccef8ddd5249343a36ae7109bd916924a5",
+    "word": "いっこいっこ",
+    "bbox_xyxy": [
+      36,
+      14,
+      84,
+      23
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 3,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      34,
+      14,
+      88,
+      23
+    ],
+    "raw_edge": "top",
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/08-p4-tight-highlight.png",
+    "background": "ground-truth/08-p4-tight-highlight.background.png",
+    "sha256": "569579a1361cc4e0db55052285ef1c7910c0dc71e2a79960ef3865ca8914f597",
+    "word": "いっこいっこ",
+    "bbox_xyxy": [
+      36,
+      14,
+      84,
+      23
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 4,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      34,
+      14,
+      88,
+      23
+    ],
+    "raw_edge": "top",
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/09-phase-slip.png",
+    "background": "ground-truth/09-phase-slip.background.png",
+    "sha256": "fb1bb47041a26e365c9cd3a52e3d9dc481628e7358307ad0c5a1144c26668b75",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "forbid_partial",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 3,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": 60,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/10-two-unsafe-crossed-windows.png",
+    "background": "ground-truth/10-two-unsafe-crossed-windows.background.png",
+    "sha256": "7895d59cf5d51c75fc66c5f9eea40a96aee481944c66c36d1be81b0ecfcc65a8",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "forbid_partial",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 4,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": 64,
+    "foreign_column": true,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/11-visible-one-pixel-contamination.png",
+    "background": "ground-truth/11-visible-one-pixel-contamination.background.png",
+    "sha256": "ef83f1864c8b44a29f84a38966521b01b0047b3ebfbfb3eeddfc88951cfc6eb5",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "forbid_partial",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 3,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": true,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/12-target-transparent-hole.png",
+    "background": "ground-truth/12-target-transparent-hole.background.png",
+    "sha256": "cb970556130085bd94b0dd1635ed2b4bbfb04c7197e047836a8ccd234d282058",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "forbid_partial",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 2,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null,
+    "transparency": 162
+  },
+  {
+    "file": "input/13-unsupported-font-mask.png",
+    "background": "ground-truth/13-unsupported-font-mask.background.png",
+    "sha256": "30c2b736a1608b74a40a3197037b1bdc5b27f78663ad1bbda84757de4aeef8ac",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "forbid_partial",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 4,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": true,
+    "icon_box": null
+  },
+  {
+    "file": "input/14-random-background.png",
+    "background": "ground-truth/14-random-background.background.png",
+    "sha256": "93437dda00481fa9c5532a947fc8fff69f89736ce2e4f83e90d75b533e5e85be",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "forbid_partial",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 4,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null
+  },
+  {
+    "file": "input/rgb-03-p4-bilateral-shadow.png",
+    "background": "ground-truth/rgb-03-p4-bilateral-shadow.background.png",
+    "sha256": "20f179582563ad405e2a89d12f5f495c6ba1b6129b13a03f2503b1bbf3e2dbdb",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      23
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 4,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      20,
+      14,
+      111,
+      23
+    ],
+    "raw_edge": null,
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null,
+    "native_color": "RGB",
+    "source_colors": 1431
+  },
+  {
+    "file": "input/rgba-08-p4-tight-highlight.png",
+    "background": "ground-truth/rgba-08-p4-tight-highlight.background.png",
+    "sha256": "de3263ca9aa1d7685159015e0f669bbf4b20d97926e7203a598ead78602864a8",
+    "word": "いっこいっこ",
+    "bbox_xyxy": [
+      36,
+      14,
+      84,
+      23
+    ],
+    "expected": "one_complete_field",
+    "condition": "exact phase-aware background or explicit adversarial control",
+    "period": 4,
+    "vertical_period": null,
+    "shadow": true,
+    "window": [
+      34,
+      14,
+      88,
+      23
+    ],
+    "raw_edge": "top",
+    "phase_shift_at": null,
+    "foreign_column": false,
+    "one_pixel_corrupted": false,
+    "unknown_glyph": false,
+    "icon_box": null,
+    "native_color": "RGBA",
+    "source_colors": 1432
+  },
+  {
+    "file": "input/17-p4-tight-bottom-only.png",
+    "background": "ground-truth/17-p4-tight-bottom-only.background.png",
+    "sha256": "9bb8914f15538483ea4dc90f55e70250183ad80c909facd388928fe5b478ef1f",
+    "word": "うっかりうっかり",
+    "bbox_xyxy": [
+      32,
+      14,
+      96,
+      22
+    ],
+    "expected": "one_complete_field",
+    "condition": "only raw bottom stripe supports independently enclosed tight period",
+    "period": 4,
+    "raw_edge": "bottom",
+    "window": [
+      30,
+      14,
+      99,
+      22
+    ]
+  },
+  {
+    "file": "input/18-two-phase-shifted-independent-windows.png",
+    "background": "ground-truth/18-two-phase-shifted-independent-windows.background.png",
+    "sha256": "88590e59c22491fd6de9e64fd494b5e1dd9441ac17f2488f139d065c1ac9ec95",
+    "word": "",
+    "bbox_xyxy": [],
+    "expected": "two_independent_fields",
+    "condition": "genuine separate physical panel domains, same colours but phase shifted 1",
+    "expected_fields": [
+      {
+        "text": "項目選択",
+        "box": [
+          34,
+          14,
+          67,
+          23
+        ],
+        "domain": [
+          20,
+          81
+        ],
+        "absolute_phase_shift": 0
+      },
+      {
+        "text": "準備完了",
+        "box": [
+          116,
+          14,
+          149,
+          23
+        ],
+        "domain": [
+          102,
+          169
+        ],
+        "absolute_phase_shift": 1
+      }
+    ],
+    "period": 4,
+    "shadow": true
+  }
+]

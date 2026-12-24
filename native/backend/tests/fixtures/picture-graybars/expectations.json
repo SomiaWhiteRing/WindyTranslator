@@ -1,0 +1,62 @@
+[
+  {
+    "file": "input/01-opaque-twin-long-frame.png",
+    "background": "ground-truth/01-opaque-twin-long-frame.background.png",
+    "sha256": "0a31f192fcc1d6c4739d7c9166baff7ad05b97b2c1a780457039231d49484c74",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "one_complete_field",
+    "condition": "same glyph shape neighboring: physical continuation >=2 font heights"
+  },
+  {
+    "file": "input/02-same-short-glyph-shape.png",
+    "background": "ground-truth/02-same-short-glyph-shape.background.png",
+    "sha256": "389ccafb1c210cdb0104367548e7d99d696fa4f2af39cf4ae4ed835750c95254",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "forbid_partial",
+    "condition": "short full-height vertical glyph, ambiguous continuation"
+  },
+  {
+    "file": "input/rgb-01-opaque-twin-long-frame.png",
+    "background": "ground-truth/rgb-01-opaque-twin-long-frame.background.png",
+    "sha256": "0d922132786445672b03aadae2d0fbbdd3371afc53899d55a7903871c5b9c5b3",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "one_complete_field",
+    "condition": "same glyph shape neighboring: physical continuation >=2 font heights",
+    "native_color": "RGB",
+    "no_legacy_indexed_matcher": true
+  },
+  {
+    "file": "input/rgb-02-same-short-glyph-shape.png",
+    "background": "ground-truth/rgb-02-same-short-glyph-shape.background.png",
+    "sha256": "2530f16190488836cb15b2983cacca44efabe0c329e2b35f7bfab1621646bbd2",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "forbid_partial",
+    "condition": "short full-height vertical glyph, ambiguous continuation",
+    "native_color": "RGB",
+    "no_legacy_indexed_matcher": true
+  }
+]

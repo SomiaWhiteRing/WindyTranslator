@@ -1,9 +1,9 @@
 //! Exact bitmap cell recognition, independent of Tk, Pillow and numpy.
-//! Only publish complete runs on a reversible, indexed background.
+//! Only publish complete runs on independently reversible source pixels.
 use super::*;
-use crate::raster::{fingerprint, Raster};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use flate2::{write::ZlibEncoder, Compression};
+use crate::raster::{Raster, fingerprint};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use flate2::{Compression, write::ZlibEncoder};
 use rayon::prelude::*;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -12,6 +12,7 @@ use std::{
 };
 
 mod local;
+pub(crate) mod periodic;
 type Fonts = HashMap<(usize, usize), HashMap<Vec<u16>, char>>;
 fn insert(table: &mut Fonts, height: usize, ch: char, cols: Vec<u16>) {
     let ink = cols.iter().map(|v| v.count_ones()).sum::<u32>();
@@ -438,6 +439,123 @@ pub(crate) fn recognize_scoped(
 fn scan(img: &Raster, name: &str, fonts: &Fonts) -> Result<Vec<Value>> {
     scan_with_local(img, name, fonts, true)
 }
+// Compatibility search is still useful for the original whole-band exact
+// glyphs, but a full-height wall is geometry, not a character slot. Only
+// classify a slot when every nonempty column extends beyond the font band.
+pub(super) fn vertical_slot(mask: &[u16], size: usize) -> bool {
+    mask.iter().any(|&m| m != 0) && mask.iter().all(|&m| m == 0 || m == (1u16 << size) - 1)
+}
+pub(super) fn physical_wall_slot(
+    mask: &[u16],
+    x: usize,
+    y: usize,
+    size: usize,
+    height: usize,
+    pixel: impl Fn(usize, usize) -> Option<u32>,
+) -> bool {
+    let mut ink = false;
+    for (i, &m) in mask.iter().enumerate() {
+        if m == 0 {
+            continue;
+        }
+        if m != (1u16 << size) - 1 {
+            return false;
+        }
+        let xx = x + i;
+        let Some(color) = pixel(xx, y) else {
+            return false;
+        };
+        if (y..y + size).any(|j| pixel(xx, j) != Some(color)) {
+            return false;
+        }
+        let mut t = y;
+        let mut b = y + size;
+        while t > 0 && pixel(xx, t - 1) == Some(color) {
+            t -= 1;
+        }
+        while b < height && pixel(xx, b) == Some(color) {
+            b += 1;
+        }
+        if b - t < 2 * size {
+            return false;
+        }
+        ink = true;
+    }
+    ink
+}
+
+// A legacy exact mask may consist of multiple original colours, but if
+// colours differ *within* a glyph row, it can be arbitrary nearby art folded
+// into the mask. Independently prove opaque flat paper and one foreground
+// colour per row, retaining a genuine row gradient and actual glyph advances.
+fn proven_legacy_layout(
+    img: &Raster,
+    name: &str,
+    area: [i32; 4],
+    text: &str,
+    advances: Vec<usize>,
+    bg: u8,
+) -> Result<Option<Value>> {
+    let [l, t, r, b] = area.map(|n| n as usize);
+    let iw = img.image.width() as usize;
+    let width = r - l;
+    let height = b - t;
+    if l < 2 || r + 2 > iw || !img.opaque_index(bg) {
+        return Ok(None);
+    }
+    let Some(paper_rgba) = img.original_rgba_code(bg as u32) else {
+        return Ok(None);
+    };
+    let mut observed = Vec::new();
+    for j in t..b {
+        if [l - 2, l - 1, r, r + 1]
+            .iter()
+            .any(|&x| img.indices[j * iw + x] != bg)
+        {
+            return Ok(None);
+        }
+        let mut row = None;
+        for &v in &img.indices[j * iw + l..j * iw + r] {
+            if v == bg {
+                continue;
+            }
+            if !img.opaque_index(v)
+                || img.original_rgba_code(v as u32) == Some(paper_rgba)
+                || row.is_some_and(|old| old != v)
+            {
+                return Ok(None);
+            }
+            row = Some(v);
+        }
+        observed.push(row);
+    }
+    if observed.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let rows: Vec<u8> = observed
+        .iter()
+        .enumerate()
+        .map(|(j, c)| {
+            c.unwrap_or_else(|| {
+                observed
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, c)| c.map(|v| (j.abs_diff(k), v)))
+                    .min_by_key(|v| v.0)
+                    .unwrap()
+                    .1
+            })
+        })
+        .collect();
+    let mut layout = region(img, name, area, text)?;
+    layout["source_background"] = packed(&vec![bg; width * height])?.into();
+    layout["source_ink_rows"] = json!(rows);
+    layout["source_tracking"] = json!(0);
+    layout["advances"] = json!([advances]);
+    layout["exact_local"] = json!(true);
+    Ok(Some(layout))
+}
+
 fn scan_with_local(
     img: &Raster,
     name: &str,
@@ -450,6 +568,7 @@ fn scan_with_local(
         return Ok(vec![]);
     }
     let mut hits = vec![];
+    let mut legacy_layouts = BTreeMap::new();
     if img.original_indexed() && img.indices.len() == w * h {
         for size in [12usize, 10, 8] {
             if size > h {
@@ -492,12 +611,31 @@ fn scan_with_local(
                 while x < w {
                     let start = x;
                     let mut line = String::new();
+                    let mut advances = Vec::new();
+                    let mut ambiguous_vertical = false;
                     while let Some((width, c)) = widths.iter().find_map(|(width, font)| {
                         let c = *font.get(cols.get(x..x + width)?)?;
                         (c != '\0').then_some((*width, c))
                     }) {
+                        if physical_wall_slot(&cols[x..x + width], x, y, size, h, |xx, yy| {
+                            img.image
+                                .get_pixel_checked(xx as u32, yy as u32)
+                                .filter(|v| v[3] == 255)
+                                .map(|v| u32::from_le_bytes(v.0))
+                        }) {
+                            break;
+                        }
+                        ambiguous_vertical |= vertical_slot(&cols[x..x + width], size);
                         x += width;
                         line.push(c);
+                        advances.push(width);
+                    }
+                    if ambiguous_vertical {
+                        // A short solid stroke has no proof of decorative vs
+                        // textual role. Do not export it, or a suffix of this
+                        // same exact run; the independent local path can
+                        // recognize fields on the other side of real walls.
+                        continue;
                     }
                     if local::valid_japanese(&line)
                         && !cols[start.saturating_sub(3)..start].iter().any(|m| *m != 0)
@@ -513,7 +651,12 @@ fn scan_with_local(
                         if !hits.iter().any(|(b, _): &([i32; 4], String)| {
                             b[0] < area[2] && area[0] < b[2] && b[1] < area[3] && area[1] < b[3]
                         }) {
-                            hits.push((area, line));
+                            if let Some(layout) =
+                                proven_legacy_layout(img, name, area, &line, advances, bg)?
+                            {
+                                legacy_layouts.insert(area, layout);
+                                hits.push((area, line));
+                            }
                         }
                     } else {
                         x = start + 1;
@@ -533,7 +676,9 @@ fn scan_with_local(
             .iter()
             .any(|r| r["limits"] == json!(b) && r["text"] == t)
         {
-            rows.push(region(img, name, b, &t)?);
+            if let Some(layout) = legacy_layouts.remove(&b) {
+                rows.push(layout);
+            }
         }
     }
     rows.sort_by_key(|r| (raster::num(&r["y"]), raster::num(&r["x"])));

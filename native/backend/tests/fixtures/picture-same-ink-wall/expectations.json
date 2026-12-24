@@ -1,0 +1,62 @@
+[
+  {
+    "file": "input/index-01-opaque-twin-long-frame.png",
+    "background": "ground-truth/index-01-opaque-twin-long-frame.background.png",
+    "sha256": "0484a551dd0322b92ced90a442b3d213dd08ee1b7aa1b31dc0ea026007c087c9",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "one_complete_field",
+    "condition": "synthetic same-opaque-ink physical long/short vertical bars",
+    "native_color": "P8"
+  },
+  {
+    "file": "input/rgb-01-opaque-twin-long-frame.png",
+    "background": "ground-truth/rgb-01-opaque-twin-long-frame.background.png",
+    "sha256": "c4fe21f83c59132abaee16d7841e7cd8482414938cee3333d7d8c3cdc800d9f0",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "one_complete_field",
+    "condition": "synthetic same-opaque-ink physical long/short vertical bars",
+    "native_color": "RGB"
+  },
+  {
+    "file": "input/index-02-same-short-glyph-shape.png",
+    "background": "ground-truth/index-02-same-short-glyph-shape.background.png",
+    "sha256": "88acc4b0eca32581260b4b7ba91dfc94b250853230cdbdf228984c1fc79df150",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "forbid_partial",
+    "condition": "synthetic same-opaque-ink physical long/short vertical bars",
+    "native_color": "P8"
+  },
+  {
+    "file": "input/rgb-02-same-short-glyph-shape.png",
+    "background": "ground-truth/rgb-02-same-short-glyph-shape.background.png",
+    "sha256": "e413f755393eeae61e1968c2bc05cf12f2d355a7ad88c82d4190c5a1aedcc507",
+    "word": "項目選択",
+    "bbox_xyxy": [
+      44,
+      14,
+      76,
+      22
+    ],
+    "expected": "forbid_partial",
+    "condition": "synthetic same-opaque-ink physical long/short vertical bars",
+    "native_color": "RGB"
+  }
+]
