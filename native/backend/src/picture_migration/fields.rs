@@ -578,7 +578,13 @@ fn meaningful_single_context(chars: &[char]) -> bool {
 /// A single exact square may be a sprite or a runtime bank. It needs
 /// independent layout evidence: a measured slot, whole-image account, or a
 /// repeated aligned column containing a longer, proved companion.
-fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
+fn legitimate_short(
+    im: &ScanImage,
+    rs: &[ProvedLine],
+    i: usize,
+    roles: &[RoleEvidence],
+    column_cache: &mut [Option<Option<ColumnEvidence>>],
+) -> bool {
     let p = &rs[i];
     let txt = p.line.text();
     let chars: Vec<_> = txt.chars().filter(|c| !c.is_whitespace()).collect();
@@ -712,32 +718,242 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
             }
         }
     }
+    continuous_column(im, rs, i, roles, column_cache)
+}
+
+/// One actual, independently complete row eligible to witness list ownership.
+/// Shade is a measured pixel layer (including the native palette index), not
+/// an assumed default. Alternative font providers are only equivalent when
+/// the very same selected source codepoint and physical metrics are proved.
+#[derive(Clone)]
+struct ColumnEvidence {
+    lane: (usize, usize, u8),
+    limits: (usize, Option<usize>),
+    paper: PaperKind,
+    effects: (Option<PixelColor>, Option<PixelColor>),
+    faces: BTreeSet<(u8, bool)>,
+    multi: bool,
+}
+fn column_member(
+    im: &ScanImage,
+    rows: &[ProvedLine],
+    i: usize,
+    roles: &[RoleEvidence],
+) -> Option<ColumnEvidence> {
+    let p = &rows[i];
+    let paper = p.paper.as_ref()?;
+    let text = p.line.confirmed_text()?;
+    if text.contains([UNKNOWN, INLINE])
+        || p.issue.is_some()
+        || p.grid.is_some()
+        || !p.protected.is_empty()
+        || roles
+            .iter()
+            .any(|r| (protects(r.kind) || unsettled(r.kind)) && role_hits_source(r, p))
+        || super::joining::reserved_control(i, rows)
+        || crosses_baseline(im, p)
+        || !proof_ok(im, p)
+        || !complete_side(im, p, roles, true)
+        || !complete_side(im, p, roles, false)
+    {
+        return None;
+    }
+    let mut effects = (None, None);
+    for layer in &p.layers {
+        let dest = match layer.kind {
+            LayerKind::Primary => continue,
+            LayerKind::Shadow => &mut effects.0,
+            LayerKind::Outline => &mut effects.1,
+            _ => return None,
+        };
+        let color = *layer.colors.first()?;
+        if dest.is_some() || !layer.colors.iter().all(|&c| c == color) {
+            return None;
+        }
+        *dest = Some(color);
+    }
+    let mut faces: Option<BTreeSet<_>> = None;
+    let mut glyphs = 0;
+    for g in &p.line.letters {
+        let v = g.variant.as_ref()?;
+        if g.hit.shape.area == 0 && v.ch.is_whitespace() {
+            continue;
+        }
+        if g.hit.shape.area == 0 {
+            return None;
+        }
+        let equivalents = g
+            .hit
+            .shape
+            .variants
+            .iter()
+            .filter(|u| {
+                u.ch == v.ch
+                    && u.advance == v.advance
+                    && u.bearing == v.bearing
+                    && u.bold == v.bold
+                    && u.missing_column == v.missing_column
+                    && u.cropped_bottom == v.cropped_bottom
+                    && u.kind == v.kind
+            })
+            .map(|u| (u.face, u.bold))
+            .collect::<BTreeSet<_>>();
+        let common = faces.get_or_insert_with(|| equivalents.clone());
+        common.retain(|f| equivalents.contains(f));
+        if common.is_empty() {
+            return None;
+        }
+        glyphs += usize::from(v.ch.is_alphanumeric());
+    }
+    if glyphs == 0 || !p.line.letters.iter().any(|g| g.hit.shape.anchor) {
+        return None;
+    }
+    Some(ColumnEvidence {
+        lane: lane(im, p),
+        limits: (p.line.column_start, p.line.column_end),
+        paper: paper.kind,
+        effects,
+        faces: faces?,
+        multi: glyphs > 1,
+    })
+}
+fn column_cached(
+    im: &ScanImage,
+    rows: &[ProvedLine],
+    i: usize,
+    roles: &[RoleEvidence],
+    cache: &mut [Option<Option<ColumnEvidence>>],
+) -> Option<ColumnEvidence> {
+    cache[i]
+        .get_or_insert_with(|| column_member(im, rows, i, roles))
+        .clone()
+}
+fn same_column_domain(a: &ColumnEvidence, b: &ColumnEvidence) -> bool {
+    a.lane == b.lane && a.limits == b.limits && a.paper == b.paper && a.effects == b.effects
+}
+fn column_gap_clear(
+    im: &ScanImage,
+    a: &ProvedLine,
+    b: &ProvedLine,
+    roles: &[RoleEvidence],
+) -> bool {
+    if !same_surface(im, a, b) || horizontal_wall(im, a, b) {
+        return false;
+    }
+    let union = a.rect.union(b.rect);
+    let corridor = Rect::new(union.left, a.rect.bottom, union.right, b.rect.top);
+    !corridor.valid()
+        || !roles.iter().any(|r| {
+            if !protects(r.kind) && !unsettled(r.kind) {
+                return false;
+            }
+            let Some(inter) = r.rect.unwrap_or(corridor).intersect(corridor) else {
+                return false;
+            };
+            (inter.top..inter.bottom).any(|y| (inter.left..inter.right).any(|x| effect_at(r, x, y)))
+        })
+}
+/// Port the old continuous equal-pitch column warrant: a single visually
+/// complete longer label can establish the field ownership of distant short
+/// entries in the SAME actual list. A local window of three rows is not the
+/// entire list. The relation is not paragraph grouping or a reading override.
+fn continuous_column(
+    im: &ScanImage,
+    rs: &[ProvedLine],
+    i: usize,
+    roles: &[RoleEvidence],
+    cache: &mut [Option<Option<ColumnEvidence>>],
+) -> bool {
+    let p = &rs[i];
+    let sz = usize::from(p.line.size);
+    let Some(target) = column_cached(im, rs, i, roles, cache) else {
+        return false;
+    };
+    // Don't pre-filter bad rows (or a different shade) out of the physical
+    // lane: they break a chain rather than disappearing into an artificial gap.
     let column: Vec<_> = rs
         .iter()
         .enumerate()
-        .filter(|(_, q)| {
-            q.line.size == p.line.size
-                && q.rect.left.abs_diff(p.rect.left) <= 2
-                && q.paper.as_ref().map(|b| b.kind) == p.paper.as_ref().map(|b| b.kind)
-        })
+        .filter(|(_, q)| q.line.size == p.line.size && q.rect.left.abs_diff(p.rect.left) <= 2)
+        .map(|(j, _)| j)
         .collect();
-    for group in column.windows(3) {
-        let a = group[0].1;
-        let b = group[1].1;
-        let c = group[2].1;
-        let pitch = b.rect.top.saturating_sub(a.rect.top);
-        if group.iter().any(|(j, _)| *j == i)
-            && group.iter().any(|(_, r)| r.line.letters.len() > 1)
-            && (sz..=sz * 3 / 2).contains(&pitch)
-            && c.rect.top.saturating_sub(b.rect.top).abs_diff(pitch) <= 1
-            && same_surface(im, a, b)
-            && same_surface(im, b, c)
-        {
-            return true;
+    let Some(pos) = column.iter().position(|&j| j == i) else {
+        return false;
+    };
+    if !column.iter().any(|&j| {
+        rs[j]
+            .line
+            .letters
+            .iter()
+            .filter(|g| g.hit.shape.area > 0 && g.ch().is_some_and(char::is_alphanumeric))
+            .count()
+            > 1
+    }) {
+        return false;
+    }
+    let duplicate = |j: usize| {
+        j.checked_sub(1)
+            .is_some_and(|k| rs[column[k]].line.top.abs_diff(rs[column[j]].line.top) <= 1)
+            || j + 1 < column.len()
+                && rs[column[j + 1]].line.top.abs_diff(rs[column[j]].line.top) <= 1
+    };
+    if duplicate(pos) {
+        return false;
+    }
+    for start in 0..=pos.min(column.len().saturating_sub(2)) {
+        if start + 2 >= column.len() {
+            break;
+        }
+        let (a, b) = (column[start], column[start + 1]);
+        // Whole-column tolerance is relative to the first source row, not
+        // an accumulating +/-1 drift at every step.
+        let first = rs[a].rect.top;
+        let pitch = rs[b].rect.top.saturating_sub(first);
+        if !(sz..=sz * 3 / 2).contains(&pitch) {
+            continue;
+        }
+        let Some(head) = column_cached(im, rs, a, roles, cache) else {
+            continue;
+        };
+        if duplicate(start) || !same_column_domain(&target, &head) {
+            continue;
+        }
+        let mut common = head.faces.clone();
+        let mut multi = head.multi;
+        let mut prev = a;
+        for j in start + 1..column.len() {
+            let k = column[j];
+            if duplicate(j)
+                || rs[k]
+                    .rect
+                    .top
+                    .abs_diff(first.saturating_add((j - start).saturating_mul(pitch)))
+                    > 1
+            {
+                break;
+            }
+            let Some(next) = column_cached(im, rs, k, roles, cache) else {
+                break;
+            };
+            if !same_column_domain(&target, &next)
+                || !column_gap_clear(im, &rs[prev], &rs[k], roles)
+            {
+                break;
+            }
+            common.retain(|f| next.faces.contains(f));
+            if common.is_empty() {
+                break;
+            }
+            multi |= next.multi;
+            if j - start >= 2 && j >= pos && multi {
+                return true;
+            }
+            prev = k;
         }
     }
     false
 }
+
 fn crosses_baseline(im: &ScanImage, p: &ProvedLine) -> bool {
     for l in &p.line.letters {
         let g = &l.hit;
@@ -1778,6 +1994,7 @@ pub(super) fn fields(
     }
     groups.sort_by_key(|(ids, _, _, _)| ids[0]);
     let mut result = Vec::new();
+    let mut column_cache = vec![None; rows.len()];
     for (members, proposed_kind, missing, extra) in groups {
         let rect = members
             .iter()
@@ -1863,7 +2080,7 @@ pub(super) fn fields(
                     p.rect,
                 ));
             }
-            if members.len() == 1 && !legitimate_short(im, &rows, i) {
+            if members.len() == 1 && !legitimate_short(im, &rows, i, roles, &mut column_cache) {
                 issues.push(why(
                     "ownership",
                     "isolated cell has no warranted field boundary",
@@ -2053,9 +2270,21 @@ mod field_evidence_tests {
         let a = add(&mut im, 7, 5, "木");
         let b = add(&mut im, 7, 17, "広場");
         let rows = [a, b];
-        assert!(legitimate_short(&im, &rows, 0));
+        assert!(legitimate_short(
+            &im,
+            &rows,
+            0,
+            &[],
+            &mut vec![None; rows.len()]
+        ));
         im.rgba[2] = PEN;
-        assert!(!legitimate_short(&im, &rows, 0));
+        assert!(!legitimate_short(
+            &im,
+            &rows,
+            0,
+            &[],
+            &mut vec![None; rows.len()]
+        ));
         assert!(meaningful_single_context(&['【', '木', '】']));
         assert!(!meaningful_single_context(&['━', '木', '】']));
         assert!(meaningful_single_context(&['ア', 'ー']));
@@ -2298,6 +2527,202 @@ mod pipeline_regressions {
             .map(|l| paper::prove_line(im, l, &SystemTables::default(), "synthetic"))
             .collect();
         super::fields(im, rows, &[]).unwrap()
+    }
+    // Real licensed 8px cells; the source has an independently observed +1
+    // cast. No game text or prepared glyph hits enters the detector.
+    fn column_source(mode: &str) -> (ScanImage, GlyphCatalog, Vec<(usize, usize, &'static str)>) {
+        let (x, start, pitch) = (14, 5, 12);
+        let labels = [
+            "森", "海", "鳥", "雲", "雪", "確認", "風", "花", "道", "星", "月",
+        ];
+        let mut items: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, &word)| {
+                (
+                    x,
+                    start + pitch * i,
+                    if mode == "all-short" && i == 5 {
+                        "城"
+                    } else {
+                        word
+                    },
+                )
+            })
+            .collect();
+        if mode == "missing" {
+            items.remove(3);
+        }
+        let cat = inventory("森海鳥雲雪確認風花道星月城");
+        let base = photo(&cat, &items, 89, 145);
+        let (w, h) = (base.width, base.height);
+        let mut palette = base.palette.clone();
+        palette.extend([[44, 71, 60, 255], [52, 82, 92, 255], [206, 129, 45, 255]]);
+        let ink = base.indices.as_ref().unwrap();
+        let mut pixels = ink.clone();
+        for y in 1..h {
+            for x in 1..w {
+                let i = y * w + x;
+                if ink[i] == 0 && ink[i - w - 1] == 1 {
+                    pixels[i] =
+                        if mode == "cast" && (start + 3 * pitch..start + 4 * pitch).contains(&y) {
+                            4
+                        } else {
+                            3
+                        };
+                }
+            }
+        }
+        if mode == "damaged" {
+            // Damage one real cell but leave the neighbouring original
+            // labels and even its external cast untouched.
+            for yy in start + 3 * pitch + 2..start + 3 * pitch + 6 {
+                for xx in x + 1..x + 7 {
+                    pixels[yy * w + xx] = 0;
+                }
+            }
+        }
+        if mode == "wall" {
+            for x in 0..w {
+                pixels[(start + 2 * pitch + 9) * w + x] = 5;
+            }
+        }
+        let im = ScanImage::new(
+            w,
+            h,
+            pixels.iter().map(|&i| palette[i as usize]).collect(),
+            Some(pixels),
+            palette,
+            true,
+            base.transform,
+        )
+        .unwrap();
+        (im, cat, items)
+    }
+    #[test]
+    fn distant_exact_cells_require_one_independently_proved_continuous_label_column() {
+        for mode in [
+            "intact",
+            "missing",
+            "damaged",
+            "cast",
+            "wall",
+            "all-short",
+            "protected",
+            "uncertain-role",
+            "protected-gap",
+        ] {
+            let (im, cat, items) = column_source(mode);
+            let hits = locator::locate(&im, &cat).unwrap();
+            let lines = joining::join(&im, &hits, &cat).unwrap();
+            let rows: Vec<_> = lines
+                .iter()
+                .map(|l| paper::prove_line(&im, l, &SystemTables::default(), "synthetic-column"))
+                .collect();
+            let roles = match mode {
+                "protected" | "uncertain-role" | "protected-gap" => vec![RoleEvidence {
+                    kind: if mode == "uncertain-role" {
+                        RoleKind::Unknown
+                    } else {
+                        RoleKind::ProgramCell
+                    },
+                    rect: Some(if mode == "protected-gap" {
+                        Rect::new(14, 38, 22, 40)
+                    } else {
+                        Rect::new(14, 65, 31, 74)
+                    }),
+                    mask: None,
+                    detail: "independent source control".into(),
+                }],
+                _ => vec![],
+            };
+            let fields = super::fields(&im, rows, &roles).unwrap();
+            let first_y = match mode {
+                "missing" | "damaged" | "cast" => 53,
+                "wall" | "protected-gap" => 41,
+                "intact" => 5,
+                _ => usize::MAX,
+            };
+            let expected = items
+                .iter()
+                .filter(|r| r.1 >= first_y)
+                .map(|&(x, y, word)| (x, y, word))
+                .collect::<Vec<_>>();
+            // Each exact slot is an independent fixed field, never a
+            // paragraph or a speculative merged set of visible characters.
+            let confirmed = fields
+                .iter()
+                .filter(|f| f.status == FieldStatus::Confirmed)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                confirmed
+                    .iter()
+                    .map(|f| (f.rect.left, f.rect.top, f.text.as_str()))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{mode}: {:?}",
+                fields
+                    .iter()
+                    .map(|f| (&f.text, f.rect, f.status, &f.issues))
+                    .collect::<Vec<_>>()
+            );
+            for f in confirmed {
+                assert_eq!(f.lines.len(), 1, "{mode}");
+                assert!(f.issues.is_empty(), "{mode}");
+                let row = &f.lines[0];
+                assert!(super::proof_ok(&im, row));
+                let x0 = f.rect.left;
+                let y0 = f.rect.top;
+                let x1 = x0 + 8 * f.text.chars().count();
+                let y1 = y0 + 8;
+                let shadow = row
+                    .layers
+                    .iter()
+                    .find(|v| v.kind == LayerKind::Shadow)
+                    .unwrap();
+                // The complete visible original source primary (& cast)
+                // must be exactly the native raster in this real slot.
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        let ix = im.pixel(x, y).unwrap().index.unwrap();
+                        assert_eq!(row.ink.get(x, y), ix == 1, "primary {mode} ({x},{y})");
+                        assert_eq!(
+                            shadow.mask.get(x, y),
+                            matches!(ix, 3 | 4),
+                            "cast {mode} ({x},{y})"
+                        );
+                    }
+                }
+            }
+            if mode == "protected" {
+                assert!(fields
+                    .iter()
+                    .any(|f| f.text == "確認" && f.status == FieldStatus::Protected));
+            }
+        }
+    }
+    #[test]
+    fn duplicate_physical_baselines_cannot_carry_column_ownership() {
+        let (im, cat, _) = column_source("intact");
+        let hits = locator::locate(&im, &cat).unwrap();
+        let mut rows: Vec<_> = joining::join(&im, &hits, &cat)
+            .unwrap()
+            .iter()
+            .map(|l| paper::prove_line(&im, l, &SystemTables::default(), "synthetic-column"))
+            .collect();
+        rows.sort_by_key(|p| (p.rect.top, p.rect.left));
+        rows.insert(3, rows[3].clone());
+        let mut cache = vec![None; rows.len()];
+        assert!(!super::continuous_column(&im, &rows, 0, &[], &mut cache));
+        assert!(!super::continuous_column(&im, &rows, 3, &[], &mut cache));
+        assert!(!super::continuous_column(&im, &rows, 4, &[], &mut cache));
+        assert!(super::continuous_column(
+            &im,
+            &rows,
+            rows.len() - 1,
+            &[],
+            &mut cache
+        ));
     }
     fn twelve_source(
         rows: &[(usize, usize, &str)],
