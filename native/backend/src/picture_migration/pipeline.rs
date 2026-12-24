@@ -148,6 +148,127 @@ pub(crate) fn exchange_row(field: &render::VerifiedField, resource: &Resource) -
     Ok(value)
 }
 
+// An opt-in diagnosis for the isolated test binary, not a product logging
+// or recognition input. It observes only bounded, explicitly listed assets
+// from the same naturally scanned frame and writes to the fresh test output.
+#[cfg(test)]
+mod isolated_trace {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeSet, path::PathBuf, sync::OnceLock};
+    struct Capture {
+        names: BTreeSet<String>,
+        directory: PathBuf,
+    }
+    static CAPTURE: OnceLock<Capture> = OnceLock::new();
+    pub(super) fn start(manifest: &Path, directory: &Path) -> Result<()> {
+        let bytes = fs::read(manifest)?;
+        ensure!(bytes.len() <= 131072, "trace list too large");
+        let list: Vec<String> = serde_json::from_slice(&bytes)?;
+        ensure!(
+            !list.is_empty() && list.len() <= 128,
+            "trace list must name one to 128 actual resources"
+        );
+        let names = list
+            .into_iter()
+            .map(|name| {
+                let p = Path::new(&name);
+                ensure!(
+                    !name.is_empty()
+                        && !p.is_absolute()
+                        && p.components()
+                            .all(|c| matches!(c, std::path::Component::Normal(_))),
+                    "trace resource must be an exact relative catalog name"
+                );
+                Ok(name)
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        fs::create_dir(directory)?;
+        ensure!(
+            CAPTURE
+                .set(Capture {
+                    names,
+                    directory: directory.to_owned()
+                })
+                .is_ok(),
+            "trace already configured"
+        );
+        Ok(())
+    }
+    fn variant(v: &GlyphVariant) -> Value {
+        json!({"ch":v.ch,"face":v.face,"bearing":v.bearing,"advance":v.advance,
+            "bold":v.bold,"kind":v.kind,"cropped_bottom":v.cropped_bottom,"missing_column":v.missing_column})
+    }
+    fn hit(h: &GlyphHit) -> Value {
+        json!({"left":h.left,"right":h.right,"top":h.top,"height":h.shape.height,
+            "columns":h.shape.columns,"shape_area":h.shape.area,"anchor":h.shape.anchor,
+            "clipped":h.shape.clipped,"baseline":h.baseline,"nominal_size":h.line_size,
+            "planes":h.planes.iter().map(|v|format!("{v:?}")).collect::<Vec<_>>(),
+            "variants":h.shape.variants.iter().map(variant).collect::<Vec<_>>()})
+    }
+    pub(super) fn rows(
+        resource: &Resource,
+        image: &ScanImage,
+        proved: &[ProvedLine],
+    ) -> Option<Vec<Value>> {
+        let cfg = CAPTURE.get()?;
+        if !cfg.names.contains(&resource.name) {
+            return None;
+        }
+        Some(proved.iter().map(|p|{
+            let l=&p.line;
+            let letters=l.letters.iter().map(|g|{
+                let mut v=hit(&g.hit);
+                v["selected"]=g.variant.as_ref().map(variant).unwrap_or(Value::Null);
+                v["unresolved"]=json!(g.unresolved);
+                v["origin"]=json!(g.origin());v["end"]=json!(g.end());v["dy"]=json!(g.dy);
+                v
+            }).collect::<Vec<_>>();
+            json!({"text":l.text(),"confirmed_text":l.confirmed_text(),"top":l.top,"size":l.size,
+                "nominal_box":l.rect(),"column_start":l.column_start,"column_end":l.column_end,
+                "strip":l.strip,"unknown":l.unread,"letters":letters,
+                "proof_rect":p.rect,"physical_proof_rect":physical_rect(image,p.rect).ok(),
+                "proof_issue":p.issue,"paper_kind":p.paper.as_ref().map(|v|v.kind),
+                "primary":p.ink,"layers":p.layers.iter().map(|v|json!({"kind":v.kind,"mask":v.mask})).collect::<Vec<_>>(),
+                "protected":p.protected})
+        }).collect())
+    }
+    pub(super) fn finish(
+        resource: &Resource,
+        plan: &AssetPlan,
+        image: &ScanImage,
+        frame: FrameSpec,
+        shared: bool,
+        locator_hits: &[GlyphHit],
+        rows: Option<Vec<Value>>,
+        groups: &[FieldProposal],
+    ) -> Result<()> {
+        let Some(rows) = rows else { return Ok(()) };
+        let cfg = CAPTURE.get().context("missing trace config")?;
+        let digest = format!("{:x}", Sha256::digest(resource.name.as_bytes()));
+        let name = format!(
+            "{digest}-{}-{}-{}.json",
+            frame.rect.left,
+            frame.rect.top,
+            if shared { "shared" } else { "initial" }
+        );
+        let grouped=groups.iter().map(|p|json!({"text":p.text,"rect":p.rect,"physical_rect":physical_rect(image,p.rect).ok(),"status":p.status,
+            "kind":p.kind,"issues":p.issues,"rows":p.lines.iter().map(|l|json!({"text":l.line.text(),"rect":l.rect,"issue":l.issue})).collect::<Vec<_>>() })).collect::<Vec<_>>();
+        save(
+            &cfg.directory.join(name),
+            &json!({"source":plan.identity,"frame":frame,"transform":image.transform,
+            "phase":if shared{"shared"}else{"initial"},"locator_hit_count":locator_hits.len(),
+            "locator_hits_truncated":locator_hits.len()>20000,
+            "locator_hits":locator_hits.iter().take(20000).map(hit).collect::<Vec<_>>(),
+            "chosen_lines":rows,"groups":grouped}),
+        )
+    }
+}
+#[cfg(test)]
+pub(crate) fn start_isolated_trace(manifest: &Path, directory: &Path) -> Result<()> {
+    isolated_trace::start(manifest, directory)
+}
+
 /// Natural per-source entry. No prepared hits, guessed text, or existing layout
 /// can be injected in this path.
 fn scan_source_in_context(
@@ -253,6 +374,8 @@ fn scan_source_in_context(
             p.protected.extend(decorations);
             proved.push(p);
         }
+        #[cfg(test)]
+        let trace_rows = isolated_trace::rows(resource, &image, &proved);
         let cells = super::grid::recover(
             &image,
             &proved,
@@ -262,6 +385,17 @@ fn scan_source_in_context(
         )?;
         super::grid::integrate(&mut proved, cells);
         let fields = fields::fields(&image, proved, &local_roles)?;
+        #[cfg(test)]
+        isolated_trace::finish(
+            resource,
+            plan,
+            &image,
+            frame,
+            shared.is_some(),
+            &hits,
+            trace_rows,
+            &fields,
+        )?;
         for p in fields {
             if p.status == FieldStatus::Confirmed {
                 match render::certify_with_peers(

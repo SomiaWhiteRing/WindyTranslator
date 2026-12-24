@@ -57,6 +57,15 @@ fn actual_isolated_picture_scan() -> Result<()> {
         .num_threads(workers)
         .build_global()?;
     std::fs::create_dir(&dest)?;
+    if let Some(manifest) = std::env::var_os("WINDY_SCAN_TRACE_NAMES") {
+        let manifest = PathBuf::from(manifest).canonicalize()?;
+        ensure!(
+            !manifest.starts_with(&game) && !manifest.starts_with(&modules),
+            "trace manifest is not an isolated test input"
+        );
+        crate::picture_migration::pipeline::start_isolated_trace(&manifest, &dest.join("trace"))?;
+    }
+
     let mut p = Paths::new(&dest, &game)?;
     p.pictures = dest.join("c");
     let (queue, _rx) = std::sync::mpsc::channel();
