@@ -49,3 +49,5 @@ pub(crate) mod write_gate;
 pub(crate) mod runtime;
 pub(crate) mod catalog_export;
 pub(crate) mod selection;
+
+pub(crate) mod manual;
