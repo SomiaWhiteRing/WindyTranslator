@@ -72,7 +72,63 @@ pub fn browse() -> Option<String> {
     None
 }
 pub fn detect_encoding(p: &Paths, modules: &Path) -> Result<String> {
-    detect_with_player(&p.game, &modules.join("EasyRPG/Player.exe"))
+    let declared = declared_encoding(&p.game.join("RPG_RT.ini"))?;
+    let detected = detect_with_player(&p.game, &modules.join("EasyRPG/Player.exe"))?;
+    if let Some(code) = declared {
+        ensure!(
+            code == detected,
+            "RPG_RT.ini 声明的源编码是 {code}，EasyRPG 根据数据库推测为 {detected}。为避免导出乱码，已停止本步骤。请在专业模式的「导出设置」选择这份游戏的实际源编码后重试。"
+        );
+    }
+    Ok(detected)
+}
+
+// The INI keys are ASCII even when unrelated values (e.g. GameTitle) are
+// legacy-encoded. Never infer the LCF encoding from the INI text encoding.
+fn declared_encoding(path: &Path) -> Result<Option<String>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("无法读取源编码声明 RPG_RT.ini"),
+    };
+    ensure!(!bytes.contains(&0) && !bytes.starts_with(b"\xff\xfe") && !bytes.starts_with(b"\xfe\xff"),
+        "RPG_RT.ini 不是可识别的单字节或 UTF-8 文本。请在「导出设置」手动选择实际源编码后重试。");
+    let text = String::from_utf8_lossy(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes));
+    let mut easy = false;
+    let mut declared = None;
+    for line in text.split(['\r', '\n']) {
+        let line = line.trim();
+        if line.starts_with([';', '#']) {
+            continue;
+        }
+        if let Some(head) = line.strip_prefix('[') {
+            // inih ends the section at its first ']' and keeps the previous
+            // section when a malformed header has no closing bracket.
+            if let Some((section, _)) = head.split_once(']') {
+                // A whitespace-prefixed ';' ends inih's bracket search early.
+                if !section.as_bytes().windows(2).any(|w| w[0].is_ascii_whitespace() && w[1] == b';') {
+                    easy = section.eq_ignore_ascii_case("EasyRPG");
+                }
+            }
+        } else if let Some((key, value)) = line.split_once(['=', ':']) {
+            if !easy || !key.trim().eq_ignore_ascii_case("Encoding") {
+                continue;
+            }
+            let value = value.split([';', '#']).next().unwrap_or("").trim();
+            let code = match value.parse::<u32>() {
+                _ if value.is_empty() || value.eq_ignore_ascii_case("auto") => None,
+                Ok(0) => None,
+                Ok(n) if codec(&n.to_string()).is_ok() => Some(n.to_string()),
+                _ => bail!("RPG_RT.ini 中的源编码声明 {value:?} 无法确认。请在「导出设置」手动选择实际源编码后重试。"),
+            };
+            ensure!(
+                declared.as_ref().is_none_or(|old| old == &code),
+                "RPG_RT.ini 中有互相冲突的源编码声明。请在「导出设置」手动选择实际源编码后重试。"
+            );
+            declared = Some(code);
+        }
+    }
+    Ok(declared.flatten())
 }
 pub(crate) fn detect_with_player(game: &Path, player: &Path) -> Result<String> {
     let output = command(player)
@@ -851,3 +907,119 @@ pub fn notify(success: bool) {
 }
 #[cfg(not(windows))]
 pub fn notify(_: bool) {}
+
+#[cfg(test)]
+mod source_encoding_tests {
+    use super::*;
+    fn fixture(temp: &Path) -> Result<Paths> {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/source_encoding_conflict");
+        let game = temp.join("game");
+        fs::create_dir(&game)?;
+        for name in ["RPG_RT.ini", "RPG_RT.ldb", "RPG_RT.lmt", "Map0001.lmu"] {
+            fs::copy(source.join(name), game.join(name))?;
+        }
+        Paths::new(temp, &game)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn auto_detection_rejects_conflict_and_preserves_matching_codepages() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir()?;
+        let p = fixture(temp.path())?;
+        let modules = temp.path().join("modules");
+        let player = modules.join("EasyRPG/Player.exe");
+        fs::create_dir_all(player.parent().unwrap())?;
+        let ini = p.game.join("RPG_RT.ini");
+        for (code, detector) in [
+            ("932", "ibm-943_P15A-2003"),
+            ("936", "windows-936-2000"),
+            ("950", "Big5"),
+            ("1252", "ibm-5348_P100-1997"),
+            ("65001", "UTF-8"),
+        ] {
+            // Deterministic stand-in for the detector process on Unix. This
+            // tests the Windy guard, not EasyRPG's detection accuracy.
+            fs::write(&player, format!("#!/bin/sh\nprintf '%s\\n' '{detector}'\n"))?;
+            fs::set_permissions(&player, fs::Permissions::from_mode(0o755))?;
+            fs::write(&ini, format!("[EasyRPG]\nEncoding={code}"))?;
+            assert_eq!(detect_encoding(&p, &modules)?, code);
+            let other = if code == "932" { "1252" } else { "932" };
+            fs::write(&ini, format!("[EasyRPG]\nEncoding={other}"))?;
+            let error = detect_encoding(&p, &modules).unwrap_err().to_string();
+            assert!(error.contains(code) && error.contains(other), "{error}");
+            fs::remove_file(&ini)?;
+            assert_eq!(detect_encoding(&p, &modules)?, code);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn bundled_player_conflict_with_synthetic_lcf() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let p = fixture(temp.path())?;
+        let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
+        let guess = detect_with_player(&p.game, &modules.join("EasyRPG/Player.exe"))?;
+        let ini = p.game.join("RPG_RT.ini");
+        // The pinned Linux detector guessed 1252 on this fixture. Do not
+        // hard-code the guess: ICU versions/platforms may improve it.
+        let declared = if guess == "932" { "1252" } else { "932" };
+        fs::write(&ini, format!("[EasyRPG]\nEncoding={declared}"))?;
+        let error = detect_encoding(&p, &modules).unwrap_err().to_string();
+        assert!(error.contains(&guess) && error.contains(declared));
+        fs::write(&ini, format!("[EasyRPG]\nEncoding={guess}"))?;
+        assert_eq!(detect_encoding(&p, &modules)?, guess);
+        fs::remove_file(&ini)?;
+        assert_eq!(detect_encoding(&p, &modules)?, guess);
+        Ok(())
+    }
+
+    #[test]
+    fn numeric_hint_is_scoped_to_easyrpg_and_binary_safe() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("RPG_RT.ini");
+        assert_eq!(declared_encoding(&path)?, None);
+        for value in ["932", "936", "950", "949", "874", "1250", "1251", "1252", "65001"] {
+            let mut raw = b"\xef\xbb\xbf[RPG_RT]\r\nGameTitle=\x83\x51\x81\x5b\r\nEncoding=936\r\n[eAsYrPg]\r\n; Encoding=950\r\n".to_vec();
+            raw.extend_from_slice(format!(" encoding = {value} ; test\r\n[Other]\nEncoding=1252\n").as_bytes());
+            fs::write(&path, raw)?;
+            assert_eq!(declared_encoding(&path)?.as_deref(), Some(value));
+        }
+        Ok(())
+    }
+    #[test]
+    fn unset_automatic_and_conflicting_declarations() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("RPG_RT.ini");
+        for value in ["0", "", "AUTO"] {
+            fs::write(&path, format!("[EasyRPG]\r\nEncoding={value}\r\n"))?;
+            assert_eq!(declared_encoding(&path)?, None);
+        }
+        fs::write(&path, "[EasyRPG]\nEncoding=932\n[EasyRPG]\nEncoding=932")?;
+        assert_eq!(declared_encoding(&path)?.as_deref(), Some("932"));
+        for (first, second) in [("auto", "932"), ("932", "0"), ("0", "932")] {
+            fs::write(&path, format!("[EasyRPG]\nEncoding={first}\nEncoding={second}"))?;
+            assert!(declared_encoding(&path).is_err());
+        }
+        fs::write(&path, "[EasyRPG]\nEncoding=932\nEncoding=1252")?;
+        assert!(declared_encoding(&path).is_err());
+        fs::write(&path, "[Other]\rEncoding=950\r[EasyRPG]\r# Encoding=1252\rEncoding:00932 ; explicit")?;
+        assert_eq!(declared_encoding(&path)?.as_deref(), Some("932"));
+        fs::write(&path, "[EasyRPG] trailing text\r[Other\rEncoding:932")?;
+        assert_eq!(declared_encoding(&path)?.as_deref(), Some("932"));
+        fs::write(&path, "[EasyRPG]\n[Other ; ]\nEncoding=932")?;
+        assert_eq!(declared_encoding(&path)?.as_deref(), Some("932"));
+        fs::write(&path, "[EasyRPG]\n[Other # ]\nEncoding=932")?;
+        assert_eq!(declared_encoding(&path)?, None);
+        fs::write(&path, "[ EasyRPG ]\rEncoding=932")?;
+        assert_eq!(declared_encoding(&path)?, None);
+        fs::write(&path, b"\xff\xfe[\0E\0")?;
+        assert!(declared_encoding(&path).is_err());
+        fs::write(&path, b"[EasyRPG]\nEncoding=932\0")?;
+        assert!(declared_encoding(&path).is_err());
+        fs::write(&path, "[EasyRPG]\nEncoding=1256")?;
+        assert!(declared_encoding(&path).is_err());
+        Ok(())
+    }
+}
