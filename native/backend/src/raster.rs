@@ -1,15 +1,15 @@
 //! Lossless RM2k image IO and EasyRPG Kai bitmap rendering.
 use crate::{engine, project::*, storage::*};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{bail, ensure, Context, Result};
 use blake2::{
+    digest::{consts::U32, Digest},
     Blake2b,
-    digest::{Digest, consts::U32},
 };
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use image::RgbaImage;
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     fs,
     io::{BufRead, BufReader, Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -247,13 +247,6 @@ impl Raster {
             .get(index as usize)
             .is_some_and(|p| p[3] == 255)
     }
-    pub(crate) fn original_rgba_code(&self, v: u32) -> Option<[u8; 4]> {
-        if self.direct_color() {
-            Some(v.to_le_bytes())
-        } else {
-            self.palette.get(usize::try_from(v).ok()?).copied()
-        }
-    }
     pub(crate) fn direct_color(&self) -> bool {
         matches!(
             self.format,
@@ -446,42 +439,8 @@ impl Raster {
             )?;
             let (_, exact) =
                 self.local_colors([x * scale, y * scale, (x + w) * scale, (y + h) * scale])?;
-            if region["exact_local"] == true && region.get("source_period").is_some() {
-                ensure!(
-                    declared.starts_with(&exact) && declared.len() <= 256,
-                    "真彩周期原始颜色前缀改变"
-                );
-                let mut seen: HashSet<u32> = exact.iter().copied().collect();
-                for &c in &declared[exact.len()..] {
-                    ensure!(
-                        c.to_le_bytes()[3] == 255 && seen.insert(c),
-                        "周期追加色须不透明且唯一"
-                    );
-                }
-                let source = unpack(&region["source_background"])?;
-                let mut next = exact.len();
-                let mut added = HashSet::new();
-                for v in source {
-                    let v = v as usize;
-                    ensure!(v < declared.len(), "原周期底色缺失");
-                    if v >= exact.len() && added.insert(v) {
-                        ensure!(v == next, "周期追加色须按原独立底纹顺序");
-                        next += 1;
-                    }
-                }
-                ensure!(next == declared.len(), "周期追加色没有原底纹证据");
-                // The periodic proof below rechecks all added colours
-                // against independent raw sides/columns, including hidden ink.
-                Some(
-                    declared
-                        .into_iter()
-                        .map(u32::to_le_bytes)
-                        .collect::<Vec<_>>(),
-                )
-            } else {
-                ensure!(declared == exact, "真彩局部颜色与原图不符");
-                Some(exact.into_iter().map(u32::to_le_bytes).collect::<Vec<_>>())
-            }
+            ensure!(declared == exact, "真彩局部颜色与原图不符");
+            Some(exact.into_iter().map(u32::to_le_bytes).collect::<Vec<_>>())
         } else {
             ensure!(
                 region.get("local_colors").is_none(),
@@ -496,11 +455,6 @@ impl Raster {
                 .unwrap_or(&region["background"]),
         )?;
         let exact_local = region["exact_local"] == true;
-        let mut periodic = None;
-        ensure!(
-            exact_local || region.get("source_period").is_none(),
-            "周期须有完整源证据"
-        );
         if exact_local {
             ensure!(
                 scale == 1 && w > 0 && h > 0 && h <= 16 && paper.len() == w as usize * h as usize,
@@ -512,58 +466,12 @@ impl Raster {
             let is_ink = |i: usize| mask.get(i / 8).is_some_and(|v| v & (128 >> (i % 8)) != 0);
             ensure!(mask.len() * 8 >= w as usize * h as usize, "缺少原字掩模");
             let row_size = w as usize;
-            if let Some(meta) = region.get("source_period") {
-                use crate::recognition::periodic::{PeriodEvidence, PeriodProfile};
-                ensure!(
-                    region.get("source_window").is_none() && region["manual_solid"] != true,
-                    "周期与单色校验不能混用"
-                );
-                let p = meta["period"].as_u64().context("缺少原周期")? as usize;
-                ensure!((2..=4).contains(&p) && row_size >= p, "原周期不支持");
-                let [left, right]: [usize; 2] = serde_json::from_value(meta["domain"].clone())?;
-                let evidence = match meta["evidence"].as_str() {
-                    Some("bilateral") => PeriodEvidence::Bilateral,
-                    Some("top") => PeriodEvidence::WindowTop,
-                    Some("bottom") => PeriodEvidence::WindowBottom,
-                    _ => bail!("缺少周期证据类型"),
-                };
-                let code = |v: u8| -> Result<u32> {
-                    if let Some(c) = local.as_ref() {
-                        Ok(u32::from_le_bytes(
-                            *c.get(v as usize).context("缺少原周期色")?,
-                        ))
-                    } else {
-                        Ok(v as u32)
-                    }
-                };
-                let mut cols = Vec::new();
-                for row in paper.chunks_exact(row_size) {
-                    let mut phases = [None; 4];
-                    for (i, c) in row.iter().enumerate() {
-                        let q = &mut phases[(x as usize + i) % p];
-                        let c = code(*c)?;
-                        ensure!(!q.is_some_and(|v| v != c), "原周期相位不一致");
-                        *q = Some(c);
-                    }
-                    for v in &phases[..p] {
-                        cols.push(v.context("缺少源绝对相位")?);
-                    }
-                }
-                periodic = Some(PeriodProfile {
-                    period: p,
-                    left,
-                    right,
-                    cols,
-                    evidence,
-                });
-            } else {
-                ensure!(
-                    paper
-                        .chunks_exact(row_size)
-                        .all(|r| r.iter().all(|v| *v == r[0])),
-                    "局部底纹不符合独立的逐行单色模型"
-                );
-            }
+            ensure!(
+                paper
+                    .chunks_exact(row_size)
+                    .all(|r| r.iter().all(|v| *v == r[0])),
+                "局部底纹不符合独立的逐行单色模型"
+            );
             let actual = if self.direct_color() {
                 self.local_colors([x, y, x + w, y + h])?.0
             } else {
@@ -595,10 +503,7 @@ impl Raster {
             };
             let font_size = region["font_size"].as_u64().context("缺少局部字高")? as usize;
             ensure!(font_size > 0 && font_size <= h as usize, "局部字高无效");
-            if periodic.is_some() {
-                // Periodic fields independently re-prove all phases below,
-                // after checking original glyph and shadow pixels.
-            } else if let Some(domain) = region.get("source_window") {
+            if let Some(domain) = region.get("source_window") {
                 let domain: [usize; 2] = serde_json::from_value(domain.clone())?;
                 let code = |v: u8| -> Option<u32> {
                     if let Some(colors) = local.as_ref() {
@@ -672,22 +577,6 @@ impl Raster {
                     } else {
                         paper[k]
                     };
-                    if periodic.is_some()
-                        && (is_ink(k)
-                            || shadow.is_some() && i > 0 && j > 0 && is_ink(k - row_size - 1))
-                    {
-                        let rgba = |v: u8| {
-                            local
-                                .as_ref()
-                                .map_or_else(|| self.palette.get(v as usize), |c| c.get(v as usize))
-                        };
-                        ensure!(
-                            rgba(expected)
-                                .zip(rgba(paper[k]))
-                                .is_some_and(|(a, b)| a != b),
-                            "原周期字形或阴影与底纸同色"
-                        );
-                    }
                     ensure!(
                         actual[k] == expected
                             && self
@@ -699,75 +588,6 @@ impl Raster {
                 }
             }
             ensure!(used == ink.len(), "原字颜色记录不匹配");
-            if let Some(q) = &periodic {
-                let pixel = |xx: usize, yy: usize| -> Option<u32> {
-                    let actual = self.image.get_pixel_checked(xx as u32, yy as u32)?;
-                    if actual[3] != 255 {
-                        return None;
-                    }
-                    Some(if self.direct_color() {
-                        u32::from_le_bytes(actual.0)
-                    } else {
-                        self.indices[yy * self.image.width() as usize + xx] as u32
-                    })
-                };
-                let covered = |xx: usize, yy: usize| {
-                    let i = xx - x as usize;
-                    let j = yy - y as usize;
-                    let k = j * row_size + i;
-                    is_ink(k) || shadow.is_some() && i > 0 && j > 0 && is_ink(k - row_size - 1)
-                };
-                ensure!(
-                    crate::recognition::periodic::verify(
-                        pixel,
-                        self.image.width() as usize,
-                        [x as usize, y as usize, (x + w) as usize, (y + h) as usize],
-                        font_size,
-                        q,
-                        covered
-                    ),
-                    "原周期纸面、绝对相位或独立留出证据不一致"
-                );
-                let code = |v: u8| -> Result<u32> {
-                    if let Some(colors) = local.as_ref() {
-                        Ok(u32::from_le_bytes(
-                            *colors.get(v as usize).context("缺少周期原墨")?,
-                        ))
-                    } else {
-                        Ok(u32::from_le_bytes(
-                            *self.palette.get(v as usize).context("缺少周期原色")?,
-                        ))
-                    }
-                };
-                let colors = ink.iter().copied().map(code).collect::<Result<Vec<_>>>()?;
-                let shade = shadow.map(code).transpose()?;
-                let mut visual_profile = q.clone();
-                visual_profile.cols = q
-                    .cols
-                    .iter()
-                    .map(|v| {
-                        self.original_rgba_code(*v)
-                            .map(u32::from_le_bytes)
-                            .context("缺少周期原纸RGBA")
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                ensure!(
-                    crate::recognition::periodic::visible_boundary(
-                        |xx, yy| self
-                            .image
-                            .get_pixel_checked(xx as u32, yy as u32)
-                            .filter(|p| p[3] == 255)
-                            .map(|p| u32::from_le_bytes(p.0)),
-                        self.image.width() as usize,
-                        [x as usize, y as usize, (x + w) as usize, (y + h) as usize],
-                        &visual_profile,
-                        &colors,
-                        shade
-                    ),
-                    "周期外壁不属于独立原墨证据"
-                );
-            }
-
             if let Some(domain) = region.get("source_window") {
                 let domain: [usize; 2] = serde_json::from_value(domain.clone())?;
                 let code = |v: u8| -> Result<u32> {
@@ -975,49 +795,13 @@ impl Raster {
                     pen += glyph.advance + tracking;
                 }
             }
-            let contrast = |xx: i32, yy: i32, pen: u8| -> bool {
-                let col = |v: u8| -> Option<[u8; 4]> {
-                    if let Some(colors) = local.as_ref() {
-                        colors.get(v as usize).copied()
-                    } else {
-                        self.palette.get(v as usize).copied()
-                    }
-                };
-                if xx < x || yy < y || xx >= x + w || yy >= y + h {
-                    return false;
-                }
-                let base = paper[(yy - y) as usize * w as usize + (xx - x) as usize];
-                col(base).zip(col(pen)).is_some_and(|(a, b)| a != b)
-            };
-            if periodic.is_some() {
-                ensure!(
-                    glyph_pixels.iter().all(|(x, y, c)| contrast(*x, *y, *c)),
-                    "译文字形会与真实周期底色重合"
-                );
-            }
             if let Some(color) = region["shadow"].as_u64() {
-                let occupied = periodic.as_ref().map(|_| {
-                    glyph_pixels
-                        .iter()
-                        .map(|&(x, y, _)| (x, y))
-                        .collect::<HashSet<_>>()
-                });
                 for &(x, y, _) in &glyph_pixels {
                     if exact_local {
                         ensure!(x + 1 < right && y + 1 < bottom, "译文阴影超出独立验证范围");
                     }
                     if x + 1 < right && y + 1 < bottom {
-                        let shade = u8::try_from(color)?;
-                        if occupied
-                            .as_ref()
-                            .is_some_and(|p| !p.contains(&(x + 1, y + 1)))
-                        {
-                            ensure!(
-                                contrast(x + 1, y + 1, shade),
-                                "译文字形阴影会与真实周期底色重合"
-                            );
-                        }
-                        dots.push((x + 1, y + 1, shade));
+                        dots.push((x + 1, y + 1, color as u8));
                     }
                 }
             }
@@ -1511,15 +1295,13 @@ mod tests {
             "x":5,"y":5,"width":10,"height":3,
             "source_background": packed
         });
-        assert!(
-            r.draw(&region, "", &Value::Null, &mut g, true, false)
-                .is_err()
-        );
+        assert!(r
+            .draw(&region, "", &Value::Null, &mut g, true, false)
+            .is_err());
         region["local_colors"] = json!([palette[1], palette[0]]);
-        assert!(
-            r.draw(&region, "", &Value::Null, &mut g, true, false)
-                .is_err()
-        );
+        assert!(r
+            .draw(&region, "", &Value::Null, &mut g, true, false)
+            .is_err());
         assert_eq!(r.image, image);
         region["local_colors"] = json!(palette);
         r.draw(&region, "", &Value::Null, &mut g, true, false)
@@ -1575,222 +1357,3 @@ mod tests {
 #[cfg(test)]
 #[path = "raster_local_test.rs"]
 mod raster_local_test;
-
-#[cfg(test)]
-mod d_periodic_ink_collision_audit {
-    use super::*;
-    use serde_json::json;
-    fn check_collision(duplicate: bool, original_collision: bool) {
-        let (w, h, x, y, bw, bh) = (60usize, 24usize, 20usize, 6usize, 12usize, 12usize);
-        let bg = |x: usize| {
-            if x % 2 == 0 {
-                if duplicate { 4u8 } else { 5u8 }
-            } else {
-                6u8
-            }
-        };
-        let mut idx: Vec<u8> = (0..w * h).map(|i| bg(i % w)).collect();
-        let mut paper = vec![];
-        let mut mask = vec![0u8; 2 * bw];
-        let mut ink = vec![];
-        let mut source_points = vec![
-            (1usize, 2usize),
-            (1, 3),
-            (3, 3),
-            (3, 4),
-            (5, 5),
-            (7, 3),
-            (9, 4),
-            (9, 5),
-            (11, 2),
-            (11, 4),
-        ];
-        if original_collision {
-            source_points.push((0, 3));
-        }
-        for j in 0..bh {
-            for i in 0..bw {
-                let k = j * bw + i;
-                paper.push(bg(x + i));
-                if source_points.contains(&(i, j)) {
-                    mask[k / 8] |= 128 >> (k % 8);
-                    ink.push(5);
-                    idx[(y + j) * w + x + i] = 5;
-                }
-            }
-        }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut encoder = png::Encoder::new(file.reopen().unwrap(), w as u32, h as u32);
-        encoder.set_color(png::ColorType::Indexed);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_palette(
-            (0..7u8)
-                .flat_map(|v| {
-                    let q = if duplicate && v == 4 { 5 } else { v };
-                    [q * 23, q * 23, q * 23]
-                })
-                .collect::<Vec<_>>(),
-        );
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&idx)
-            .unwrap();
-        let reg = json!({"x":x,"y":y,"width":bw,"height":bh,"scale":1,"font_size":12,"kind":"fixed","text":"通常",
-           "advances":[[6,6]],"ink":crate::recognition::packed(&mask).unwrap(),
-           "ink_palette":crate::recognition::packed(&ink).unwrap(),"source_background":crate::recognition::packed(&paper).unwrap(),
-           "source_ink_rows":vec![5;12],"source_tracking":0,"shadow":null,"limits":[x,y,x+bw,y+bh],
-           "placement":{"align":"left","bounds":[x,y,x+bw,y+bh]},"exact_local":true,
-           "source_period":{"period":2,"domain":[0,w],"evidence":"bilateral"}});
-        let mut bank = HashMap::new();
-        bank.insert(
-            (12, '新'),
-            Glyph {
-                advance: 6,
-                pixels: vec![(0, 2), (1, 2), (2, 2), (3, 2)],
-            },
-        );
-        let mut glyphs = Glyphs {
-            player: PathBuf::new(),
-            game: PathBuf::new(),
-            encoding: "932".into(),
-            lang: "zh".into(),
-            stream: None,
-            items: bank,
-        };
-        let mut img = Raster::read(file.path()).unwrap();
-        let before = img.image.clone();
-        let result = img.draw(
-            &reg,
-            "新",
-            &Value::Null,
-            &mut glyphs,
-            original_collision,
-            false,
-        );
-        assert!(
-            result.is_err(),
-            "rendered success despite 2/4 intended glyph strokes disappearing into even phase"
-        );
-        assert_eq!(img.image, before, "rejection must be atomic");
-    }
-    #[test]
-    fn rejects_translated_strokes_when_index_equals_the_background_phase() {
-        check_collision(false, false);
-    }
-    #[test]
-    fn rejects_translated_strokes_when_distinct_opaque_indices_share_rgb() {
-        check_collision(true, false);
-    }
-    #[test]
-    fn rejects_original_invisible_stroke_even_when_opaque_indices_differ() {
-        check_collision(true, true);
-    }
-}
-#[cfg(test)]
-mod d_periodic_shadow_collision_audit {
-    use super::*;
-    use serde_json::json;
-    fn case(duplicate: bool, original: bool) {
-        let (w, h, l, t, bw, bh) = (60usize, 24usize, 20usize, 6usize, 12usize, 12usize);
-        let bg = |x: usize| {
-            if x % 2 == 0 {
-                if duplicate { 4u8 } else { 7u8 }
-            } else {
-                6u8
-            }
-        };
-        let mut idx: Vec<u8> = (0..w * h).map(|i| bg(i % w)).collect();
-        let points = [
-            (0usize, 2usize),
-            (0, 3),
-            (2, 3),
-            (2, 4),
-            (4, 5),
-            (6, 3),
-            (8, 4),
-            (8, 5),
-            (10, 2),
-            (10, 4),
-        ];
-        let points: Vec<_> = points
-            .into_iter()
-            .map(|(x, y)| (x + usize::from(original), y))
-            .filter(|&(x, _)| x + 1 < bw)
-            .collect();
-        for &(i, j) in &points {
-            idx[(t + j + 1) * w + l + i + 1] = 7;
-        }
-        for &(i, j) in &points {
-            idx[(t + j) * w + l + i] = 5;
-        }
-        let mut mask = vec![0u8; 2 * bw];
-        let mut ink = vec![];
-        let mut paper = vec![];
-        for j in 0..bh {
-            for i in 0..bw {
-                let k = j * bw + i;
-                paper.push(bg(l + i));
-                if points.contains(&(i, j)) {
-                    mask[k / 8] |= 128 >> (k % 8);
-                    ink.push(5);
-                }
-            }
-        }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut e = png::Encoder::new(file.reopen().unwrap(), w as u32, h as u32);
-        e.set_color(png::ColorType::Indexed);
-        e.set_depth(png::BitDepth::Eight);
-        e.set_palette(
-            (0..8u8)
-                .flat_map(|v| {
-                    let q = if duplicate && v == 4 { 7 } else { v };
-                    [q * 23, q * 23, q * 23]
-                })
-                .collect::<Vec<_>>(),
-        );
-        e.write_header().unwrap().write_image_data(&idx).unwrap();
-        let reg = json!({"x":l,"y":t,"width":bw,"height":bh,"scale":1,"font_size":12,"kind":"fixed","text":"通常",
-            "advances":[[6,6]],"ink":crate::recognition::packed(&mask).unwrap(),
-            "ink_palette":crate::recognition::packed(&ink).unwrap(),"source_background":crate::recognition::packed(&paper).unwrap(),
-            "source_ink_rows":vec![5;12],"source_tracking":0,"shadow":7,"limits":[l,t,l+bw,t+bh],
-            "placement":{"align":"left","bounds":[l,t,l+bw,t+bh]},"exact_local":true,
-            "source_period":{"period":2,"domain":[0,w],"evidence":"bilateral"}});
-        let mut bank = HashMap::new();
-        bank.insert(
-            (12, '新'),
-            Glyph {
-                advance: 6,
-                pixels: vec![(1, 2), (1, 3), (3, 2), (3, 3)],
-            },
-        );
-        let mut glyphs = Glyphs {
-            player: PathBuf::new(),
-            game: PathBuf::new(),
-            encoding: "932".into(),
-            lang: "zh".into(),
-            stream: None,
-            items: bank,
-        };
-        let mut img = Raster::read(file.path()).unwrap();
-        let before = img.image.clone();
-        let result = img.draw(&reg, "新", &Value::Null, &mut glyphs, original, false);
-        assert!(
-            result.is_err(),
-            "nonoverlapped shadow disappears into a same-RGBA phase"
-        );
-        assert_eq!(img.image, before);
-    }
-    #[test]
-    fn translated_shadow_same_index() {
-        case(false, false);
-    }
-    #[test]
-    fn translated_shadow_duplicate_opaque_rgba() {
-        case(true, false);
-    }
-    #[test]
-    fn original_shadow_duplicate_opaque_rgba() {
-        case(true, true);
-    }
-}

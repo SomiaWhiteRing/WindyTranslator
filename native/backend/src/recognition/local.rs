@@ -4,20 +4,6 @@
 use super::*;
 
 type Paper = [u32; 12];
-use super::periodic::{self, PeriodEvidence, PeriodProfile};
-#[derive(Clone, Copy)]
-enum PaperArg<'a> {
-    Rows(&'a Paper),
-    Phase(&'a PeriodProfile),
-}
-impl PaperArg<'_> {
-    fn color(self, x: usize, j: usize) -> u32 {
-        match self {
-            Self::Rows(p) => p[j],
-            Self::Phase(p) => p.color(x, j).unwrap(),
-        }
-    }
-}
 type GlyphWidths<'a> = [(usize, &'a HashMap<Vec<u16>, char>)];
 const MAX_SPAN: usize = 512;
 const MAX_OVERLAPPING_PAPERS: usize = 12;
@@ -36,26 +22,13 @@ struct Line {
     size: usize,
     tracking: usize,
     window: Option<[usize; 2]>,
-    period: Option<PeriodProfile>,
 }
 impl Line {
     fn layout(self, img: &Raster, name: &str) -> Result<Value> {
         let [l, t, r, b] = self.area;
         let (w, h) = ((r - l) as usize, (b - t) as usize);
         let local = if img.direct_color() {
-            let mut colors = img.local_colors(self.area)?.1;
-            // A real colour in an independently proved periodic side band
-            // may be fully hidden beneath the source ink in this cell. Keep
-            // the exact original palette prefix and append only such paper.
-            if self.period.is_some() {
-                for &v in &self.paper {
-                    if !colors.contains(&v) {
-                        ensure!(colors.len() < 256, "周期局部精确色超过256种");
-                        colors.push(v);
-                    }
-                }
-            }
-            Some(colors)
+            Some(img.local_colors(self.area)?.1)
         } else {
             None
         };
@@ -103,11 +76,6 @@ impl Line {
         });
         if let Some(domain) = self.window {
             result["source_window"] = json!(domain);
-        }
-        if let Some(profile) = self.period {
-            result["source_period"] = json!({"period":profile.period,"domain":[profile.left,profile.right],
-                "evidence":match profile.evidence{PeriodEvidence::Bilateral=>"bilateral",PeriodEvidence::WindowTop=>"top",PeriodEvidence::WindowBottom=>"bottom"}
-            });
         }
         if let Some(colors) = local {
             result["local_colors"] = json!(colors);
@@ -170,18 +138,13 @@ fn equivalent(a: &Line, b: &Line) -> bool {
         && a.rows == b.rows
         && a.shadow == b.shadow
         && a.ink == b.ink
-        && match (&a.period, &b.period) {
-            (None, None) => a
+        && a.paper
+            .chunks_exact((a.area[2] - a.area[0]) as usize)
+            .map(|r| r[0])
+            .eq(b
                 .paper
-                .chunks_exact((a.area[2] - a.area[0]) as usize)
-                .map(|r| r[0])
-                .eq(b
-                    .paper
-                    .chunks_exact((b.area[2] - b.area[0]) as usize)
-                    .map(|r| r[0])),
-            (Some(a), Some(b)) => a.period == b.period && a.cols == b.cols,
-            _ => false,
-        }
+                .chunks_exact((b.area[2] - b.area[0]) as usize)
+                .map(|r| r[0]))
         && ink_points(a) == ink_points(b)
 }
 fn overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
@@ -198,7 +161,7 @@ fn candidate(
     size: usize,
     start: usize,
     end: usize,
-    paper: PaperArg<'_>,
+    paper: &Paper,
     mask: &[u16],
     base_x: usize,
     shadow: Option<u32>,
@@ -259,7 +222,7 @@ fn candidate_extent(
     size: usize,
     start: usize,
     end: usize,
-    paper: PaperArg<'_>,
+    paper: &Paper,
     mask: &[u16],
     base_x: usize,
     shadow: Option<u32>,
@@ -280,86 +243,57 @@ fn candidate_extent(
         (xx < w && yy < h && opaque(img, xx, yy)).then(|| source[yy * w + xx])
     };
     let height = b - y;
+    let mut row_paper = paper[..size].to_vec();
     let mut window = None;
-    let mut phase = None;
-    let row_paper = match paper {
-        PaperArg::Rows(paper) => {
-            let mut row_paper = paper[..size].to_vec();
-            let bilateral = if start >= MARGIN && r + MARGIN <= w {
-                let mut v = row_paper.clone();
-                if extends {
-                    v.push(source[(b - 1) * w + start - 1]);
-                }
-                if (start - MARGIN..start)
-                    .chain(r..r + MARGIN)
-                    .all(|xx| (0..height).all(|j| pixel(xx, y + j) == Some(v[j])))
-                {
-                    row_paper = v;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !bilateral {
-                if extends {
-                    let [dl, dr] = window_top(pixel, w, y, start, paper[0])?;
-                    // Bottom colour is learned only from a raw blank column pair
-                    // continuing the pre-existing full-height paper vector.
-                    let mut possible = Vec::new();
-                    for x in dl..dr.saturating_sub(1) {
-                        if (0..size).all(|j| {
-                            pixel(x, y + j) == Some(paper[j])
-                                && pixel(x + 1, y + j) == Some(paper[j])
-                        }) {
-                            if let Some(c) =
-                                pixel(x, b - 1).filter(|c| pixel(x + 1, b - 1) == Some(*c))
-                            {
-                                if !possible.contains(&c) {
-                                    possible.push(c);
-                                }
-                            }
+    let bilateral = if start >= MARGIN && r + MARGIN <= w {
+        let mut v = row_paper.clone();
+        if extends {
+            v.push(source[(b - 1) * w + start - 1]);
+        }
+        if (start - MARGIN..start)
+            .chain(r..r + MARGIN)
+            .all(|xx| (0..height).all(|j| pixel(xx, y + j) == Some(v[j])))
+        {
+            row_paper = v;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !bilateral {
+        if extends {
+            let [dl, dr] = window_top(pixel, w, y, start, paper[0])?;
+            // Bottom colour is learned only from a raw blank column pair
+            // continuing the pre-existing full-height paper vector.
+            let mut possible = Vec::new();
+            for x in dl..dr.saturating_sub(1) {
+                if (0..size).all(|j| {
+                    pixel(x, y + j) == Some(paper[j]) && pixel(x + 1, y + j) == Some(paper[j])
+                }) {
+                    if let Some(c) = pixel(x, b - 1).filter(|c| pixel(x + 1, b - 1) == Some(*c)) {
+                        if !possible.contains(&c) {
+                            possible.push(c);
                         }
                     }
-                    let mut proven = possible.into_iter().filter_map(|c| {
-                        let mut v = row_paper.clone();
-                        v.push(c);
-                        window_paper(pixel, w, [start, y, r, b], &v, size).map(|domain| (v, domain))
-                    });
-                    let (v, domain) = proven.next()?;
-                    if proven.next().is_some() {
-                        return None;
-                    }
-                    row_paper = v;
-                    window = Some(domain);
-                } else {
-                    window = Some(window_paper(pixel, w, [start, y, r, b], &row_paper, size)?);
                 }
             }
-
-            row_paper
-        }
-        PaperArg::Phase(profile) => {
-            if profile.cols.len() != size * profile.period {
+            let mut proven = possible.into_iter().filter_map(|c| {
+                let mut v = row_paper.clone();
+                v.push(c);
+                window_paper(pixel, w, [start, y, r, b], &v, size).map(|domain| (v, domain))
+            });
+            let (v, domain) = proven.next()?;
+            if proven.next().is_some() {
                 return None;
             }
-            let p = if extends {
-                periodic::extend_bottom(pixel, w, [start, y, r, b], size, profile)?
-            } else {
-                profile.clone()
-            };
-            phase = Some(p);
-            vec![]
-        }
-    };
-    let bg = |x: usize, j: usize| -> u32 {
-        if let Some(p) = &phase {
-            p.color(x, j).unwrap()
+            row_paper = v;
+            window = Some(domain);
         } else {
-            row_paper[j]
+            window = Some(window_paper(pixel, w, [start, y, r, b], &row_paper, size)?);
         }
-    };
+    }
     let width = r - start;
     let mut raw = vec![0u8; 2 * width];
     let mut back = vec![];
@@ -373,7 +307,7 @@ fn candidate_extent(
             if !opaque(img, x, y + j) {
                 return None;
             }
-            back.push(bg(x, j));
+            back.push(row_paper[j]);
             let glyph = j < size && x < end && mask[x - base_x] & (1 << j) != 0;
             let casts = shadow.is_some()
                 && j > 0
@@ -381,11 +315,7 @@ fn candidate_extent(
                 && x - 1 < end
                 && mask[x - 1 - base_x] & (1 << (j - 1)) != 0;
             if glyph {
-                if value == bg(x, j)
-                    || shadow == Some(value)
-                    || phase.is_some()
-                        && img.original_rgba_code(value) == img.original_rgba_code(bg(x, j))
-                {
+                if value == row_paper[j] || shadow == Some(value) {
                     return None;
                 }
                 if foreground[j].is_some_and(|old| old != value) {
@@ -395,63 +325,17 @@ fn candidate_extent(
                 raw[i / 8] |= 128 >> (i % 8);
                 ink.push(value);
             } else if casts {
-                if Some(value) != shadow
-                    || value == bg(x, j)
-                    || phase.is_some()
-                        && img.original_rgba_code(value) == img.original_rgba_code(bg(x, j))
-                {
+                if Some(value) != shadow || value == row_paper[j] {
                     return None;
                 }
                 shadow_seen = true;
-            } else if value != bg(x, j) {
+            } else if value != row_paper[j] {
                 return None;
             }
         }
     }
     if ink.is_empty() || (shadow.is_some() && !shadow_seen) {
         return None;
-    }
-    if let Some(p) = &phase {
-        let covered = |x: usize, yy: usize| {
-            let j = yy - y;
-            let glyph = j < size && x < end && mask[x - base_x] & (1 << j) != 0;
-            let cast = shadow.is_some()
-                && j > 0
-                && x > start
-                && x - 1 < end
-                && mask[x - 1 - base_x] & (1 << (j - 1)) != 0;
-            glyph || cast
-        };
-        let visual = |v| img.original_rgba_code(v).map(u32::from_le_bytes);
-        let rgba_ink = ink
-            .iter()
-            .copied()
-            .map(visual)
-            .collect::<Option<Vec<_>>>()?;
-        let mut visual_profile = p.clone();
-        visual_profile.cols = p
-            .cols
-            .iter()
-            .copied()
-            .map(visual)
-            .collect::<Option<Vec<_>>>()?;
-        let rgba_shadow = if let Some(v) = shadow {
-            Some(visual(v)?)
-        } else {
-            None
-        };
-        if !periodic::verify(pixel, w, [start, y, r, b], size, p, covered)
-            || !periodic::visible_boundary(
-                |x, y| pixel(x, y).and_then(visual),
-                w,
-                [start, y, r, b],
-                &visual_profile,
-                &rgba_ink,
-                rgba_shadow,
-            )
-        {
-            return None;
-        }
     }
     if window.is_some_and(|domain| {
         !window_boundary_not_ink(pixel, w, [start, y, r, b], domain, &ink, shadow)
@@ -469,9 +353,7 @@ fn candidate_extent(
         (r..(r + size + 2).min(w)).collect(),
     ] {
         for xx in adjacent {
-            if window.is_some_and(|[l, r]| xx < l || xx >= r)
-                || phase.as_ref().is_some_and(|p| xx < p.left || xx >= p.right)
-            {
+            if window.is_some_and(|[l, r]| xx < l || xx >= r) {
                 break;
             }
             let mut same_style = false;
@@ -481,7 +363,7 @@ fn candidate_extent(
             for j in 0..height {
                 let v = source[(y + j) * w + xx];
                 constant &= v == first;
-                if v != bg(xx, j) {
+                if v != row_paper[j] {
                     nonpaper += 1;
                     let main = foreground.get(j).copied().flatten() == Some(v);
                     // A shared shadow colour alone is not evidence of a
@@ -548,7 +430,6 @@ fn candidate_extent(
         size,
         tracking,
         window,
-        period: phase,
     })
 }
 fn columns(
@@ -558,14 +439,14 @@ fn columns(
     size: usize,
     left: usize,
     right: usize,
-    paper: PaperArg<'_>,
+    paper: &Paper,
     shadow: Option<u32>,
 ) -> Vec<u16> {
     (left..right)
         .map(|x| {
             (0..size).fold(0u16, |m, j| {
                 let v = source[(y + j) * w + x];
-                m | u16::from(v != paper.color(x, j) && Some(v) != shadow) << j
+                m | u16::from(v != paper[j] && Some(v) != shadow) << j
             })
         })
         .collect()
@@ -612,7 +493,7 @@ fn read_mask(
     size: usize,
     left: usize,
     right: usize,
-    paper: PaperArg<'_>,
+    paper: &Paper,
     shadow: Option<u32>,
     widths: &GlyphWidths<'_>,
     out: &mut Vec<Line>,
@@ -623,12 +504,33 @@ fn read_mask(
         let Some(m) = cols.get(at..at + width) else {
             return false;
         };
-        physical_wall_slot(m, left + at, y, size, height, |xx, yy| {
-            img.image
-                .get_pixel_checked(xx as u32, yy as u32)
-                .filter(|v| v[3] == 255)
-                .map(|v| u32::from_le_bytes(v.0))
-        })
+        let mut n = 0;
+        for (i, mask) in m.iter().enumerate() {
+            if *mask == 0 {
+                continue;
+            }
+            if *mask != (1u16 << size) - 1 {
+                return false;
+            }
+            let xx = left + at + i;
+            let color = source[y * w + xx];
+            if (0..size).any(|j| source[(y + j) * w + xx] != color) {
+                return false;
+            }
+            let mut t = y;
+            let mut b = y + size;
+            while t > 0 && source[(t - 1) * w + xx] == color {
+                t -= 1;
+            }
+            while b < height && source[b * w + xx] == color {
+                b += 1;
+            }
+            if b - t < 2 * size {
+                return false;
+            }
+            n += 1;
+        }
+        n > 0
     };
     let mut offset = 0;
     while offset < cols.len() {
@@ -650,7 +552,6 @@ fn read_mask(
                 let mut x = start;
                 let mut text = String::new();
                 let mut advances: Vec<usize> = vec![];
-                let mut ambiguous_vertical = false;
                 loop {
                     let previous = !advances.is_empty();
                     let gap = if previous { tracking } else { 0 };
@@ -667,10 +568,6 @@ fn read_mask(
                     }) else {
                         break;
                     };
-                    if is_wall(at, advance) {
-                        break;
-                    }
-                    ambiguous_vertical |= vertical_slot(&cols[at..at + advance], size);
                     if previous {
                         *advances.last_mut().unwrap() += gap;
                     }
@@ -678,8 +575,7 @@ fn read_mask(
                     text.push(c);
                     advances.push(advance);
                 }
-                if ambiguous_vertical
-                    || !valid_japanese(&text)
+                if !valid_japanese(&text)
                     || tracking != 0 && advances.len() < 3
                     || unresolved_adjacent_glyph(&cols, start, x, size, widths, &is_wall)
                 {
@@ -755,25 +651,15 @@ fn papers(source: &[u32], w: usize, y: usize, size: usize) -> Vec<(Paper, usize,
             a = if b - a > 1 { b - 1 } else { b };
         }
     }
-    let mut domain_maps = Vec::new();
-    // The immediately adjoining raw edge may be uniform even when the
-    // first glyph row contains genuine ink. It is only a proposal; all
-    // glyph, shadow and independent paper constraints still apply.
-    for row in [Some(y), (y + size < source.len() / w).then_some(y + size)]
-        .into_iter()
-        .flatten()
-    {
-        let mut domain = vec![[0usize; 2]; w];
-        let mut l = 0;
-        while l < w {
-            let mut r = l + 1;
-            while r < w && source[row * w + r] == source[row * w + l] {
-                r += 1;
-            }
-            domain[l..r].fill([l, r]);
-            l = r;
+    let mut top_domains = vec![[0usize; 2]; w];
+    let mut l = 0;
+    while l < w {
+        let mut r = l + 1;
+        while r < w && source[y * w + r] == source[y * w + l] {
+            r += 1;
         }
-        domain_maps.push(domain);
+        top_domains[l..r].fill([l, r]);
+        l = r;
     }
     let mut spans = vec![];
     for (p, starts) in anchors {
@@ -781,56 +667,54 @@ fn papers(source: &[u32], w: usize, y: usize, size: usize) -> Vec<(Paper, usize,
         // Crossing an unrelated physical top stripe can bias the shadow
         // colour vote. Independently examine each same-paper domain using
         // raw top-row walls, not proposed characters or image/file names.
-        for map in &domain_maps {
-            let mut domains = BTreeMap::<[usize; 2], Vec<usize>>::new();
-            for &x in &starts {
-                let domain = map[x];
-                if domain[1] - domain[0] >= size + 2 * MARGIN {
-                    domains.entry(domain).or_default().push(x);
-                }
+        let mut domains = BTreeMap::<[usize; 2], Vec<usize>>::new();
+        for x in starts {
+            let domain = top_domains[x];
+            if domain[1] - domain[0] >= size + 2 * MARGIN {
+                domains.entry(domain).or_default().push(x);
             }
-            if domains.len() > 1 {
-                let ordered: Vec<_> = domains.iter().collect();
-                for (i, (domain, local)) in ordered.iter().enumerate() {
-                    let [l, r] = **domain;
-                    let neighbour = [
-                        i.checked_sub(1).map(|j| (ordered[j].0[1], l)),
-                        ordered.get(i + 1).map(|j| (r, j.0[0])),
-                    ];
-                    // Only neighbouring top domains matter; distant unrelated
-                    // spans may not make a field independent by themselves.
-                    let separated = neighbour.into_iter().flatten().any(|(a, b)| {
-                        let mut across = 0;
-                        let height = source.len() / w;
-                        for x in a..b {
-                            if (0..size).all(|j| source[(y + j) * w + x] != p[j]) {
-                                across += 1;
-                                if across > size + 1 {
+        }
+        if domains.len() > 1 {
+            let ordered: Vec<_> = domains.iter().collect();
+            for (i, (domain, local)) in ordered.iter().enumerate() {
+                let [l, r] = **domain;
+                let neighbour = [
+                    i.checked_sub(1).map(|j| (ordered[j].0[1], l)),
+                    ordered.get(i + 1).map(|j| (r, j.0[0])),
+                ];
+                // Only neighbouring top domains matter; distant unrelated
+                // spans may not make a field independent by themselves.
+                let separated = neighbour.into_iter().flatten().any(|(a, b)| {
+                    let mut across = 0;
+                    let height = source.len() / w;
+                    for x in a..b {
+                        if (0..size).all(|j| source[(y + j) * w + x] != p[j]) {
+                            across += 1;
+                            if across > size + 1 {
+                                return true;
+                            }
+                            let c = source[y * w + x];
+                            if (0..size).all(|j| source[(y + j) * w + x] == c) {
+                                let mut t = y;
+                                let mut b = y + size;
+                                while t > 0 && source[(t - 1) * w + x] == c {
+                                    t -= 1;
+                                }
+                                while b < height && source[b * w + x] == c {
+                                    b += 1;
+                                }
+                                if b - t >= 2 * size {
                                     return true;
                                 }
-                                let c = source[y * w + x];
-                                if (0..size).all(|j| source[(y + j) * w + x] == c) {
-                                    let mut t = y;
-                                    let mut b = y + size;
-                                    while t > 0 && source[(t - 1) * w + x] == c {
-                                        t -= 1;
-                                    }
-                                    while b < height && source[b * w + x] == c {
-                                        b += 1;
-                                    }
-                                    if b - t >= 2 * size {
-                                        return true;
-                                    }
-                                }
-                            } else {
-                                across = 0;
                             }
+                        } else {
+                            across = 0;
                         }
-                        false
-                    });
-                    if separated {
-                        append_spans(p, local, &mut spans, size);
                     }
+                    false
+                });
+                if separated {
+                    append_spans(p, local, &mut spans, size);
                 }
             }
         }
@@ -850,123 +734,6 @@ fn papers(source: &[u32], w: usize, y: usize, size: usize) -> Vec<(Paper, usize,
         }
     });
     spans.into_iter().map(|(_, p, l, r)| (p, l, r)).collect()
-}
-fn inspect_span(
-    img: &Raster,
-    source: &[u32],
-    w: usize,
-    y: usize,
-    size: usize,
-    left: usize,
-    right: usize,
-    paper: PaperArg<'_>,
-    widths: &GlyphWidths<'_>,
-    here: &mut Vec<Line>,
-) {
-    let mut freq: HashMap<u32, usize> = HashMap::new();
-    for x in left..right {
-        for j in 0..size {
-            let p = source[(y + j) * w + x];
-            if p != paper.color(x, j) {
-                *freq.entry(p).or_default() += 1;
-            }
-        }
-    }
-    if freq.is_empty() {
-        return;
-    }
-    read_mask(
-        img, source, w, y, size, left, right, paper, None, widths, here,
-    );
-    let mut sorted: Vec<_> = freq
-        .into_iter()
-        .filter(|(_, n)| *n >= 5)
-        .map(|(c, n)| (std::cmp::Reverse(n), c))
-        .collect();
-    sorted.sort_unstable();
-    let can_localize = sorted.len() > 2;
-    sorted.truncate(2);
-    if sorted.len() > 1 {
-        for &(_, s) in &sorted {
-            read_mask(
-                img,
-                source,
-                w,
-                y,
-                size,
-                left,
-                right,
-                paper,
-                Some(s),
-                widths,
-                here,
-            );
-        }
-    }
-    // Colours inside one field must not lose to an unrelated dense drawing
-    // on the same paper. Split only at a continuous raw paper corridor at
-    // least as wide as our semantic-neighbour inspection radius; no new
-    // colour can bypass the original complete-field proofs.
-    if can_localize {
-        let empty = |x: usize| (0..size).all(|j| source[(y + j) * w + x] == paper.color(x, j));
-        let mut pieces = Vec::new();
-        let mut start = left;
-        let mut x = left;
-        while x < right {
-            if !empty(x) {
-                x += 1;
-                continue;
-            }
-            let a = x;
-            while x < right && empty(x) {
-                x += 1;
-            }
-            if x - a >= 2 * (size + 2) && a > start && x < right {
-                let split = a + (x - a) / 2;
-                pieces.push((start, split));
-                start = split;
-            }
-        }
-        pieces.push((start, right));
-        if pieces.len() > 1 {
-            for (l, r) in pieces {
-                let mut local = HashMap::<u32, usize>::new();
-                for x in l..r {
-                    for j in 0..size {
-                        let v = source[(y + j) * w + x];
-                        if v != paper.color(x, j) {
-                            *local.entry(v).or_default() += 1;
-                        }
-                    }
-                }
-                let mut local: Vec<_> = local
-                    .into_iter()
-                    .filter(|(_, n)| *n >= 5)
-                    .map(|(v, n)| (std::cmp::Reverse(n), v))
-                    .collect();
-                local.sort_unstable();
-                if local.len() > 1 {
-                    for &(_, shade) in local.iter().take(2) {
-                        if !sorted.iter().any(|&(_, s)| s == shade) {
-                            read_mask(
-                                img,
-                                source,
-                                w,
-                                y,
-                                size,
-                                l,
-                                r,
-                                paper,
-                                Some(shade),
-                                widths,
-                                here,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 pub(super) fn scan(
     img: &Raster,
@@ -1011,32 +778,49 @@ pub(super) fn scan(
                         right = r;
                     }
                 }
-                inspect_span(
-                    img,
-                    &source,
-                    w,
-                    y,
-                    size,
-                    left,
-                    right,
-                    PaperArg::Rows(&paper),
-                    &widths,
-                    &mut here,
+                // Flat uncontaminated source fields first. Optional shadow
+                // trials are constrained by observed nonpaper colours.
+                let mut freq: HashMap<u32, usize> = HashMap::new();
+                let mut any = false;
+                for x in left..right {
+                    for j in 0..size {
+                        let p = source[(y + j) * w + x];
+                        if p != paper[j] {
+                            *freq.entry(p).or_default() += 1;
+                            any = true;
+                        }
+                    }
+                }
+                if !any {
+                    continue;
+                }
+                read_mask(
+                    img, &source, w, y, size, left, right, &paper, None, &widths, &mut here,
                 );
-            }
-            for p in periodic::propose(&source, w, h, y, size) {
-                inspect_span(
-                    img,
-                    &source,
-                    w,
-                    y,
-                    size,
-                    p.left,
-                    p.right,
-                    PaperArg::Phase(&p),
-                    &widths,
-                    &mut here,
-                );
+                let mut choices: Vec<_> = freq
+                    .iter()
+                    .filter(|(_, n)| **n >= 5)
+                    .map(|(c, n)| (std::cmp::Reverse(*n), *c))
+                    .collect();
+                choices.sort_unstable();
+                choices.truncate(2);
+                if choices.len() > 1 {
+                    for (_, s) in choices {
+                        read_mask(
+                            img,
+                            &source,
+                            w,
+                            y,
+                            size,
+                            left,
+                            right,
+                            &paper,
+                            Some(s),
+                            &widths,
+                            &mut here,
+                        );
+                    }
+                }
             }
             for c in here {
                 if !legacy
@@ -1663,726 +1447,6 @@ mod d_physical_domains {
                 boxes(&rows)
             );
             assert!(rows.is_empty());
-        }
-    }
-}
-
-#[cfg(test)]
-mod d_periodic_equivalence_audit {
-    use super::*;
-    #[test]
-    fn same_period_same_absolute_glyph_shifted_blank_prefix() {
-        let profile = PeriodProfile {
-            period: 2,
-            left: 0,
-            right: 60,
-            cols: vec![5, 6].repeat(12),
-            evidence: PeriodEvidence::Bilateral,
-        };
-        // Two valid-size glyph boxes differ only by an extra blank column.
-        // Every ink point remains at exactly the same absolute pixel.
-        let points = vec![(22, 8), (24, 8), (26, 8), (22, 10), (26, 10), (24, 12)];
-        let layout = |left: i32, right: i32| {
-            let w = (right - left) as usize;
-            let mut mask = vec![0; 2 * w];
-            let mut paper = vec![];
-            for y in 6..18 {
-                for x in left..right {
-                    let k = (y - 6) as usize * w + (x - left) as usize;
-                    paper.push(if x % 2 == 0 { 5 } else { 6 });
-                    if points.contains(&(x, y)) {
-                        mask[k / 8] |= 128 >> (k % 8);
-                    }
-                }
-            }
-            Line {
-                area: [left, 6, right, 18],
-                text: "通常".into(),
-                advances: vec![w - 3, 3],
-                rows: vec![8; 12],
-                shadow: None,
-                paper,
-                mask,
-                ink: vec![8; points.len()],
-                size: 12,
-                tracking: 0,
-                window: None,
-                period: Some(profile.clone()),
-            }
-        };
-        let common = layout(21, 27);
-        let left_prefix = layout(20, 27);
-        assert_eq!(ink_points(&common), ink_points(&left_prefix));
-        assert!(
-            equivalent(&common, &left_prefix),
-            "exact identical absolute periodic glyph and paper must dedup"
-        );
-    }
-}
-#[cfg(test)]
-mod d_periodic_recognition_collision_audit {
-    use super::*;
-    fn fixture(duplicate: bool) -> (Raster, Fonts) {
-        let (w, h, l, t) = (60usize, 26usize, 20usize, 6usize);
-        let mut idx: Vec<u8> = (0..w * h)
-            .map(|i| if i % w % 2 == 0 { 4 } else { 6 })
-            .collect();
-        let a = vec![
-            0b0110101100,
-            0b0101011000,
-            0b0011101010,
-            0b0111110100,
-            0b0111100010,
-            0,
-        ];
-        let b = vec![
-            0b0111011000,
-            0b0010110100,
-            0b0101111100,
-            0b0010110010,
-            0b0100101010,
-            0,
-        ];
-        for (i, m) in a.iter().chain(&b).enumerate() {
-            for j in 0..12 {
-                if m & (1 << j) != 0 {
-                    idx[(t + j) * w + l + i] = 5;
-                }
-            }
-        }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut e = png::Encoder::new(file.reopen().unwrap(), w as u32, h as u32);
-        e.set_color(png::ColorType::Indexed);
-        e.set_depth(png::BitDepth::Eight);
-        e.set_palette(
-            (0..7u8)
-                .flat_map(|v| {
-                    let q = if duplicate && v == 4 { 5 } else { v };
-                    [q * 23, q * 23, q * 23]
-                })
-                .collect::<Vec<_>>(),
-        );
-        e.write_header().unwrap().write_image_data(&idx).unwrap();
-        let mut f = Fonts::new();
-        insert(&mut f, 12, '通', a);
-        insert(&mut f, 12, '常', b);
-        (Raster::read(file.path()).unwrap(), f)
-    }
-    #[test]
-    fn real_opaque_distinct_phase_colors_recognized() {
-        let (img, f) = fixture(false);
-        let results = super::scan(&img, "synthetic", &f, &[]).unwrap();
-        assert_eq!(
-            results
-                .iter()
-                .map(|r| r["text"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["通常"]
-        );
-        assert!(results[0].get("source_period").is_some());
-    }
-    #[test]
-    fn opaque_duplicate_indices_do_not_turn_invisible_raster_points_into_font() {
-        let (img, f) = fixture(true);
-        let results = super::scan(&img, "synthetic", &f, &[]).unwrap();
-        assert!(
-            results.is_empty(),
-            "same-RGBA invisible strokes were exported as text: {:?}",
-            results
-                .iter()
-                .map(|r| (&r["text"], &r["limits"]))
-                .collect::<Vec<_>>()
-        );
-    }
-}
-#[cfg(test)]
-mod d_periodic_wall_alias_audit {
-    use super::*;
-    fn fixture(alias: bool) -> (Raster, Fonts) {
-        let (w, h, l, t) = (64usize, 32usize, 20usize, 7usize);
-        let mut idx = vec![0u8; w * h];
-        for y in 2..28 {
-            for x in 18..46 {
-                idx[y * w + x] = if x % 2 == 0 { 2 } else { 3 };
-            }
-            idx[y * w + 17] = 4;
-            idx[y * w + 46] = 4;
-        }
-        let a = vec![
-            0b0011011000,
-            0b0110101000,
-            0,
-            0,
-            0b0010111000,
-            0,
-            0,
-            0b0100010000,
-            0,
-            0,
-            0,
-            0,
-        ];
-        let b = vec![
-            0b0101010100,
-            0b0100111000,
-            0,
-            0,
-            0b0111100100,
-            0,
-            0,
-            0b0011000010,
-            0,
-            0,
-            0b0010100100,
-            0,
-        ];
-        for (i, m) in a.iter().chain(&b).enumerate() {
-            for j in 0..12 {
-                if m & (1 << j) != 0 {
-                    idx[(t + j) * w + l + i] = 5;
-                }
-            }
-        }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut e = png::Encoder::new(file.reopen().unwrap(), w as u32, h as u32);
-        e.set_color(png::ColorType::Indexed);
-        e.set_depth(png::BitDepth::Eight);
-        e.set_palette(
-            (0..7u8)
-                .flat_map(|v| {
-                    let q = if alias && v == 4 { 5 } else { v };
-                    [q * 23, q * 23, q * 23]
-                })
-                .collect::<Vec<_>>(),
-        );
-        e.write_header().unwrap().write_image_data(&idx).unwrap();
-        let mut f = Fonts::new();
-        insert(&mut f, 12, '通', a);
-        insert(&mut f, 12, '常', b);
-        (Raster::read(file.path()).unwrap(), f)
-    }
-    #[test]
-    fn tight_independent_visible_wall_is_real() {
-        let (img, f) = fixture(false);
-        let results = super::scan(&img, "synthetic", &f, &[]).unwrap();
-        assert_eq!(
-            results
-                .iter()
-                .map(|r| r["text"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["通常"]
-        );
-        assert!(matches!(
-            results[0]["source_period"]["evidence"].as_str(),
-            Some("top" | "bottom")
-        ));
-    }
-    #[test]
-    fn same_rgba_wall_is_not_independent_foreign_ink() {
-        let (img, f) = fixture(true);
-        let results = super::scan(&img, "synthetic", &f, &[]).unwrap();
-        assert!(
-            results.is_empty(),
-            "same-color alias falsely split a tight window"
-        );
-    }
-}
-
-#[cfg(test)]
-mod d_short_leading_wall_audit {
-    use super::*;
-    fn fixture(long: bool, rgb: bool) -> (Raster, Fonts) {
-        let (w, h, l, t) = (96usize, 48usize, 36usize, 18usize);
-        let mut raw = vec![6u8; w * h];
-        let glyph_bar = vec![0, 4095, 4095, 0, 0, 0];
-        for y in if long { 3..44 } else { t..t + 12 } {
-            for x in [l - 12 + 1, l - 12 + 2, l - 6 + 1, l - 6 + 2] {
-                raw[y * w + x] = 2;
-            }
-        }
-        let a = vec![0, 0b0110101100, 0b0011101010, 0b0111110100, 0b0111100010, 0];
-        let b = vec![0, 0b0010110100, 0b0101111100, 0b0010110010, 0b0100101010, 0];
-        for (i, m) in a.iter().chain(&b).enumerate() {
-            for j in 0..12 {
-                if m & (1 << j) != 0 {
-                    raw[(t + j) * w + l + i] = 2;
-                }
-            }
-        }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut e = png::Encoder::new(file.reopen().unwrap(), w as u32, h as u32);
-        e.set_depth(png::BitDepth::Eight);
-        let bytes = if rgb {
-            e.set_color(png::ColorType::Rgb);
-            raw.iter().flat_map(|v| [v * 23, v * 23, v * 23]).collect()
-        } else {
-            e.set_color(png::ColorType::Indexed);
-            e.set_palette(
-                (0..7u8)
-                    .flat_map(|v| [v * 23, v * 23, v * 23])
-                    .collect::<Vec<_>>(),
-            );
-            raw
-        };
-        e.write_header().unwrap().write_image_data(&bytes).unwrap();
-        let mut f = Fonts::new();
-        insert(&mut f, 12, '通', a);
-        insert(&mut f, 12, '常', b);
-        insert(&mut f, 12, '┃', glyph_bar);
-        (Raster::read(file.path()).unwrap(), f)
-    }
-    fn check(long: bool, rgb: bool) {
-        let (img, f) = fixture(long, rgb);
-        let results = super::super::scan(&img, "synthetic", &f).unwrap();
-        let rows: Vec<_> = results.iter().map(|r| (&r["text"], &r["limits"])).collect();
-        println!("rgb={rgb} long={long} {rows:?}");
-        if long {
-            assert_eq!(
-                results.len(),
-                1,
-                "genuine long wall must not hide or be translated as text"
-            );
-            assert_eq!(results[0]["text"], "通常");
-            assert_eq!(results[0]["limits"], json!([36, 18, 48, 30]));
-        } else {
-            assert!(
-                results.is_empty(),
-                "short wall-like slots retain ambiguous text ownership"
-            );
-        }
-    }
-    #[test]
-    fn indexed_long_wall() {
-        check(true, false);
-    }
-    #[test]
-    fn rgb_long_wall() {
-        check(true, true);
-    }
-    #[test]
-    fn indexed_short_wall() {
-        check(false, false);
-    }
-    #[test]
-    fn rgb_short_wall() {
-        check(false, true);
-    }
-}
-
-#[cfg(test)]
-mod d_bottom_and_qr_controls {
-    use super::*;
-    const W: usize = 224;
-    const H: usize = 44;
-    const Y: usize = 13;
-    const SIZE: usize = 12;
-    const SHADOW: u8 = 8;
-    fn glyphs(top: bool) -> [Vec<u16>; 4] {
-        let mut g = [
-            vec![
-                0b0011011100,
-                0b0110110110,
-                0b0010111000,
-                0b0011111100,
-                0b0101011100,
-                0,
-            ],
-            vec![
-                0b0101011100,
-                0b0011101100,
-                0b0001111100,
-                0b0110101100,
-                0b0010110100,
-                0,
-            ],
-            vec![
-                0b0010101110,
-                0b0110100110,
-                0b0100011010,
-                0b0111110100,
-                0b0000111000,
-                0,
-            ],
-            vec![
-                0b0111011000,
-                0b0010110100,
-                0b0101111100,
-                0b0010110010,
-                0b0111101010,
-                0,
-            ],
-        ];
-        if top {
-            for (i, v) in g.iter_mut().enumerate() {
-                v[(i % 3) + 1] |= 1;
-            }
-        }
-        g
-    }
-    fn paper(y: usize) -> u8 {
-        1 + ((y / 2) % 6) as u8
-    }
-    fn panel(px: &mut [u8], l: usize, r: usize) {
-        for y in 4..40 {
-            for x in l..r {
-                px[y * W + x] = paper(y);
-            }
-        }
-    }
-    fn paint(px: &mut [u8], l: usize, gs: &[Vec<u16>]) {
-        let cols: Vec<_> = gs.iter().flatten().copied().collect();
-        for (i, m) in cols.iter().enumerate() {
-            for j in 0..SIZE {
-                if m & (1 << j) != 0 {
-                    px[(Y + j + 1) * W + l + i + 1] = SHADOW;
-                }
-            }
-        }
-        for (i, m) in cols.iter().enumerate() {
-            for j in 0..SIZE {
-                if m & (1 << j) != 0 {
-                    px[(Y + j) * W + l + i] = 40 + j as u8;
-                }
-            }
-        }
-    }
-    fn raster(px: &[u8]) -> Raster {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        let mut e = png::Encoder::new(f.reopen().unwrap(), W as u32, H as u32);
-        e.set_color(png::ColorType::Rgb);
-        e.set_depth(png::BitDepth::Eight);
-        let raw = px.iter().flat_map(|v| [*v, *v, *v]).collect::<Vec<_>>();
-        e.write_header().unwrap().write_image_data(&raw).unwrap();
-        Raster::read(f.path()).unwrap()
-    }
-    fn bank(gs: &[Vec<u16>; 4]) -> Fonts {
-        let mut f = Fonts::new();
-        for (ch, m) in ['通', '常', '行', '動'].into_iter().zip(gs) {
-            insert(&mut f, SIZE, ch, m.clone());
-        }
-        f
-    }
-    fn corruption(px: &mut [u8], l: usize) {
-        let (x, y) = (Y + 3..Y + 9)
-            .flat_map(|y| (l..l + 12).map(move |x| (x, y)))
-            .find(|&(x, y)| px[y * W + x] == paper(y))
-            .unwrap();
-        px[y * W + x] = 99;
-    }
-    fn separate(contaminated: bool) -> (Raster, Fonts) {
-        let gs = glyphs(true);
-        let mut px = vec![0u8; W * H];
-        panel(&mut px, 12, 88);
-        panel(&mut px, 136, 212);
-        for y in 4..40 {
-            for x in 88..136 {
-                px[y * W + x] = if x < 112 { 70 } else { 71 };
-            }
-        }
-        paint(&mut px, 35, &gs[0..2]);
-        paint(&mut px, 159, &gs[2..4]);
-        assert!(px[Y * W + 35..Y * W + 47].iter().any(|&c| c >= 40));
-        assert!((12..88).all(|x| px[(Y + SIZE - 1) * W + x] == paper(Y + SIZE - 1)));
-        assert!(px[Y * W + 159..Y * W + 171].iter().any(|&c| c >= 40));
-        assert!((136..212).all(|x| px[(Y + SIZE - 1) * W + x] == paper(Y + SIZE - 1)));
-        if contaminated {
-            corruption(&mut px, 35);
-        }
-        (raster(&px), bank(&gs))
-    }
-    fn qr(contaminated: bool) -> (Raster, Fonts) {
-        let gs = glyphs(false);
-        let mut px = vec![0u8; W * H];
-        panel(&mut px, 12, 212);
-        // Same physical top/bottom paper stripe; matrix has two unrelated
-        // high-frequency colors, but independent wide full-height paper
-        // columns separate it from the short, genuinely shadowed phrase.
-        for j in 1..SIZE - 1 {
-            for x in 95..176 {
-                px[(Y + j) * W + x] = if (x / 2 + j / 2) % 2 == 0 { 70 } else { 71 };
-            }
-        }
-        paint(&mut px, 35, &gs[0..2]);
-        assert!((12..212).all(|x| px[Y * W + x] == paper(Y)));
-        assert!((12..212).all(|x| px[(Y + SIZE - 1) * W + x] == paper(Y + SIZE - 1)));
-        if contaminated {
-            corruption(&mut px, 35);
-        }
-        (raster(&px), bank(&gs))
-    }
-    fn unpack(v: &Value) -> Vec<u8> {
-        use std::io::Read;
-        let s = v.as_str().unwrap();
-        let packed = (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect::<Vec<_>>();
-        let mut result = vec![];
-        flate2::read::ZlibDecoder::new(packed.as_slice())
-            .read_to_end(&mut result)
-            .unwrap();
-        result
-    }
-    fn verify_fields(img: &Raster, rows: &[Value], out: &[(&str, i32)], top: bool) {
-        let actual: Vec<_> = rows
-            .iter()
-            .map(|r| {
-                (
-                    r["text"].as_str().unwrap(),
-                    serde_json::from_value::<[i32; 4]>(r["limits"].clone()).unwrap(),
-                )
-            })
-            .collect();
-        println!("fields={actual:?}");
-        assert_eq!(actual.len(), out.len());
-        for (r, (&(text, left), a)) in rows.iter().zip(out.iter().zip(actual.iter())) {
-            assert_eq!(a.0, text);
-            let [l, t, right, b] = a.1;
-            assert_eq!([l, t], [left, Y as i32]);
-            assert!((left + 12..=left + 13).contains(&right));
-            assert!((Y as i32 + 12..=Y as i32 + 13).contains(&b));
-            assert!(!r["shadow"].is_null());
-            let palette = r["local_colors"].as_array().unwrap();
-            let shade = palette[r["shadow"].as_u64().unwrap() as usize]
-                .as_u64()
-                .unwrap() as u32;
-            assert_eq!(shade.to_le_bytes(), [SHADOW, SHADOW, SHADOW, 255]);
-            let h = (b - t) as usize;
-            let w = (right - l) as usize;
-            let paper_indices = unpack(&r["source_background"]);
-            let mask = unpack(&r["ink"]);
-            let ink = unpack(&r["ink_palette"]);
-            let code = |index: u8| (palette[index as usize].as_u64().unwrap() as u32).to_le_bytes();
-            let bit = |i: usize| mask[i / 8] & (128 >> (i % 8)) != 0;
-            let masks = glyphs(top);
-            let wordcols: Vec<_> = match text {
-                "通常" => masks[..2].iter().flatten().copied().collect(),
-                "行動" => masks[2..].iter().flatten().copied().collect(),
-                _ => unreachable!(),
-            };
-            let mut used = 0;
-            for j in 0..h {
-                for i in 0..w {
-                    let k = j * w + i;
-                    let source_ink = wordcols
-                        .get(i)
-                        .is_some_and(|m| j < SIZE && m & (1 << j) != 0);
-                    assert_eq!(bit(k), source_ink, "absolute source mask mismatch");
-                    let bg = paper((t as usize) + j);
-                    assert_eq!(
-                        code(paper_indices[k]),
-                        [bg, bg, bg, 255],
-                        "hidden/visible source paper"
-                    );
-                    let color = if bit(k) {
-                        let v = code(ink[used]);
-                        used += 1;
-                        v
-                    } else if i > 0 && j > 0 && bit(k - w - 1) {
-                        shade.to_le_bytes()
-                    } else {
-                        code(paper_indices[k])
-                    };
-                    let actual = img
-                        .image
-                        .get_pixel((l as usize + i) as u32, (t as usize + j) as u32)
-                        .0;
-                    assert_eq!(
-                        color, actual,
-                        "source reconstruction must be exactly zero difference"
-                    );
-                }
-            }
-            assert_eq!(used, ink.len());
-        }
-    }
-    #[test]
-    fn two_bottom_delimited_domains_with_real_top_ink() {
-        let (img, f) = separate(false);
-        let rows = super::super::scan(&img, "synthetic", &f).unwrap();
-        verify_fields(&img, &rows, &[("通常", 35), ("行動", 159)], true);
-    }
-    #[test]
-    fn only_independent_unpolluted_bottom_domain_survives() {
-        let (img, f) = separate(true);
-        let rows = super::super::scan(&img, "synthetic", &f).unwrap();
-        verify_fields(&img, &rows, &[("行動", 159)], true);
-    }
-    #[test]
-    fn same_paper_dense_matrix_does_not_outvote_local_text_shadow() {
-        let (img, f) = qr(false);
-        let rows = super::super::scan(&img, "synthetic", &f).unwrap();
-        verify_fields(&img, &rows, &[("通常", 35)], false);
-    }
-    #[test]
-    fn same_paper_matrix_with_contaminated_text_never_exports() {
-        let (img, f) = qr(true);
-        let rows = super::super::scan(&img, "synthetic", &f).unwrap();
-        verify_fields(&img, &rows, &[], false);
-    }
-}
-
-#[cfg(test)]
-mod d_periodic_paper_wall_alias {
-    use super::*;
-    use crate::{
-        raster::Glyphs,
-        storage::{Engine, Paths},
-    };
-    const W: usize = 64;
-    const H: usize = 32;
-    const L: usize = 20;
-    const T: usize = 7;
-    const A: [u16; 12] = [
-        0b0011011000,
-        0b0110101000,
-        0,
-        0,
-        0b0010111000,
-        0,
-        0,
-        0b0100010000,
-        0,
-        0,
-        0,
-        0,
-    ];
-    const B: [u16; 12] = [
-        0b0101010100,
-        0b0100111000,
-        0,
-        0,
-        0b0111100100,
-        0,
-        0,
-        0b0011000010,
-        0,
-        0,
-        0b0010100100,
-        0,
-    ];
-
-    // The bytewise image is identical in all variants; only opaque outer
-    // wall palette entries change. Left wall x17 shares phase 1, right
-    // wall x46 shares phase 0; neither is actually foreign when aliased.
-    fn fixture(left_alias: bool, right_alias: bool) -> Raster {
-        let mut indexed = vec![0u8; W * H];
-        for y in 2..28 {
-            for x in 18..46 {
-                indexed[y * W + x] = if x % 2 == 0 { 2 } else { 3 };
-            }
-            indexed[y * W + 17] = 4;
-            indexed[y * W + 46] = 6;
-        }
-        for (i, m) in A.iter().chain(&B).enumerate() {
-            for j in 0..12 {
-                if m & (1 << j) != 0 {
-                    indexed[(T + j) * W + L + i] = 5;
-                }
-            }
-        }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let mut e = png::Encoder::new(file.reopen().unwrap(), W as u32, H as u32);
-        e.set_color(png::ColorType::Indexed);
-        e.set_depth(png::BitDepth::Eight);
-        e.set_palette(
-            (0..7u8)
-                .flat_map(|v| {
-                    let c = match v {
-                        4 if left_alias => 3,
-                        6 if right_alias => 2,
-                        _ => v,
-                    } * 23;
-                    [c, c, c]
-                })
-                .collect::<Vec<_>>(),
-        );
-        e.write_header()
-            .unwrap()
-            .write_image_data(&indexed)
-            .unwrap();
-        Raster::read(file.path()).unwrap()
-    }
-    fn bank() -> Fonts {
-        let mut f = Fonts::new();
-        insert(&mut f, 12, '通', A.to_vec());
-        insert(&mut f, 12, '常', B.to_vec());
-        f
-    }
-    fn accepted(img: &Raster) -> Value {
-        let rows = super::super::scan(img, "synthetic", &bank()).unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["text"], "通常");
-        assert_eq!(rows[0]["limits"], json!([20, 7, 44, 19]));
-        assert!(matches!(
-            rows[0]["source_period"]["evidence"].as_str(),
-            Some("top" | "bottom")
-        ));
-        assert_eq!(rows[0]["source_period"]["domain"], json!([18, 46]));
-        rows[0].clone()
-    }
-
-    #[test]
-    fn visibly_distinct_walls_recognize_tight_window() {
-        let real = fixture(false, false);
-        accepted(&real);
-    }
-    #[test]
-    fn either_opaque_alias_to_absolute_paper_phase_cannot_define_a_wall() {
-        let real = fixture(false, false);
-        for (left, right) in [(true, false), (false, true), (true, true)] {
-            let im = fixture(left, right);
-            assert_eq!(im.indices, real.indices, "only palette changed");
-            let rows = super::super::scan(&im, "synthetic", &bank()).unwrap();
-            assert!(
-                rows.is_empty(),
-                "false physical wall: left={left} right={right}"
-            );
-        }
-    }
-    #[test]
-    fn writer_rechecks_rgba_wall_and_rejects_stale_layout_atomically() {
-        let src = fixture(false, false);
-        let reg = accepted(&src);
-        let paths = Paths {
-            game: PathBuf::new(),
-            work: PathBuf::new(),
-            key: String::new(),
-            engine: Engine::Rm,
-            scripts: PathBuf::new(),
-            pictures: PathBuf::new(),
-            source: PathBuf::new(),
-            output: PathBuf::new(),
-        };
-        let mut glyphs = Glyphs::new(&paths, Path::new(""), "932", "ja");
-        let mut good = fixture(false, false);
-        good.draw(&reg, "", &Value::Null, &mut glyphs, true, false)
-            .unwrap();
-        for j in 0..H {
-            for i in 0..W {
-                let want = if (T..T + 12).contains(&j) && (L..L + 24).contains(&i) {
-                    let c = if i % 2 == 0 { 2 * 23 } else { 3 * 23 };
-                    [c, c, c, 255]
-                } else {
-                    src.image.get_pixel(i as u32, j as u32).0
-                };
-                assert_eq!(good.image.get_pixel(i as u32, j as u32).0, want);
-            }
-        }
-        for (left, right) in [(true, false), (false, true), (true, true)] {
-            let mut changed = fixture(left, right);
-            let before_pixels = changed.image.clone();
-            let before_indices = changed.indices.clone();
-            let got = changed.draw(&reg, "", &Value::Null, &mut glyphs, true, false);
-            assert!(
-                got.is_err(),
-                "stale layout accepted aliased wall: left={left} right={right}"
-            );
-            assert_eq!(changed.image, before_pixels, "failure must not paint");
-            assert_eq!(
-                changed.indices, before_indices,
-                "failure must not change indexed storage"
-            );
         }
     }
 }
