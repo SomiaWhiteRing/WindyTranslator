@@ -268,14 +268,22 @@ fn mode(m: Mode) -> &'static str {
         Mode::Other => "Other",
     }
 }
-fn trace(
+/// Actual one-call recognizer result plus optional original stage receipt.
+/// The project scanner retains the actual region, pending and review objects;
+/// the trace is observational and cannot select a candidate or write source.
+pub(crate) fn trace_with_result(
     im: &DecodedBitmap,
     t: &SystemTables,
     index: &LegacyFontIndex,
     sheet: bool,
     has_pending: bool,
     has_review: bool,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<(
+    Option<(u8, Vec<Value>)>,
+    Vec<recognition::PendingField>,
+    Vec<Value>,
+    Value,
+)> {
     TRACE.with(|v| *v.borrow_mut() = Some(json!({})));
     let mut p = vec![];
     let mut review = vec![];
@@ -292,6 +300,7 @@ fn trace(
     tr["image"] = json!([im.rgba.width, im.rgba.height, mode(im.mode)]);
     tr["sheet"] = json!(sheet);
     tr["returned"] = result
+        .as_ref()
         .map(
             |(scale, v)| json!({"scale":scale,"regions":v.iter().map(region).collect::<Vec<_>>() }),
         )
@@ -302,11 +311,21 @@ fn trace(
         Value::Null
     };
     tr["review"] = if has_review {
-        json!(review)
+        json!(&review)
     } else {
         Value::Null
     };
-    Ok(tr)
+    Ok((result, p, review, tr))
+}
+fn trace(
+    im: &DecodedBitmap,
+    t: &SystemTables,
+    index: &LegacyFontIndex,
+    sheet: bool,
+    has_pending: bool,
+    has_review: bool,
+) -> anyhow::Result<Value> {
+    Ok(trace_with_result(im, t, index, sheet, has_pending, has_review)?.3)
 }
 
 #[test]
