@@ -10,6 +10,7 @@ on:
       - 'native/backend/Cargo.toml'
       - 'native/desktop/Cargo.lock'
       - 'scripts/test_legacy_picture*_oracle.py'
+      - 'scripts/native_build_environment.py'
   workflow_dispatch:
 
 permissions:
@@ -38,6 +39,7 @@ jobs:
             /RELEASE.md
             /native/
             /scripts/test_legacy_picture*_oracle.py
+            /scripts/native_build_environment.py
             /modules/PictureFonts/
       - uses: actions/checkout@v4
         with:
@@ -68,11 +70,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Historical Python oracle dependencies unavailable.' }
           python -c "from PIL import features; import numpy; print('Pillow FreeType:',features.version_module('freetype2'),'RAQM:',features.check_feature('raqm'),'NumPy:',numpy.__version__); assert features.version_module('freetype2')=='2.13.2' and not features.check_feature('raqm')"
           if ($LASTEXITCODE -ne 0) { throw 'Historical default BASIC profile differs; never substitute a modern profile.' }
-      - name: Compile locked direct reader
+      - name: Prepare locked native dependencies
         shell: pwsh
         run: |
           rustup toolchain install 1.92.0 --profile minimal
           if ($LASTEXITCODE -ne 0) { throw 'Exact Rust toolchain unavailable.' }
+          rustup override set 1.92.0
+          python scripts/native_build_environment.py
+          if ($LASTEXITCODE -ne 0) { throw 'Locked native header setup failed.' }
+      - name: Compile locked direct reader
+        shell: pwsh
+        run: |
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib
           if ($LASTEXITCODE -ne 0) { throw 'Native direct reader tests failed.' }
       - name: Original full font and actual glyph locator stages
@@ -108,3 +116,53 @@ jobs:
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_f788_layout_metadata_oracle -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Original fresh layout metadata differs.' }
       # Deliberately no package, publish, deployment, or system-font upload.
+
+  isolated-scan-build:
+    if: github.ref == 'refs/heads/legacy-f788-direct-port'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /RELEASE.md
+            /native/
+            /scripts/native_build_environment.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.6'
+      - name: Prepare locked native dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Exact Rust toolchain unavailable.' }
+          rustup override set 1.92.0
+          python scripts/native_build_environment.py
+          if ($LASTEXITCODE -ne 0) { throw 'Locked native header setup failed.' }
+      - name: Compile the isolated fingerprinted scan-only test
+        shell: pwsh
+        run: |
+          $messages = cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib --no-run --message-format=json
+          $buildExit = $LASTEXITCODE
+          $events = @($messages | ForEach-Object { $_ | ConvertFrom-Json })
+          $events | Where-Object { $_.reason -eq 'compiler-message' } | ForEach-Object {
+            if ($_.message.rendered) { Write-Host $_.message.rendered } else { Write-Host $_.message.message }
+          }
+          if ($buildExit -ne 0) { throw 'Isolated direct reader test build failed.' }
+          $tests = @($events | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'windy_backend' -and $_.profile.test -eq $true -and $_.executable })
+          if ($tests.Count -ne 1) { throw 'Expected exactly one backend test executable.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'legacy-f788-scan-only'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $exe = Join-Path $dir 'windy-legacy-f788-scan-test.exe'
+          Copy-Item -LiteralPath $tests[0].executable -Destination $exe
+          $record = @{revision=$env:GITHUB_SHA;tree=(git rev-parse 'HEAD^{tree}');length=(Get-Item $exe).Length;sha256=(Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant();entry='legacy_picture::isolated_scan::actual_legacy_scan_only'}
+          $record | ConvertTo-Json | Set-Content -Path (Join-Path $dir 'manifest.json') -Encoding utf8
+      - name: Upload only the scan-only test executable and identity
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-f788-scan-only
+          path: ${{ runner.temp }}/legacy-f788-scan-only
+          if-no-files-found: error
