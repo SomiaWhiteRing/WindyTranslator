@@ -1317,6 +1317,320 @@ fn aligned_runs(im: &ScanImage, mut lines: Vec<Line>) -> Vec<Line> {
     }
     out
 }
+/// A repeated monochrome icon may use the same pen and (1,1) shadow as the
+/// type. One symmetric mark alone is not enough: first measure all three
+/// literal palette values from known type outside the sprite slots.
+fn row_paints(im: &ScanImage, lines: &[Line], slots: &[Rect]) -> Option<(u64, u64, u64)> {
+    let real = lines
+        .iter()
+        .flat_map(|l| &l.letters)
+        .filter(|g| {
+            g.hit.shape.area > 0
+                && !g.unresolved
+                && g.ch()
+                    .is_some_and(|c| c != super::fields::INLINE && c != super::fields::UNKNOWN)
+        })
+        .collect::<Vec<_>>();
+    let mut body = BTreeSet::new();
+    let mut samples = BTreeSet::new();
+    for g in &real {
+        for dy in 0..usize::from(g.hit.line_size) {
+            let y = usize::try_from(g.hit.top).ok()?.checked_add(dy)?;
+            if y >= im.height {
+                return None;
+            }
+            let l = usize::try_from(g.origin()).ok()?;
+            let r = usize::try_from(g.end()).ok()?;
+            if r > im.width {
+                return None;
+            }
+            for x in l..r {
+                if !slots.iter().any(|r| r.contains(x, y)) {
+                    samples.insert((x, y));
+                }
+            }
+        }
+        for (dx, &c) in g.hit.shape.columns.iter().enumerate() {
+            for dy in 0..usize::from(g.hit.shape.height) {
+                if c & (1 << dy) != 0 {
+                    body.insert((g.hit.left + dx, usize::try_from(g.hit.top).ok()? + dy));
+                }
+            }
+        }
+    }
+    let mut paints = [None; 3];
+    for (x, y) in samples {
+        let k = if body.contains(&(x, y)) {
+            1
+        } else if x > 0 && y > 0 && body.contains(&(x - 1, y - 1)) {
+            2
+        } else {
+            0
+        };
+        let c = index_or_rgba(im, x, y);
+        if im.pixel(x, y)?.rgba[3] != 255 || paints[k].is_some_and(|v| v != c) {
+            return None;
+        }
+        paints[k] = Some(c);
+    }
+    let shades = (paints[0]?, paints[1]?, paints[2]?);
+    (shades.0 != shades.1 && shades.1 != shades.2 && shades.2 != shades.0).then_some(shades)
+}
+fn monochrome_art(
+    im: &ScanImage,
+    r: Rect,
+    size: u8,
+    face: u8,
+    (bg, pen, shadow): (u64, u64, u64),
+    trim_left: bool,
+    cat: &super::glyph::GlyphCatalog,
+) -> Option<(Vec<u8>, Letter)> {
+    let n = usize::from(size);
+    if !r.within(im.width, im.height) || r.height() != n || r.width() < n || r.width() > 3 * n / 2 {
+        return None;
+    }
+    for y in [
+        r.top.checked_sub(1),
+        (r.bottom < im.height).then_some(r.bottom),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if (r.left..r.right).any(|x| index_or_rgba(im, x, y) != bg) {
+            return None;
+        }
+    }
+    let mut ink = vec![0u16; r.width()];
+    let mut all = ink.clone();
+    let mut signature = vec![0; r.area()?];
+    for dx in 0..r.width() {
+        for dy in 0..n {
+            let c = index_or_rgba(im, r.left + dx, r.top + dy);
+            let v = if c == bg {
+                0
+            } else if c == pen {
+                1
+            } else if c == shadow {
+                2
+            } else {
+                return None;
+            };
+            signature[dy * r.width() + dx] = v;
+            if v > 0 {
+                all[dx] |= 1 << dy;
+            }
+            if v == 1 {
+                ink[dx] |= 1 << dy;
+            }
+        }
+    }
+    // Prove the complete original effect, not only its overall colour count.
+    // A cast from a final occupied row/column would leave the sprite slot.
+    let final_row = 1u16 << (n - 1);
+    if ink.iter().any(|v| v & final_row != 0) || ink.last() != Some(&0) {
+        return None;
+    }
+    for y in 0..n {
+        for x in 0..r.width() {
+            let shadow =
+                y > 0 && x > 0 && (ink[x - 1] & (1 << (y - 1)) != 0) && (ink[x] & (1 << y) == 0);
+            if (signature[y * r.width() + x] == 2) != shadow {
+                return None;
+            }
+        }
+    }
+    let left = ink.iter().position(|&c| c != 0)?;
+    let right = ink.iter().rposition(|&c| c != 0)? + 1;
+    let tight = &ink[left..right];
+    let rows = tight.iter().fold(0u16, |m, v| m | v);
+    let h = 16 - rows.leading_zeros() - rows.trailing_zeros();
+    let area = tight.iter().map(|c| c.count_ones() as usize).sum::<usize>();
+    if tight.len() < n - 1
+        || h < (n - 1) as u32
+        || 2 * area < tight.len() * h as usize
+        || !tight.iter().eq(tight.iter().rev())
+    {
+        return None;
+    }
+    // Another rectangle containing a known (possibly compressed) character
+    // does not corroborate an artistic shape. Exact symbols can remain text.
+    if !cat.exact_shapes(size, tight).is_empty() || cat.measured_cell(size, tight, size).is_some() {
+        return None;
+    }
+    let cut = if trim_left {
+        all.iter().position(|v| *v != 0)?
+    } else {
+        0
+    };
+    let origin = r.left + cut;
+    let observed = all[cut..].to_vec();
+    let v = GlyphVariant {
+        face,
+        ch: super::fields::INLINE,
+        bearing: 0,
+        advance: i16::try_from(r.right - origin).ok()?,
+        bold: false,
+        cropped_bottom: vec![],
+        missing_column: 0,
+        kind: VariantKind::Exact,
+    };
+    let g = Letter {
+        hit: GlyphHit {
+            top: r.top as i32,
+            baseline: r.top as i32,
+            line_size: size,
+            left: origin,
+            right: r.right,
+            shape: Arc::new(GlyphShape {
+                height: size,
+                area: observed.iter().map(|c| c.count_ones() as usize).sum(),
+                columns: observed,
+                variants: vec![v.clone()],
+                anchor: false,
+                clipped: false,
+            }),
+            planes: vec![],
+        },
+        variant: Some(v),
+        dy: 0,
+        unresolved: false,
+    };
+    Some((signature, g))
+}
+fn repeated_art(im: &ScanImage, mut ls: Vec<Line>, cat: &super::glyph::GlyphCatalog) -> Vec<Line> {
+    ls.sort_by_key(|l| (l.top, l.size, l.letters[0].hit.left));
+    let mut bins = BTreeMap::<(i32, u8), Vec<Line>>::new();
+    for l in ls {
+        bins.entry((l.top, l.size)).or_default().push(l);
+    }
+    let mut out = Vec::new();
+    let mut multi = BTreeMap::<(u8, i32, i32), usize>::new();
+    for ((_, size), runs) in &bins {
+        for z in runs.windows(2) {
+            *multi
+                .entry((*size, z[0].letters[0].origin(), z[1].letters[0].origin()))
+                .or_default() += 1;
+        }
+    }
+    for ((top, size), mut runs) in bins {
+        let n = usize::from(size);
+        let Ok(y) = usize::try_from(top) else {
+            out.extend(runs);
+            continue;
+        };
+        if y + n > im.height {
+            out.extend(runs);
+            continue;
+        }
+        // Multiple independently bracketed cells: never upgrade one icon
+        // because another bracket is blank or contains actual text.
+        for line in &mut runs {
+            let mut slots = vec![];
+            for (i, triple) in line.letters.windows(3).enumerate() {
+                let (a, m, b) = (&triple[0], &triple[1], &triple[2]);
+                if !matches!(
+                    (a.ch(), b.ch()),
+                    (Some('('), Some(')')) | (Some('（'), Some('）'))
+                ) || m.ch() != Some(super::fields::UNKNOWN)
+                    || m.hit.shape.area != 0
+                {
+                    continue;
+                }
+                let (Ok(l), Ok(r)) = (usize::try_from(a.end()), usize::try_from(b.origin())) else {
+                    continue;
+                };
+                if r.checked_sub(l) == Some(n) {
+                    slots.push((i + 1, Rect::new(l, y, r, y + n)));
+                }
+            }
+            if slots.len() < 2 {
+                continue;
+            }
+            let rects = slots.iter().map(|(_, r)| *r).collect::<Vec<_>>();
+            let Some(paints) = row_paints(im, std::slice::from_ref(line), &rects) else {
+                continue;
+            };
+            let mut found = BTreeMap::<Vec<u8>, Vec<(usize, Rect, Letter)>>::new();
+            for (i, r) in slots {
+                if let Some((key, g)) = monochrome_art(
+                    im,
+                    r,
+                    size,
+                    line.letters[i - 1].variant.as_ref().unwrap().face,
+                    paints,
+                    false,
+                    cat,
+                ) {
+                    found.entry(key).or_default().push((i, r, g));
+                }
+            }
+            for matches in found.into_values().filter(|m| m.len() >= 2) {
+                for (i, r, g) in matches {
+                    line.letters[i] = g;
+                    line.unread.retain(|q| !r.contains_rect(*q));
+                }
+            }
+        }
+        // Measured original repeated phrase, with two equal leading slots
+        // wider than a glyph. Equal prefix text alone does not suffice: both
+        // original typed prefixes and both entire graphic layers must match.
+        if runs.len() == 2 {
+            let (a, b) = (&runs[0], &runs[1]);
+            let plain = |l: &Line| {
+                !l.strip && l.column_start == 0 && l.column_end.is_none() && l.unread.is_empty()
+            };
+            let matches = a
+                .letters
+                .iter()
+                .zip(&b.letters)
+                .take_while(|(x, q)| {
+                    x.hit.shape.anchor
+                        && q.hit.shape.anchor
+                        && !x.unresolved
+                        && !q.unresolved
+                        && x.ch() == q.ch()
+                        && x.hit.shape.columns == q.hit.shape.columns
+                })
+                .count();
+            if plain(a) && plain(b) && matches >= 2 {
+                let x1 = a.letters[0].origin();
+                let end = a.letters.last().unwrap().end();
+                let x2 = b.letters[0].origin();
+                let w = x2 - end;
+                if w > i32::from(size)
+                    && w <= 3 * i32::from(size) / 2
+                    && x1 >= w
+                    && end >= 0
+                    && x2 <= im.width as i32
+                {
+                    let rects = [
+                        Rect::new((x1 - w) as usize, y, x1 as usize, y + n),
+                        Rect::new(end as usize, y, x2 as usize, y + n),
+                    ];
+                    if let Some(paints) = row_paints(im, &runs, &rects) {
+                        let face = a.letters[0].variant.as_ref().unwrap().face;
+                        let p = monochrome_art(im, rects[0], size, face, paints, true, cat);
+                        let q = monochrome_art(im, rects[1], size, face, paints, true, cat);
+                        if let (Some((key1, g)), Some((key2, h))) = (p, q) {
+                            if key1 == key2 {
+                                let distinct_columns =
+                                    multi.get(&(size, x1, x2)).copied().unwrap_or(0) >= 2;
+                                runs[0].letters.insert(0, g);
+                                runs[1].letters.insert(0, h);
+                                if !distinct_columns {
+                                    let mut b = runs.pop().unwrap();
+                                    runs[0].letters.append(&mut b.letters);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.extend(runs);
+    }
+    out
+}
 fn bracket(ch: char) -> Option<char> {
     Some(match ch {
         '[' => ']',
@@ -1619,7 +1933,7 @@ pub(super) fn join(
         .into_iter()
         .map(|l| gap_marks(im, l, catalog))
         .collect();
-    let mut lines: Vec<_> = fixed_strip(joined, im)
+    let mut lines: Vec<_> = fixed_strip(repeated_art(im, joined, catalog), im)
         .into_iter()
         .flat_map(|l| closed_buttons(&l).unwrap_or_else(|| vec![l]))
         .collect();

@@ -2086,6 +2086,98 @@ mod pipeline_regressions {
         assert!(!scan(&glyph, &c).iter().any(|f| f.text.contains(INLINE)));
     }
     #[test]
+    fn two_original_mono_sprites_need_independent_real_slots_and_all_their_ink_and_cast() {
+        let cat = inventory("海（　）出発木冒険開始");
+        let symbolic = [
+            0b0011100u8,
+            0b0101010,
+            0b1110111,
+            0b1011101,
+            0b1110111,
+            0b0101010,
+            0b0011100,
+        ];
+        fn rasterize(im: &mut ScanImage, ys: usize, xs: &[usize], pattern: &[u8]) {
+            let w = im.width;
+            let h = im.height;
+            let ix = im.indices.as_mut().unwrap();
+            for &x in xs {
+                for (dy, &row) in pattern.iter().enumerate() {
+                    for dx in 0..7 {
+                        if row & (1 << dx) != 0 {
+                            ix[(ys + dy) * w + x + dx] = 1;
+                        }
+                    }
+                }
+            }
+            for y in 1..h {
+                for x in 1..w {
+                    let i = y * w + x;
+                    if ix[i] == 0 && ix[i - w - 1] == 1 {
+                        ix[i] = 2;
+                    }
+                }
+            }
+            for (rgba, &idx) in im.rgba.iter_mut().zip(ix.iter()) {
+                *rgba = im.palette[usize::from(idx)];
+            }
+        }
+        let y = 7;
+        for (t, xs, positive) in [
+            ("海（　）海（　）出発", vec![24, 56], true),
+            ("海（　）海（　）出発", vec![24], false),
+            ("海（　）海（木）出発", vec![24], false),
+        ] {
+            let mut im = photo(&cat, &[(8, y, t)], 104, 24);
+            rasterize(&mut im, y, &xs, &symbolic);
+            let rows = scan(&im, &cat);
+            assert_eq!(rows.len(), 1, "{t}");
+            assert_eq!(
+                rows[0].status == FieldStatus::Confirmed,
+                positive,
+                "{t}: {:?}",
+                rows[0].issues
+            );
+            if !positive {
+                assert!(!rows[0].text.contains(INLINE));
+                continue;
+            }
+            assert_eq!(rows[0].text, "海（￼）海（￼）出発");
+            let p = &rows[0].lines[0];
+            let art = p
+                .layers
+                .iter()
+                .find(|l| l.kind == LayerKind::InlineArt)
+                .unwrap();
+            let ix = im.indices.as_ref().unwrap();
+            for yy in p.rect.top..p.rect.bottom {
+                for xx in p.rect.left..p.rect.right {
+                    let in_slot = xs.iter().any(|&x| x <= xx && xx < x + 8);
+                    assert_eq!(
+                        art.mask.get(xx, yy),
+                        in_slot && ix[yy * im.width + xx] != 0
+                    );
+                }
+            }
+        }
+        // In this arrangement the consecutive slot origins differ from the
+        // preceding ordinary glyph's nominal advance by one original pixel.
+        let mut im = photo(&cat, &[(22, y, "冒険開始"), (65, y, "冒険開始")], 116, 24);
+        rasterize(&mut im, y, &[12, 55], &symbolic);
+        let rs = scan(&im, &cat);
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].status, FieldStatus::Confirmed, "{:?}", rs[0].issues);
+        assert_eq!(rs[0].text, "￼冒険開始￼冒険開始");
+        let xs = rs[0].lines[0]
+            .line
+            .letters
+            .iter()
+            .filter(|g| g.ch() == Some(INLINE))
+            .map(|g| (g.origin(), g.end()))
+            .collect::<Vec<_>>();
+        assert_eq!(xs, vec![(12, 22), (55, 65)]);
+    }
+    #[test]
     fn real_misaki_spacing_prices_and_independent_labels_scan_without_hand_supplied_lines() {
         let text = "風の声　耳をすます乾いた草15G丸い石101G山の糸80G";
         let cat = inventory(text);
