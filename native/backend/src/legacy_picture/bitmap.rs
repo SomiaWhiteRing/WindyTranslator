@@ -187,3 +187,64 @@ mod tests {
         assert!(indexed(&many).unwrap().is_none());
     }
 }
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit actual old f788 projection oracle, not native decoder equivalence"]
+fn old_f788_actual_projection_oracle() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use flate2::read::ZlibDecoder;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, BufReader, Read};
+    let sha = |v: &[u8]| format!("{:x}", Sha256::digest(v));
+    let unpack = |v: &Value| {
+        let raw = STANDARD.decode(v.as_str().unwrap()).unwrap();
+        let mut out = vec![];
+        ZlibDecoder::new(raw.as_slice())
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    };
+    let path = std::env::var_os("WINDY_F788_RASTER_ORACLE").expect("explicit old projection input");
+    let mut cases = 0;
+    for row in BufReader::new(std::fs::File::open(path).unwrap()).lines() {
+        let v: Value = serde_json::from_str(&row.unwrap()).unwrap();
+        let w = v["width"].as_u64().unwrap() as usize;
+        let h = v["height"].as_u64().unwrap() as usize;
+        let decoded = DecodedBitmap {
+            mode: serde_json::from_value(v["mode"].clone()).unwrap(),
+            rgba: Matrix::new(
+                w,
+                h,
+                unpack(&v["rgba"])
+                    .chunks_exact(4)
+                    .map(|p| p.try_into().unwrap())
+                    .collect(),
+            )
+            .unwrap(),
+            indices: if v["indices"].is_null() {
+                None
+            } else {
+                Some(Matrix::new(w, h, unpack(&v["indices"])).unwrap())
+            },
+            palette: serde_json::from_value(v["palette"].clone()).unwrap(),
+            transparency: serde_json::from_value(v["transparency"].clone()).unwrap(),
+        };
+        for (key, whole) in [("whole", true), ("sheet", false)] {
+            let actual = raster(&decoded, whole).unwrap();
+            let actual=actual.map(|r| json!({"width":r.pixels.width,"height":r.pixels.height,"scale":r.scale,
+                "pixels_sha256":sha(&r.pixels.data),"palette_sha256":sha(r.palette.as_flattened()),
+                "transparency":r.transparency,
+                "alpha_sha256":sha(&transparency_mask(&r.transparency,r.source_mode).map(u8::from))})).unwrap_or(Value::Null);
+            assert_eq!(
+                actual, v[key],
+                "old f788 {key} projection differs for source {}",
+                v["source_sha256"]
+            );
+        }
+        cases += 1;
+    }
+    assert!(cases > 0);
+    println!("{cases} original decoded sources, both whole and sheet projection exact");
+}
