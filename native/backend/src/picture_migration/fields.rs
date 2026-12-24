@@ -34,7 +34,7 @@ fn bullet(text: &str) -> bool {
     text.starts_with(['・', '･'])
 }
 fn finish(text: &str) -> bool {
-    text.ends_with(['。', '！', '？'])
+    text.ends_with(['。', '｡', '！', '？', '!', '?'])
 }
 fn close_quote(text: &str) -> bool {
     text.ends_with(['」', '』'])
@@ -141,7 +141,7 @@ fn prose(rows: &[TextRow<'_>], span: &[usize]) -> bool {
         && texts.iter().any(|s| n(s) >= 7)
         && texts
             .iter()
-            .any(|s| s.contains(['，', '。', '！', '？', '、', '；']))
+            .any(|s| s.contains(['，', '。', '｡', '！', '？', '!', '?', '、', '；']))
         && (span.len() >= 3 || !finish(first))
 }
 fn sentences(rows: &[TextRow<'_>], group: &[usize], out: &mut Vec<Vec<usize>>) {
@@ -1106,6 +1106,158 @@ fn vertical_chains(
         .map(|v| (v, FieldKind::Vertical))
         .collect()
 }
+/// Recover the old actual panel edge observation, including an edge at
+/// x=0 or x=width-1. `rail_spans` deliberately looks for internal two-sided
+/// dividers; a real exterior wall has no pixels on its other side.
+fn measured_panel(im: &ScanImage, p: &ProvedLine, continuation: bool) -> Option<(usize, usize)> {
+    let paper = p.paper.as_ref()?;
+    let r = p.rect;
+    if !p.protected.is_empty()
+        || p.issue.is_some()
+        || r.left == 0
+        || r.right == im.width
+        || !r.within(im.width, im.height)
+        || !matches!(paper.kind, PaperKind::Solid | PaperKind::RowGradient)
+    {
+        return None;
+    }
+    let mut reference = Vec::new();
+    for y in r.top..r.bottom {
+        let c = base_at(p, r.left, y)?;
+        if (r.left..r.right).any(|x| base_at(p, x, y) != Some(c)) {
+            return None;
+        }
+        reference.push(c);
+    }
+    let count = |x: usize| {
+        (r.top..r.bottom)
+            .filter(|&y| im.pixel(x, y) != Some(reference[y - r.top]))
+            .count()
+    };
+    let a = (0..r.left).rev().find(|&x| count(x) > 0)?;
+    let b = (r.right..im.width).find(|&x| count(x) > 0)?;
+    if count(b) != r.height() || (!continuation && count(a) != r.height()) || a + 1 >= b {
+        return None;
+    }
+    Some((a + 1, b))
+}
+/// A complete unpunctuated continuation in a real measured source pane.
+/// Width is a physical wrap constraint, not a dictionary of final words;
+/// a short list or a repeated label must not become a paragraph solely
+/// because the next baseline has the same x coordinate.
+fn panel_runs(
+    im: &ScanImage,
+    rows: &[ProvedLine],
+    words: &[String],
+    ids: &[usize],
+    groups: &mut Vec<Vec<usize>>,
+) {
+    let mut run = Vec::<usize>::new();
+    let mut panel = None;
+    let mut pitch = None;
+    let close =
+        |run: &mut Vec<usize>, pnl: Option<(usize, usize)>, groups: &mut Vec<Vec<usize>>| {
+            if let Some((l, r)) = pnl {
+                if run.len() >= 2
+                    && run.iter().all(|&i| {
+                        n(&words[i]) >= 5 && words[i].chars().any(|c| ('ぁ'..='ゖ').contains(&c))
+                    })
+                    && run.iter().any(|&i| {
+                        let chars = words[i].chars().collect::<Vec<_>>();
+                        chars
+                            .windows(2)
+                            .any(|p| p.iter().all(|c| ('ぁ'..='ゖ').contains(c)))
+                    })
+                {
+                    let x = rows[run[0]].rect.left;
+                    let column = rows.iter().filter(|p| p.rect.left.abs_diff(x) <= 1);
+                    let first = column.clone().map(|p| p.rect.top).min().unwrap_or(0);
+                    let last = column.map(|p| p.rect.bottom).max().unwrap_or(0);
+                    if last.saturating_sub(first) <= r - l {
+                        groups.push(run.clone())
+                    }
+                }
+            }
+            run.clear();
+        };
+    for &i in ids {
+        let p = &rows[i];
+        let word = &words[i];
+        let same_y = ids
+            .iter()
+            .any(|&j| j != i && rows[j].line.top == p.line.top);
+        let eligible = !same_y
+            && !layout_signal(p)
+            && !personal_slot(word)
+            && !word.contains([
+                '。', '｡', '！', '？', '!', '?', '・', '●', '「', '」', '『', '』', '=', '＝',
+                '〔', '〕', UNKNOWN,
+            ])
+            && n(word) >= 5;
+        if !eligible {
+            close(&mut run, panel, groups);
+            panel = None;
+            pitch = None;
+            continue;
+        }
+        let extends = run.last().is_some_and(|&j| {
+            let a = &rows[j];
+            let Some((l, r)) = panel else { return false };
+            let size = usize::from(p.line.size);
+            let dy = p.line.top - a.line.top;
+            let rail = (a.rect.bottom..p.rect.top).all(|y| {
+                im.pixel(r, y)
+                    .is_some_and(|c| im.pixel(r - 1, y).is_some_and(|inside| c != inside))
+            });
+            let yes = measured_panel(im, p, true) == panel
+                && (size as i32..=2 * size as i32).contains(&dy)
+                && pitch.is_none_or(|prior: i32| prior.abs_diff(dy) <= 1)
+                && a.rect.left.abs_diff(p.rect.left) <= 2
+                && a.rect.left.saturating_sub(l) <= size
+                && p.rect.left.saturating_sub(l) <= size
+                && a.rect.right + 2 * size >= r
+                && rail
+                && !horizontal_wall(im, a, p)
+                && same_surface(im, a, p);
+            if yes {
+                pitch = Some(dy)
+            }
+            yes
+        });
+        if !extends {
+            close(&mut run, panel, groups);
+            panel = measured_panel(im, p, false);
+            pitch = None;
+        }
+        if panel.is_some() {
+            run.push(i)
+        }
+    }
+    close(&mut run, panel, groups);
+}
+
+/// Competing/unknown ink keeps its whole paragraph pending. Do not use
+/// that rule to swallow an independently proposed pair of complete
+/// adjacent multi-line sentences: the whole band must be accounted for,
+/// and every physical cut must follow an actual observed sentence mark.
+fn fully_partitioned_sentences(band: &[usize], groups: &[Vec<usize>], words: &[String]) -> bool {
+    let mut k = 0;
+    let mut parts = 0;
+    while k < band.len() {
+        let Some(g) = groups
+            .iter()
+            .filter(|g| g.len() >= 2 && g.len() < band.len() && band[k..].starts_with(g.as_slice()))
+            .filter(|g| k + g.len() == band.len() || finish(&words[*g.last().unwrap()]))
+            .max_by_key(|g| g.len())
+        else {
+            return false;
+        };
+        k += g.len();
+        parts += 1;
+    }
+    parts >= 2
+}
+
 fn field_groups(
     im: &ScanImage,
     rows: &[ProvedLine],
@@ -1173,7 +1325,9 @@ fn field_groups(
                     >= 2
                 && band.iter().any(|&i| words[i].chars().count() >= 4)
             {
-                groups.push(band.clone());
+                if !fully_partitioned_sentences(band, groups, words) {
+                    groups.push(band.clone());
+                }
             }
             band.clear();
         };
@@ -1243,6 +1397,9 @@ fn field_groups(
             }
             close(&mut run, &mut groups);
         }
+        // Old `_panel_groups` measured actual source paper to both
+        // physical edges; frame-edge rails are valid walls as well.
+        panel_runs(im, rows, words, &ids, &mut groups);
         for group in groups {
             let mut run: Vec<usize> = Vec::new();
             for i in group {
@@ -2072,6 +2229,203 @@ mod pipeline_regressions {
             .map(|l| paper::prove_line(im, l, &SystemTables::default(), "synthetic"))
             .collect();
         super::fields(im, rows, &[]).unwrap()
+    }
+    fn twelve_source(
+        rows: &[(usize, usize, &str)],
+        w: usize,
+        h: usize,
+        edges: bool,
+        wall: Option<usize>,
+        damaged: Option<(usize, usize)>,
+    ) -> (ScanImage, GlyphCatalog) {
+        let chars = rows
+            .iter()
+            .flat_map(|r| r.2.chars())
+            .collect::<BTreeSet<_>>();
+        let cells = chars
+            .into_iter()
+            .enumerate()
+            .map(|(i, ch)| {
+                let mut c = vec![0u16; 12];
+                let mut state = (i as u32 + 1).wrapping_mul(0x9e3779b9);
+                for x in 1..11 {
+                    for y in 1..10 {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        if state % 5 < 2 {
+                            c[x] |= 1 << y
+                        }
+                    }
+                }
+                c[1] |= 1 << 1;
+                c[10] |= 1 << 9;
+                GlyphCell {
+                    face: 2,
+                    ch,
+                    height: 12,
+                    columns: c,
+                }
+            })
+            .collect::<Vec<_>>();
+        let cat = GlyphCatalog::from_cells(cells.clone(), vec![]);
+        let mut pen = vec![false; w * h];
+        for &(x, y, text) in rows {
+            for (i, ch) in text.chars().enumerate() {
+                let g = cells.iter().find(|c| c.ch == ch).unwrap();
+                for (dx, &bits) in g.columns.iter().enumerate() {
+                    for dy in 0..12 {
+                        if bits & (1 << dy) != 0 {
+                            pen[(y + dy) * w + x + 12 * i + dx] = true
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((x, y)) = damaged {
+            for dy in 0..12 {
+                for dx in 0..12 {
+                    pen[(y + dy) * w + x + dx] = dx < 4 && dy > 2 && dy < 8 && ((dx + dy) % 3 != 0)
+                }
+            }
+        }
+        let mut ix = vec![0u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                ix[i] = if pen[i] {
+                    1
+                } else if x > 0 && y > 0 && pen[i - w - 1] {
+                    2
+                } else {
+                    0
+                };
+            }
+        }
+        if edges {
+            for y in 0..h {
+                ix[y * w] = 3;
+                ix[y * w + w - 1] = 3
+            }
+        }
+        if let Some(y) = wall {
+            for x in 0..w {
+                ix[y * w + x] = 3
+            }
+        }
+        let pal = vec![
+            [32, 112, 40, 255],
+            [240, 216, 184, 255],
+            [34, 44, 35, 255],
+            [244, 249, 247, 255],
+        ];
+        let im = ScanImage::new(
+            w,
+            h,
+            ix.iter().map(|&i| pal[i as usize]).collect(),
+            Some(ix),
+            pal,
+            true,
+            FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+        )
+        .unwrap();
+        (im, cat)
+    }
+    #[test]
+    fn genuine_exterior_panel_edges_and_wrapped_width_own_one_unpunctuated_description() {
+        let a = "長い旅を終えたはずだったのだが";
+        let b = "かすかな音を頼りに洞窟を奥へ進む";
+        for (edges, wall, expected) in [
+            (true, None, true),
+            (false, None, false),
+            (true, Some(49), false),
+        ] {
+            let (im, cat) = twelve_source(
+                &[(5, 3, "見出し"), (5, 19, "道標"), (8, 35, a), (8, 51, b)],
+                208,
+                92,
+                edges,
+                wall,
+                None,
+            );
+            let fields = scan(&im, &cat);
+            let grouped = fields.iter().any(|f| {
+                f.status == FieldStatus::Confirmed
+                    && f.kind == FieldKind::Paragraph
+                    && f.text == format!("{a}\n{b}")
+            });
+            assert_eq!(
+                grouped,
+                expected,
+                "{edges} {wall:?}: {:?}",
+                fields
+                    .iter()
+                    .map(|f| (&f.text, f.status, &f.issues))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let (im, cat) = twelve_source(
+            &[(8, 35, "静かな森"), (8, 51, "小さな駅")],
+            208,
+            92,
+            true,
+            None,
+            None,
+        );
+        let f = scan(&im, &cat);
+        assert!(f.iter().all(|x| x.kind != FieldKind::Paragraph));
+    }
+    #[test]
+    fn observed_period_class_preserves_two_multirow_owners_without_rewriting_codepoints() {
+        let a = "遠い森から歩いてきた旅人";
+        let b = "静かな月の光が山に落ちる｡";
+        let c = "風にゆれる花の色が";
+        let d = "遠い町まで続いているのは";
+        let e = "昔の誰かが植えたためだ｡";
+        let rows = [(8, 1, a), (8, 17, b), (8, 33, c), (8, 49, d), (8, 65, e)];
+        let (im, cat) = twelve_source(&rows, 208, 128, false, None, Some((8 + 4 * 12, 49)));
+        let fs = scan(&im, &cat);
+        assert!(
+            fs.iter().any(|f| f.kind == FieldKind::Paragraph
+                && f.text == format!("{a}\n{b}")
+                && f.status == FieldStatus::Confirmed),
+            "{:?}",
+            fs.iter()
+                .map(|f| (&f.text, f.status, &f.issues))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            fs.iter().any(|f| f.kind == FieldKind::Paragraph
+                && f.status == FieldStatus::Pending
+                && f.text.starts_with(c)
+                && f.text.ends_with(e)),
+            "{:?}",
+            fs.iter()
+                .map(|f| (&f.text, f.status, &f.issues))
+                .collect::<Vec<_>>()
+        );
+        let b2 = "静かな月の光が山に落ちる";
+        let (im, cat) = twelve_source(
+            &[(8, 1, a), (8, 17, b2), (8, 33, c), (8, 49, d), (8, 65, e)],
+            208,
+            128,
+            false,
+            None,
+            Some((8 + 4 * 12, 49)),
+        );
+        let fs = scan(&im, &cat);
+        assert!(
+            !fs.iter()
+                .any(|f| f.status == FieldStatus::Confirmed && f.text.starts_with(a)),
+            "no observed sentence cut may release intact prefix: {:?}",
+            fs.iter()
+                .map(|f| (&f.text, f.status, &f.issues))
+                .collect::<Vec<_>>()
+        );
     }
     #[test]
     fn a_whole_unlocated_bitmap_row_belongs_to_its_original_caption_not_the_two_survivors() {
