@@ -16,3 +16,6 @@ pub(crate) mod project;
 pub(crate) mod project_scan;
 pub(crate) mod roles;
 pub(crate) mod system_tables;
+
+pub(crate) mod recognition;
+pub(crate) mod region;
