@@ -409,6 +409,7 @@ impl Line {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PixelMask {
     pub rect: Rect,
+    #[serde(with = "packed_mask")]
     pub bits: Vec<u8>,
 }
 impl PixelMask {
@@ -466,6 +467,7 @@ pub struct PaperProof {
     pub rect: Rect,
     /// Every reconstructed original pixel in this rectangle, row-major.
     /// Index is carried only when the original color index can be proved.
+    #[serde(with = "packed_colors")]
     pub pixels: Vec<PixelColor>,
     pub kind: PaperKind,
     pub witnesses: Vec<Witness>,
@@ -488,6 +490,7 @@ pub struct LayerProof {
     pub kind: LayerKind,
     pub mask: PixelMask,
     /// Colors only at set mask points, in row-major order.
+    #[serde(with = "packed_colors")]
     pub colors: Vec<PixelColor>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,4 +560,226 @@ pub struct FieldProposal {
     pub text: String,
     pub issues: Vec<Issue>,
     pub protected: Vec<RoleEvidence>,
+}
+
+// The persisted interchange is exact but compact. Holding one serde_json::Value
+// object per pixel multiplied memory by tens on historical large projects.
+// New-schema evidence never reconstructs old layout caches; vectors in memory
+// and every source/hidden-proof validator remain unchanged.
+mod packed_mask {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{de::Error, ser::Error as _, Deserialize, Deserializer, Serializer};
+    pub(super) fn serialize<S: Serializer>(bits: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        let n = u32::try_from(bits.len()).map_err(S::Error::custom)?;
+        if bits.iter().any(|&b| b > 1) {
+            return Err(S::Error::custom("nonbinary source mask"));
+        }
+        let mut out = vec![0; 4 + bits.len().div_ceil(8)];
+        out[..4].copy_from_slice(&n.to_le_bytes());
+        for (i, &b) in bits.iter().enumerate() {
+            out[4 + i / 8] |= b << (i % 8);
+        }
+        s.serialize_str(&format!("B1:{}", STANDARD.encode(out)))
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        let raw = STANDARD
+            .decode(
+                text.strip_prefix("B1:")
+                    .ok_or_else(|| D::Error::custom("unknown mask encoding"))?,
+            )
+            .map_err(D::Error::custom)?;
+        let n = u32::from_le_bytes(
+            raw.get(..4)
+                .ok_or_else(|| D::Error::custom("missing mask size"))?
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        if raw.len() != 4 + n.div_ceil(8)
+            || (n % 8 != 0 && raw.last().is_some_and(|v| *v >> (n % 8) != 0))
+        {
+            return Err(D::Error::custom("packed mask size or padding differs"));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(D::Error::custom)?;
+        out.extend((0..n).map(|i| (raw[4 + i / 8] >> (i % 8)) & 1));
+        Ok(out)
+    }
+}
+mod packed_colors {
+    use super::PixelColor;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{de::Error, ser::Error as _, Deserialize, Deserializer, Serializer};
+    // Individual proof planes are line-local (not full-project or full-game);
+    // cap decoded lengths to prevent a small hostile run from consuming RAM.
+    const MAX_COLORS: usize = 16_777_216;
+    fn pixel(c: PixelColor) -> [u8; 6] {
+        let [r, g, b, a] = c.rgba;
+        [
+            r,
+            g,
+            b,
+            a,
+            u8::from(c.index.is_some()),
+            c.index.unwrap_or(0),
+        ]
+    }
+    fn decode(raw: &[u8]) -> Option<PixelColor> {
+        let &[r, g, b, a, kind, i] = raw else {
+            return None;
+        };
+        let index = match (kind, i) {
+            (0, 0) => None,
+            (1, i) => Some(i),
+            _ => return None,
+        };
+        Some(PixelColor {
+            rgba: [r, g, b, a],
+            index,
+        })
+    }
+    pub(super) fn serialize<S: Serializer>(colors: &[PixelColor], s: S) -> Result<S::Ok, S::Error> {
+        if colors.len() > MAX_COLORS {
+            return Err(S::Error::custom("source proof plane too large"));
+        }
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < colors.len() {
+            let c = colors[i];
+            let start = i;
+            i += 1;
+            while i < colors.len() && colors[i] == c {
+                i += 1;
+            }
+            runs.extend_from_slice(&((i - start) as u32).to_le_bytes());
+            runs.extend_from_slice(&pixel(c));
+        }
+        if runs.len() < colors.len() * 6 {
+            s.serialize_str(&format!("C1:{}", STANDARD.encode(runs)))
+        } else {
+            let mut bytes = Vec::with_capacity(colors.len() * 6);
+            for &c in colors {
+                bytes.extend_from_slice(&pixel(c));
+            }
+            s.serialize_str(&format!("C0:{}", STANDARD.encode(bytes)))
+        }
+    }
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<PixelColor>, D::Error> {
+        let text = String::deserialize(d)?;
+        let (tag, body) = text
+            .split_once(':')
+            .ok_or_else(|| D::Error::custom("unknown source color encoding"))?;
+        let raw = STANDARD.decode(body).map_err(D::Error::custom)?;
+        let mut out = Vec::new();
+        match tag {
+            "C0" => {
+                if raw.len() % 6 != 0 || raw.len() / 6 > MAX_COLORS {
+                    return Err(D::Error::custom("source color plane size"));
+                }
+                out.try_reserve_exact(raw.len() / 6)
+                    .map_err(D::Error::custom)?;
+                for bytes in raw.chunks_exact(6) {
+                    out.push(
+                        decode(bytes)
+                            .ok_or_else(|| D::Error::custom("invalid native color index"))?,
+                    );
+                }
+            }
+            "C1" => {
+                if raw.len() % 10 != 0 {
+                    return Err(D::Error::custom("incomplete source color run"));
+                }
+                let total = raw
+                    .chunks_exact(10)
+                    .try_fold(0usize, |n, bytes| {
+                        let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+                        if count == 0 || decode(&bytes[4..]).is_none() {
+                            None
+                        } else {
+                            n.checked_add(count).filter(|&n| n <= MAX_COLORS)
+                        }
+                    })
+                    .ok_or_else(|| D::Error::custom("invalid or oversized source color runs"))?;
+                out.try_reserve_exact(total).map_err(D::Error::custom)?;
+                for bytes in raw.chunks_exact(10) {
+                    let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+                    out.resize(out.len() + count, decode(&bytes[4..]).unwrap());
+                }
+            }
+            _ => return Err(D::Error::custom("unknown source color encoding")),
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod packing_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    #[test]
+    fn compact_source_vectors_preserve_all_actual_color_indices_and_mask_bits() {
+        let r = Rect::new(5, 7, 1005, 12);
+        let a = PixelColor {
+            rgba: [18, 43, 87, 255],
+            index: Some(0),
+        };
+        let alias = PixelColor {
+            rgba: a.rgba,
+            index: Some(3),
+        };
+        let transparent = PixelColor {
+            rgba: [18, 43, 87, 0],
+            index: None,
+        };
+        let bits: Vec<u8> = (0..5000).map(|i| u8::from(i % 7 == 0)).collect();
+        let p = PaperProof {
+            rect: r,
+            pixels: (0..5000)
+                .map(|i| {
+                    if i < 4998 {
+                        a
+                    } else if i == 4998 {
+                        alias
+                    } else {
+                        transparent
+                    }
+                })
+                .collect(),
+            kind: PaperKind::Solid,
+            witnesses: vec![],
+            shared: vec![],
+            exposed: PixelMask::new(r, bits).unwrap(),
+        };
+        let json = serde_json::to_value(&p).unwrap();
+        assert!(json["pixels"].as_str().unwrap().starts_with("C1:"));
+        assert!(json["pixels"].as_str().unwrap().len() < 100);
+        assert!(serde_json::to_string(&json).unwrap().len() < 1600);
+        assert_eq!(
+            serde_json::from_value::<PaperProof>(json.clone()).unwrap(),
+            p
+        );
+        let mut bad = json.clone();
+        let mut run = u32::MAX.to_le_bytes().to_vec();
+        run.extend_from_slice(&[1, 2, 3, 255, 1, 0]);
+        bad["pixels"] = format!("C1:{}", STANDARD.encode(run)).into();
+        assert!(serde_json::from_value::<PaperProof>(bad).is_err());
+        let mut raw = 9u32.to_le_bytes().to_vec();
+        raw.extend_from_slice(&[0, 0b10000000]);
+        let mut bad = json.clone();
+        bad["exposed"]["bits"] = format!("B1:{}", STANDARD.encode(raw)).into();
+        assert!(serde_json::from_value::<PaperProof>(bad).is_err());
+        let layer = LayerProof {
+            kind: LayerKind::Primary,
+            mask: PixelMask::new(Rect::new(0, 0, 3, 1), vec![1, 1, 1]).unwrap(),
+            colors: vec![a, alias, transparent],
+        };
+        let encoded = serde_json::to_value(&layer).unwrap();
+        assert!(encoded["colors"].as_str().unwrap().starts_with("C0:"));
+        assert_eq!(
+            serde_json::from_value::<LayerProof>(encoded).unwrap(),
+            layer
+        );
+    }
 }
