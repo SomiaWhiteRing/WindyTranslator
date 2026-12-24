@@ -776,7 +776,27 @@ fn validate_line_record(
             && l.glyphs.iter().all(|g| g.kind != VariantKind::GridObserved),
         "无同色格来源证明"
     );
+    let initial_glyphs: Vec<_> = l
+        .glyphs
+        .iter()
+        .filter(|g| g.kind == VariantKind::InitialImprint)
+        .collect();
     if let Some(first) = l.initial_imprint {
+        let g = l.glyphs.first().context("首字投影印记缺字格")?;
+        ensure!(
+            initial_glyphs.len() == 1
+                && g.kind == VariantKind::InitialImprint
+                && g.top >= 0
+                && g.left.checked_add(g.columns.len()).is_some()
+                && first
+                    == Rect::new(
+                        g.left,
+                        g.top as usize,
+                        g.left + g.columns.len(),
+                        g.top as usize + g.height as usize
+                    ),
+            "首字源投影印记不属于实际原字格"
+        );
         ensure!(
             l.baseline == 0
                 && l.rect.contains_rect(first)
@@ -797,6 +817,10 @@ fn validate_line_record(
             );
         }
     }
+    ensure!(
+        l.initial_imprint.is_some() || initial_glyphs.is_empty(),
+        "首字实际投影印记证件缺失"
+    );
     // Validate the actual source shadow/outline silhouette even for clear-only
     // operations; valid hidden paper alone does not authorize extra erasure.
     let mut base = l

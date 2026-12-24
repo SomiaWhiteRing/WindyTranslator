@@ -1133,6 +1133,17 @@ pub(crate) fn prove_line(
         }
     }
     if results.is_empty() {
+        // A real nominal cell sometimes contains the entire actual cast,
+        // including its last row/column. Do not needlessly claim the next
+        // packed cell as paper. Only try the tight rectangle when even the
+        // translated complete primary footprint physically fits it.
+        if actual.iter().all(|&(x, y)| base.contains(x + 1, y + 1)) {
+            if let Ok(mut p) = with_layers(image, line, base, &actual, 1, tables, identity) {
+                results.append(&mut p);
+            }
+        }
+    }
+    if results.is_empty() {
         let r = expanded(base, image, 0, 0, 1, 1);
         if r.left >= line.column_start && line.column_end.is_none_or(|x| r.right <= x) {
             if let Ok(mut p) = with_layers(image, line, r, &actual, 6, tables, identity) {
