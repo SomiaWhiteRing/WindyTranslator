@@ -692,6 +692,14 @@ mod packed_colors {
         let (tag, body) = text
             .split_once(':')
             .ok_or_else(|| D::Error::custom("unknown source color encoding"))?;
+        let limit = match tag {
+            "C0" => MAX_COLORS * 6,
+            "C1" => MAX_COLORS * 10,
+            _ => return Err(D::Error::custom("unknown source color encoding")),
+        };
+        if body.len() > limit.div_ceil(3) * 4 {
+            return Err(D::Error::custom("encoded source color plane too large"));
+        }
         let raw = STANDARD.decode(body).map_err(D::Error::custom)?;
         let mut out = Vec::new();
         match tag {
