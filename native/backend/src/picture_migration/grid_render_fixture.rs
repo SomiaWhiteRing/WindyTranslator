@@ -327,3 +327,275 @@ fn transparent_stored_paper_is_proved_without_guessing_the_scene_or_palette_alia
         assert!(!scan(&make(&bad)).rows.iter().any(|r| r["text"] == "確認"));
     }
 }
+fn effect_audit_points(r: Rect) -> impl Iterator<Item = (usize, usize)> {
+    (r.top..r.bottom).flat_map(move |y| (r.left..r.right).map(move |x| (x, y)))
+}
+#[test]
+fn stored_alpha_and_complete_effect_domain_survive_record_exchange() {
+    let modules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../modules");
+    let cat = GlyphCatalog::build(&modules).unwrap();
+    let (w, h) = (56usize, 24usize);
+    let area = Rect::new(0, 0, w, h);
+    let mut dots = HashSet::new();
+    let mut left = 8;
+    for ch in "確認".chars() {
+        let g = Target(&cat).measure(8, ch).unwrap();
+        for (x, y) in g.dots {
+            dots.insert((left + x as usize, 7 + y as usize));
+        }
+        left += g.advance as usize;
+    }
+    let rgb = [
+        [13, 65, 72],
+        [245, 250, 255],
+        [19, 20, 21],
+        [13, 65, 72],
+        [13, 65, 72],
+        [13, 65, 72],
+        [13, 65, 72],
+        [123, 56, 91],
+    ];
+    for (case, bg, alphas, direct) in [
+        (
+            "opaque-index-0",
+            0,
+            [255, 255, 255, 0, 0, 127, 255, 0],
+            false,
+        ),
+        (
+            "transparent-index-0",
+            0,
+            [0, 255, 255, 255, 0, 127, 255, 0],
+            false,
+        ),
+        (
+            "transparent-index-3",
+            3,
+            [255, 255, 255, 0, 0, 127, 255, 0],
+            false,
+        ),
+        (
+            "transparent-direct-rgba",
+            3,
+            [255, 255, 255, 0, 0, 127, 255, 0],
+            true,
+        ),
+    ] {
+        let original_paper = vec![bg; w * h];
+        let mut paper = original_paper.clone();
+        let foreign = if bg == 3 { 0 } else { 3 };
+        for y in 5..13 {
+            for x in 44..49 {
+                paper[y * w + x] = foreign;
+            }
+        }
+        let mut raw = paper.clone();
+        for &(x, y) in &dots {
+            raw[(y + 1) * w + x + 1] = 2;
+        }
+        for &(x, y) in &dots {
+            raw[y * w + x] = 1;
+        }
+        let plane = |raw: &[u8]| -> Vec<PixelColor> {
+            raw.iter()
+                .map(|&i| {
+                    let [r, g, b] = rgb[i as usize];
+                    PixelColor {
+                        rgba: [r, g, b, alphas[i as usize]],
+                        index: (!direct).then_some(i),
+                    }
+                })
+                .collect()
+        };
+        let make = |raw: &[u8]| {
+            let mut bytes = vec![];
+            {
+                let mut e = png::Encoder::new(&mut bytes, w as u32, h as u32);
+                if direct {
+                    e.set_color(png::ColorType::Rgba);
+                    e.set_depth(png::BitDepth::Eight);
+                    e.write_header()
+                        .unwrap()
+                        .write_image_data(
+                            &plane(raw).iter().flat_map(|q| q.rgba).collect::<Vec<_>>(),
+                        )
+                        .unwrap();
+                } else {
+                    e.set_color(png::ColorType::Indexed);
+                    e.set_depth(png::BitDepth::Four);
+                    e.set_palette(rgb.concat());
+                    e.set_trns(alphas.to_vec());
+                    let data = raw
+                        .chunks_exact(2)
+                        .map(|c| (c[0] << 4) | c[1])
+                        .collect::<Vec<_>>();
+                    e.write_header().unwrap().write_image_data(&data).unwrap();
+                }
+            }
+            SourceRaster::from_bytes(bytes).unwrap()
+        };
+        let scan = |s: &SourceRaster| {
+            let id = s.identity("Picture/independent.png");
+            let res = Resource {
+                name: id.relative_path.clone(),
+                actual_name: id.relative_path.clone(),
+                path: PathBuf::new(),
+                aliases: vec![],
+            };
+            let plan = AssetPlan {
+                identity: id,
+                frames: vec![FrameSpec {
+                    rect: area,
+                    grid: None,
+                    number: None,
+                }],
+                roles: vec![],
+            };
+            pipeline::scan_source(
+                &res,
+                s,
+                &plan,
+                &cat,
+                &SystemTables::default(),
+                &RuntimeBanks::default(),
+            )
+            .unwrap()
+        };
+        let source = make(&raw);
+        let image = source.view(area, false).unwrap();
+        let got = scan(&source);
+        let row = got
+            .rows
+            .iter()
+            .find(|r| r["text"] == "確認")
+            .unwrap_or_else(|| panic!("case {case}: {:?}", got.candidates));
+        let record: FieldRecord = serde_json::from_value(row["evidence"].clone()).unwrap();
+        let l = &record.lines[0];
+        assert_eq!(
+            l.paper.kind,
+            if alphas[bg as usize] == 0 {
+                PaperKind::TransparentSolid
+            } else {
+                PaperKind::Solid
+            }
+        );
+        assert!(l.paper.pixels.iter().all(|p| *p == plane(&[bg])[0]));
+        let paint = |r: &FieldRecord, t: &str, clear: bool| {
+            render::paint(
+                &image,
+                r,
+                t,
+                &mut Target(&cat),
+                &SystemTables::default(),
+                &[],
+                clear,
+            )
+        };
+        let restore = |edits: &[PixelEdit]| {
+            SourceRaster::from_bytes(source.encode_patch(edits).unwrap()).unwrap()
+        };
+        for (t, clear, want) in [("", true, &paper), ("確認", false, &raw)] {
+            let result = restore(&paint(&record, t, clear).unwrap());
+            for ((x, y), p) in effect_audit_points(area).zip(plane(want)) {
+                assert_eq!(result.pixel(x, y), Some(p), "{case} {x},{y}");
+            }
+        }
+        let sample = effect_audit_points(l.rect)
+            .find(|&(x, y)| raw[y * w + x] == bg)
+            .unwrap();
+        for j in [4, 5, 6, 7, foreign] {
+            if plane(&[bg])[0] == plane(&[j])[0] {
+                continue;
+            }
+            let mut bad = raw.clone();
+            bad[sample.1 * w + sample.0] = j;
+            assert!(
+                !scan(&make(&bad)).rows.iter().any(|r| r["text"] == "確認"),
+                "{case} partial/alias {j}"
+            );
+        }
+        // Preserve the same source fingerprint and original glyph dots, but omit the
+        // real outer source-shadow stripe and reconstruct only the shortened field.
+        let primary = l
+            .layers
+            .iter()
+            .find(|p| p.kind == LayerKind::Primary)
+            .unwrap();
+        let shadow = l
+            .layers
+            .iter()
+            .find(|p| p.kind == LayerKind::Shadow)
+            .unwrap();
+        let prim_max_x = effect_audit_points(l.rect)
+            .filter(|&(x, y)| primary.mask.get(x, y))
+            .map(|(x, _)| x)
+            .max()
+            .unwrap();
+        let sha_max_x = effect_audit_points(l.rect)
+            .filter(|&(x, y)| shadow.mask.get(x, y))
+            .map(|(x, _)| x)
+            .max()
+            .unwrap();
+        let prim_max_y = effect_audit_points(l.rect)
+            .filter(|&(x, y)| primary.mask.get(x, y))
+            .map(|(_, y)| y)
+            .max()
+            .unwrap();
+        let sha_max_y = effect_audit_points(l.rect)
+            .filter(|&(x, y)| shadow.mask.get(x, y))
+            .map(|(_, y)| y)
+            .max()
+            .unwrap();
+        assert!(sha_max_x > prim_max_x || sha_max_y > prim_max_y);
+        let rect = if sha_max_x > prim_max_x {
+            Rect::new(l.rect.left, l.rect.top, sha_max_x, l.rect.bottom)
+        } else {
+            Rect::new(l.rect.left, l.rect.top, l.rect.right, sha_max_y)
+        };
+        let crop_mask = |m: &PixelMask| {
+            PixelMask::new(
+                rect,
+                effect_audit_points(rect)
+                    .map(|(x, y)| u8::from(m.get(x, y)))
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let oldrect = l.rect;
+        let mut forged = record.clone();
+        let f = &mut forged.lines[0];
+        f.rect = rect;
+        f.ink = crop_mask(&f.ink);
+        f.paper.rect = rect;
+        f.paper.pixels = effect_audit_points(rect)
+            .map(|(x, y)| l.paper.pixels[(y - oldrect.top) * oldrect.width() + x - oldrect.left])
+            .collect();
+        f.paper.exposed = crop_mask(&l.paper.exposed);
+        f.capacity = None;
+        for layer in &mut f.layers {
+            let map = effect_audit_points(oldrect)
+                .filter(|&(x, y)| layer.mask.get(x, y))
+                .zip(layer.colors.iter().copied())
+                .collect::<std::collections::HashMap<_, _>>();
+            layer.mask = crop_mask(&layer.mask);
+            layer.colors = effect_audit_points(rect)
+                .filter_map(|xy| map.get(&xy).copied())
+                .collect();
+        }
+        forged.rect = rect;
+        forged.banner = None;
+        forged.continuation.clear();
+        let forged: FieldRecord =
+            serde_json::from_slice(&serde_json::to_vec(&forged).unwrap()).unwrap();
+        let err = paint(&forged, "", true)
+            .expect_err("truncated original cast must not erase a partial field");
+        assert!(
+            err.to_string().contains("原图效果层可能延伸到证据域外"),
+            "{case}: {err:#}"
+        );
+        assert!(paint(&forged, "確認", false).is_err());
+        assert!(effect_audit_points(area)
+            .zip(plane(&raw))
+            .all(|((x, y), p)| source.pixel(x, y) == Some(p)));
+    }
+}

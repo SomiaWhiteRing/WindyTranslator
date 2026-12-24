@@ -1087,17 +1087,18 @@ fn validate_line_record(
             .first()
             .is_some_and(|c| effect.colors.iter().all(|d| c == d));
         ensure!(uniform, "源影层颜色不一致");
-        let regular = shape_cast_excluding(effect, &base, art).is_ok();
         let source_only = effect.kind == LayerKind::Shadow
             && art.is_none()
             && l.paper.kind.uniform()
             && paper::valid_observed_cast(&base, &effect.mask);
-        ensure!(
-            regular
-                || source_only
-                || effect.kind == LayerKind::Shadow && l.initial_imprint.is_some(),
-            "实际源投影/外描未获独立形状证明"
-        );
+        verify_effect_domain(
+            image,
+            effect,
+            &base,
+            art,
+            source_only,
+            effect.kind == LayerKind::Shadow && l.initial_imprint.is_some(),
+        )?;
         for (i, &v) in effect.mask.bits.iter().enumerate() {
             base.bits[i] |= v;
         }
@@ -1689,6 +1690,19 @@ fn shape_cast_excluding(
     ink: &PixelMask,
     art: Option<&PixelMask>,
 ) -> Result<Vec<(i32, i32)>> {
+    matching_effect_models(layer, ink, art)?
+        .into_iter()
+        .next()
+        .context("源影或外描不是可确定图层形状")
+}
+
+/// Keep all exact in-domain explanations for source verification. Choosing the
+/// first matching clipped shape must not hide a possible real exterior cast.
+fn matching_effect_models(
+    layer: &LayerProof,
+    ink: &PixelMask,
+    art: Option<&PixelMask>,
+) -> Result<Vec<Vec<(i32, i32)>>> {
     let mut expected = HashSet::new();
     let actual: HashSet<_> = coords(layer.mask.rect)
         .filter(|&(x, y)| layer.mask.get(x, y))
@@ -1708,6 +1722,7 @@ fn shape_cast_excluding(
         ],
         _ => bail!("不支持的源图层"),
     };
+    let mut models = Vec::new();
     for opt in options {
         expected.clear();
         for (x, y) in coords(ink.rect).filter(|&(x, y)| ink.get(x, y)) {
@@ -1724,10 +1739,87 @@ fn shape_cast_excluding(
             }
         }
         if expected == actual {
-            return Ok(opt);
+            models.push(opt);
         }
     }
-    bail!("源影或外描不是可确定图层形状")
+    Ok(models)
+}
+
+/// Source-only damaged casts retain the normal (+1,+1) projection and can
+/// additionally prove one physical cardinal displacement of a missing run.
+/// Derive this from the observed masks again, never from serialized offsets.
+fn measured_observed_offsets(layer: &LayerProof, ink: &PixelMask) -> Result<Vec<(i32, i32)>> {
+    let expected: HashSet<_> = coords(ink.rect)
+        .filter(|&(x, y)| ink.get(x, y))
+        .filter_map(|(x, y)| Some((x.checked_add(1)?, y.checked_add(1)?)))
+        .filter(|&(x, y)| ink.rect.contains(x, y) && !ink.get(x, y))
+        .collect();
+    let actual: HashSet<_> = coords(layer.mask.rect)
+        .filter(|&(x, y)| layer.mask.get(x, y))
+        .collect();
+    let missing: HashSet<_> = expected.difference(&actual).copied().collect();
+    let extra: HashSet<_> = actual.difference(&expected).copied().collect();
+    let mut offsets = vec![(1, 1)];
+    if !extra.is_empty() {
+        for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
+            let shifted: HashSet<_> = missing
+                .iter()
+                .filter_map(|&(x, y)| {
+                    let a = x as i64 + i64::from(dx);
+                    let b = y as i64 + i64::from(dy);
+                    (a >= 0 && b >= 0).then_some((a as usize, b as usize))
+                })
+                .collect();
+            if shifted == extra {
+                offsets.push((1 + dx, 1 + dy));
+            }
+        }
+        ensure!(offsets.len() == 2, "源偏移投影无唯一物理观测");
+    }
+    Ok(offsets)
+}
+
+/// Reconstruct the possible exterior effect footprint from the immutable
+/// frame, not the rectangle in the exchange record. An original same-colour
+/// point outside that rectangle could be omitted cast (or unrelated art); in
+/// either case this record cannot authorize its erasure or leave a partial
+/// glyph behind. Identical RGBA at another native index is still ambiguous.
+/// Actual frame edges clip naturally and unrelated exterior pixels are neither
+/// consumed nor modified. The leading special imprint is entirely contained
+/// in its independently checked first cell; every exterior prediction for it
+/// is normal (+1,+1), as proven outside that cell by the source contract.
+fn verify_effect_domain(
+    image: &ScanImage,
+    layer: &LayerProof,
+    ink: &PixelMask,
+    art: Option<&PixelMask>,
+    source_only: bool,
+    initial: bool,
+) -> Result<()> {
+    let mut models = matching_effect_models(layer, ink, art)?;
+    if initial {
+        models = vec![vec![(1, 1)]];
+    } else if source_only {
+        models.push(measured_observed_offsets(layer, ink)?);
+    }
+    ensure!(!models.is_empty(), "实际源投影/外描未获独立形状证明");
+    let offsets = models.into_iter().flatten().collect::<BTreeSet<_>>();
+    let color = layer.colors.first().context("空源效果层")?.rgba;
+    for (x, y) in coords(ink.rect).filter(|&(x, y)| ink.get(x, y)) {
+        for &(dx, dy) in &offsets {
+            let a = x as i64 + i64::from(dx);
+            let b = y as i64 + i64::from(dy);
+            if a < 0 || b < 0 {
+                continue;
+            }
+            let (a, b) = (a as usize, b as usize);
+            ensure!(
+                ink.rect.contains(a, b) || image.pixel(a, b).is_none_or(|c| c.rgba != color),
+                "原图效果层可能延伸到证据域外"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Produce edits already bounded to original source coordinates; callers may
@@ -2210,6 +2302,148 @@ pub(crate) fn from_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn effect_mask(rect: Rect, dots: &[(usize, usize)]) -> PixelMask {
+        PixelMask::new(
+            rect,
+            coords(rect).map(|p| u8::from(dots.contains(&p))).collect(),
+        )
+        .unwrap()
+    }
+    fn effect_scene(
+        w: usize,
+        h: usize,
+        base: &PixelMask,
+        cast: &LayerProof,
+        exterior: Option<((usize, usize), u8)>,
+    ) -> ScanImage {
+        let palette = vec![
+            [33, 41, 52, 255],
+            [245, 247, 250, 255],
+            [17, 18, 19, 255],
+            [17, 18, 19, 255],
+            [171, 43, 95, 255],
+        ];
+        let mut indices = vec![0; w * h];
+        for (x, y) in coords(base.rect).filter(|&(x, y)| base.get(x, y)) {
+            indices[y * w + x] = 1;
+        }
+        for (x, y) in coords(cast.mask.rect).filter(|&(x, y)| cast.mask.get(x, y)) {
+            indices[y * w + x] = 2;
+        }
+        if let Some(((x, y), i)) = exterior {
+            indices[y * w + x] = i;
+        }
+        let rgba = indices.iter().map(|&i| palette[i as usize]).collect();
+        ScanImage::new(
+            w,
+            h,
+            rgba,
+            Some(indices),
+            palette,
+            true,
+            FrameTransform {
+                origin_x: 18,
+                origin_y: 24,
+                scale: 1,
+            },
+        )
+        .unwrap()
+    }
+    fn effect_layer(kind: LayerKind, mask: PixelMask) -> LayerProof {
+        LayerProof {
+            kind,
+            colors: vec![
+                PixelColor {
+                    rgba: [17, 18, 19, 255],
+                    index: Some(2)
+                };
+                mask.count()
+            ],
+            mask,
+        }
+    }
+    #[test]
+    fn exterior_cast_and_rim_require_actual_rgba_even_with_aliased_native_index() {
+        let rect = Rect::new(1, 1, 4, 4);
+        let base = effect_mask(rect, &[(1, 2), (3, 1)]);
+        let cast = effect_layer(LayerKind::Shadow, effect_mask(rect, &[(2, 3)]));
+        assert_eq!(
+            matching_effect_models(&cast, &base, None).unwrap(),
+            vec![vec![(1, 1)]]
+        );
+        for i in [2, 3] {
+            let scene = effect_scene(6, 6, &base, &cast, Some(((4, 2), i)));
+            assert!(verify_effect_domain(&scene, &cast, &base, None, false, false).is_err());
+        }
+        // Same hidden physical prediction is absent at a true frame edge,
+        // and an independent different-colour object is not consumed.
+        for scene in [
+            effect_scene(4, 6, &base, &cast, None),
+            effect_scene(6, 6, &base, &cast, Some(((4, 2), 4))),
+        ] {
+            assert!(verify_effect_domain(&scene, &cast, &base, None, false, false).is_ok());
+        }
+        let base = effect_mask(rect, &[(1, 2)]);
+        for offsets in [
+            vec![(0, -1), (0, 1), (-1, 0), (1, 0)],
+            (-1..=1)
+                .flat_map(|x| (-1..=1).map(move |y| (x, y)))
+                .filter(|&p| p != (0, 0))
+                .collect(),
+            (-2i32..=2)
+                .flat_map(|x| (-2i32..=2).map(move |y| (x, y)))
+                .filter(|&(x, y)| x.abs() + y.abs() <= 2 && (x, y) != (0, 0))
+                .collect(),
+        ] {
+            let inside: Vec<_> = offsets
+                .iter()
+                .filter_map(|&(dx, dy)| {
+                    let (x, y) = (1 + dx, 2 + dy);
+                    (x >= 0 && y >= 0 && rect.contains(x as usize, y as usize))
+                        .then_some((x as usize, y as usize))
+                })
+                .collect();
+            let rim = effect_layer(LayerKind::Outline, effect_mask(rect, &inside));
+            let ok = effect_scene(6, 6, &base, &rim, Some(((0, 2), 4)));
+            let alias = effect_scene(6, 6, &base, &rim, Some(((0, 2), 3)));
+            assert!(verify_effect_domain(&ok, &rim, &base, None, false, false).is_ok());
+            assert!(verify_effect_domain(&alias, &rim, &base, None, false, false).is_err());
+        }
+    }
+    #[test]
+    fn exterior_shifted_and_initial_cast_are_checked_by_their_measured_models() {
+        let rect = Rect::new(1, 1, 12, 4);
+        let mut dots: Vec<_> = (1..=8).map(|x| (x, 1)).collect();
+        dots.push((10, 2));
+        let base = effect_mask(rect, &dots);
+        let mut shade: Vec<_> = (2..=9)
+            .map(|x| if x == 3 || x == 4 { (x, 3) } else { (x, 2) })
+            .collect();
+        shade.push((11, 3));
+        let cast = effect_layer(LayerKind::Shadow, effect_mask(rect, &shade));
+        assert!(paper::valid_observed_cast(&base, &cast.mask));
+        assert_eq!(
+            measured_observed_offsets(&cast, &base).unwrap(),
+            vec![(1, 1), (1, 2)]
+        );
+        let ok = effect_scene(14, 6, &base, &cast, Some(((11, 4), 4)));
+        let alias = effect_scene(14, 6, &base, &cast, Some(((11, 4), 3)));
+        assert!(verify_effect_domain(&ok, &cast, &base, None, true, false).is_ok());
+        assert!(verify_effect_domain(&alias, &cast, &base, None, true, false).is_err());
+        // The first-cell special imprint has already passed its exact source
+        // cell verification; predictions outside that cell must use +1,+1.
+        let rect = Rect::new(1, 1, 4, 4);
+        let base = effect_mask(rect, &[(1, 2), (3, 1)]);
+        let special = effect_layer(LayerKind::Shadow, effect_mask(rect, &[(1, 3)]));
+        assert!(matching_effect_models(&special, &base, None)
+            .unwrap()
+            .is_empty());
+        let ok = effect_scene(4, 6, &base, &special, None);
+        let alias = effect_scene(6, 6, &base, &special, Some(((4, 2), 3)));
+        assert!(verify_effect_domain(&ok, &special, &base, None, false, true).is_ok());
+        assert!(verify_effect_domain(&alias, &special, &base, None, false, true).is_err());
+    }
     #[test]
     fn styles_and_literal_backslashes_are_not_silently_erased() {
         let rows = styled("甲\\C[1]乙\\\\丙", 2).unwrap();
