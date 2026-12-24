@@ -457,6 +457,7 @@ fn unresolved_adjacent_glyph(
     end: usize,
     size: usize,
     widths: &GlyphWidths<'_>,
+    is_wall: impl Fn(usize, usize) -> bool,
 ) -> bool {
     let semantic = |c: char| {
         c == '\0'
@@ -464,7 +465,9 @@ fn unresolved_adjacent_glyph(
             || matches!(c,'ぁ'..='ゖ'|'ァ'..='ヺ'|'一'..='鿿'|'ｦ'..='ﾝ')
     };
     let adjacent = |at: usize, width: usize, gap: usize, font: &HashMap<Vec<u16>, char>| {
-        cols.get(at..at + width)
+        (!is_wall(at, width))
+            .then(|| cols.get(at..at + width))
+            .flatten()
             .and_then(|m| font.get(m))
             .is_some_and(|&c| semantic(c) || gap == 0)
     };
@@ -496,6 +499,39 @@ fn read_mask(
     out: &mut Vec<Line>,
 ) {
     let cols = columns(source, w, y, size, left, right, paper, shadow);
+    let height = img.image.height() as usize;
+    let is_wall = |at: usize, width: usize| -> bool {
+        let Some(m) = cols.get(at..at + width) else {
+            return false;
+        };
+        let mut n = 0;
+        for (i, mask) in m.iter().enumerate() {
+            if *mask == 0 {
+                continue;
+            }
+            if *mask != (1u16 << size) - 1 {
+                return false;
+            }
+            let xx = left + at + i;
+            let color = source[y * w + xx];
+            if (0..size).any(|j| source[(y + j) * w + xx] != color) {
+                return false;
+            }
+            let mut t = y;
+            let mut b = y + size;
+            while t > 0 && source[(t - 1) * w + xx] == color {
+                t -= 1;
+            }
+            while b < height && source[b * w + xx] == color {
+                b += 1;
+            }
+            if b - t < 2 * size {
+                return false;
+            }
+            n += 1;
+        }
+        n > 0
+    };
     let mut offset = 0;
     while offset < cols.len() {
         // In a normal field the first glyph starts after background. Starting
@@ -541,7 +577,7 @@ fn read_mask(
                 }
                 if !valid_japanese(&text)
                     || tracking != 0 && advances.len() < 3
-                    || unresolved_adjacent_glyph(&cols, start, x, size, widths)
+                    || unresolved_adjacent_glyph(&cols, start, x, size, widths, &is_wall)
                 {
                     continue;
                 }
@@ -649,7 +685,33 @@ fn papers(source: &[u32], w: usize, y: usize, size: usize) -> Vec<(Paper, usize,
                 // Only neighbouring top domains matter; distant unrelated
                 // spans may not make a field independent by themselves.
                 let separated = neighbour.into_iter().flatten().any(|(a, b)| {
-                    (a..b).any(|x| (0..size).all(|j| source[(y + j) * w + x] != p[j]))
+                    let mut across = 0;
+                    let height = source.len() / w;
+                    for x in a..b {
+                        if (0..size).all(|j| source[(y + j) * w + x] != p[j]) {
+                            across += 1;
+                            if across > size + 1 {
+                                return true;
+                            }
+                            let c = source[y * w + x];
+                            if (0..size).all(|j| source[(y + j) * w + x] == c) {
+                                let mut t = y;
+                                let mut b = y + size;
+                                while t > 0 && source[(t - 1) * w + x] == c {
+                                    t -= 1;
+                                }
+                                while b < height && source[b * w + x] == c {
+                                    b += 1;
+                                }
+                                if b - t >= 2 * size {
+                                    return true;
+                                }
+                            }
+                        } else {
+                            across = 0;
+                        }
+                    }
+                    false
                 });
                 if separated {
                     append_spans(p, local, &mut spans, size);
@@ -1337,6 +1399,38 @@ mod d_physical_domains {
             .copied()
             .collect();
         assert_source_reconstruction(&img, &rows[0], &cols);
+    }
+    #[test]
+    fn exact_neighbour_symbol_requires_real_tall_wall_to_be_a_divider() {
+        let (mut f, g) = bank();
+        insert(
+            &mut f,
+            SIZE,
+            '┃',
+            vec![0, 0, 0, 0, 0xfff, 0xfff, 0, 0, 0, 0, 0, 0],
+        );
+        for tall in [true, false] {
+            let mut px = vec![0u8; W * H];
+            panel(&mut px, 12, 212);
+            for y in if tall { 4..38 } else { Y..Y + SIZE } {
+                px[y * W + 68] = 70;
+                px[y * W + 69] = 71;
+            }
+            paint(&mut px, 76, &g[0..2], false);
+            let img = make_rgb(&px);
+            let rows = super::scan(&img, "synthetic", &f, &[]).unwrap();
+            if tall {
+                assert_eq!(
+                    boxes(&rows),
+                    vec![("通常".into(), [76, Y as i32, 88, Y as i32 + 12])]
+                );
+            } else {
+                assert!(
+                    rows.is_empty(),
+                    "short exact neighbour symbol is not a verified wall"
+                );
+            }
+        }
     }
     #[test]
     fn sparse_hyphen_no_semantic_seed_or_unknown_suffix() {
