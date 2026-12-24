@@ -122,8 +122,8 @@ pub(crate) fn valid_observed_cast(ink: &PixelMask, observed: &PixelMask) -> bool
         return false;
     };
     let mut supported = 0usize;
-    let mut changed = 0usize;
-    let mut extra = vec![];
+    let mut missing = HashSet::new();
+    let mut extra = HashSet::new();
     for (x, y) in points(ink.rect) {
         let a = expected.get(x, y);
         let b = observed.get(x, y);
@@ -132,32 +132,53 @@ pub(crate) fn valid_observed_cast(ink: &PixelMask, observed: &PixelMask) -> bool
         }
         if a && b {
             supported += 1
-        }
-        if a != b {
-            changed += 1;
-        }
-        if b && !a {
-            extra.push((x, y))
+        } else if a {
+            missing.insert((x, y));
+        } else if b {
+            extra.insert((x, y));
         }
     }
-    if supported < 4 || changed == 0 || changed >= supported {
+    if supported < 4 || missing.len() + extra.len() == 0 || missing.len() + extra.len() >= supported
+    {
         return false;
     }
-    // A displaced pixel must stay immediately connected to the real
-    // font/correct cast. A run of unrelated shade-colored decoration cannot
-    // be adopted merely because it lies in the same rectangle.
-    extra.into_iter().all(|(x, y)| {
-        let r = Rect::new(
-            x.saturating_sub(1),
-            y.saturating_sub(1),
-            x.saturating_add(2),
-            y.saturating_add(2),
-        );
-        r.intersect(ink.rect).is_some_and(|r| {
-            points(r)
-                .any(|(xx, yy)| ink.get(xx, yy) || (expected.get(xx, yy) && observed.get(xx, yy)))
-        })
-    })
+    // Removing a few absent source cast points never authorizes any new
+    // point. The actual visible subset is independently measured.
+    if extra.is_empty() {
+        return true;
+    }
+    // Displaced source cast needs a single shared physical displacement,
+    // bijectively pairing at least two extra and actually missing cast
+    // pixels. A normal shadow with one nearby same-colour dot is not a
+    // displaced scanline and can belong to artwork.
+    if extra.len() < 2 || missing.len() < 2 {
+        return false;
+    }
+    for (dx, dy) in [(1i64, 0), (-1, 0), (0, 1), (0, -1)] {
+        let shifted = missing
+            .iter()
+            .filter_map(|&(x, y)| {
+                let a = x as i64 + dx;
+                let b = y as i64 + dy;
+                (a >= 0 && b >= 0).then_some((a as usize, b as usize))
+            })
+            .collect::<HashSet<_>>();
+        if extra == shifted {
+            // Independent isolated dots could coincide under a translation;
+            // require one contiguous physical scan run to establish a local
+            // displacement rather than authorizing unrelated decoration.
+            let x0 = missing.iter().map(|&(x, _)| x).min().unwrap();
+            let x1 = missing.iter().map(|&(x, _)| x).max().unwrap();
+            let y0 = missing.iter().map(|&(_, y)| y).min().unwrap();
+            let y1 = missing.iter().map(|&(_, y)| y).max().unwrap();
+            if (y0 == y1 && x1 - x0 + 1 == missing.len())
+                || (x0 == x1 && y1 - y0 + 1 == missing.len())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 fn observed_cast(image: &ScanImage, ink: &PixelMask) -> Option<PixelMask> {
     let expected = cast_mask(ink, 1, 1).ok()?;
@@ -1166,6 +1187,52 @@ mod tests {
         }
         p[3 * 16 + 5] = [6, 6, 6, 255];
         assert!(phase_proof(&image(16, 10, p), &m, Phase::Diagonal(3, false), "test").is_none());
+    }
+    #[test]
+    fn displaced_shadow_needs_a_shared_actual_missing_source_pattern() {
+        let r = Rect::new(0, 0, 16, 10);
+        let ink = written_mask(
+            r,
+            &[
+                (2, 2),
+                (3, 2),
+                (4, 2),
+                (6, 2),
+                (7, 2),
+                (8, 2),
+                (10, 2),
+                (11, 2),
+                (12, 2),
+                (2, 5),
+                (3, 5),
+                (4, 5),
+            ],
+        )
+        .unwrap();
+        let standard = cast_mask(&ink, 1, 1).unwrap();
+        let mut observed = standard.clone();
+        // Two actual cast points share one observed y displacement.
+        observed.bits[idx(r, 3, 3)] = 0;
+        observed.bits[idx(r, 4, 3)] = 0;
+        observed.bits[idx(r, 3, 4)] = 1;
+        observed.bits[idx(r, 4, 4)] = 1;
+        assert!(valid_observed_cast(&ink, &observed));
+        let mut dot = standard.clone();
+        dot.bits[idx(r, 2, 3)] = 1;
+        assert!(!valid_observed_cast(&ink, &dot));
+        let mut lone = standard.clone();
+        lone.bits[idx(r, 3, 3)] = 0;
+        lone.bits[idx(r, 3, 4)] = 1;
+        assert!(!valid_observed_cast(&ink, &lone));
+        let mut unrelated = standard.clone();
+        unrelated.bits[idx(r, 3, 3)] = 0;
+        unrelated.bits[idx(r, 7, 3)] = 0;
+        unrelated.bits[idx(r, 3, 4)] = 1;
+        unrelated.bits[idx(r, 7, 4)] = 1;
+        assert!(!valid_observed_cast(&ink, &unrelated));
+        let mut subset = standard.clone();
+        subset.bits[idx(r, 3, 3)] = 0;
+        assert!(valid_observed_cast(&ink, &subset));
     }
     #[test]
     fn duplicate_source_indices_are_not_interchangeable() {
