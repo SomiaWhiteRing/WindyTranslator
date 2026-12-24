@@ -50,6 +50,7 @@ jobs:
             /.gitignore
             /core/
             /modules/PictureFonts/
+            /modules/PictureScan/picture_scan.dll
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11.6'
@@ -92,8 +93,10 @@ jobs:
         run: |
           $root = (Resolve-Path original-reader).Path
           $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
-          python scripts/test_legacy_picture_style_oracle.py --legacy-root $root --output (Join-Path $out 'styles.json')
-          if ($LASTEXITCODE -ne 0) { throw 'Original Python style oracle failed.' }
+          $dll = Join-Path $root "modules/PictureScan/picture_scan.dll"
+          if ((git -C $root hash-object $dll) -ne "e0db4a5b142e8df836fbc054d70543439e3689b8") { throw "Actual original Windows style DLL identity differs." }
+          python scripts/test_legacy_picture_style_oracle.py --legacy-root $root --native-library $dll --output (Join-Path $out 'styles.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Original native and Python style oracles differ.' }
           python scripts/test_legacy_picture_region_oracle.py --legacy-root $root --output (Join-Path $out 'regions.json') --font-mode all
           if ($LASTEXITCODE -ne 0) { throw 'Original region oracle failed.' }
           $env:WINDY_LEGACY_REGION_ORACLE = Join-Path $out 'regions.json'
