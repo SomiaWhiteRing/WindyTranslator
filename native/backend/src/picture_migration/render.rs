@@ -46,6 +46,59 @@ pub(crate) struct InlineArt {
     pub pixels: Vec<([usize; 2], PixelColor)>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct GlyphRecord {
+    ch: char,
+    left: usize,
+    top: i32,
+    height: u8,
+    columns: Vec<u16>,
+    origin: i32,
+    advance: i16,
+    face: u8,
+    kind: VariantKind,
+    bold: bool,
+}
+impl GlyphRecord {
+    fn new(letter: &Letter) -> Result<Self> {
+        let v = letter.variant.as_ref().context("无证字符")?;
+        Ok(Self {
+            ch: v.ch,
+            left: letter.hit.left,
+            top: letter.hit.top,
+            height: letter.hit.shape.height,
+            columns: letter.hit.shape.columns.clone(),
+            origin: letter.origin(),
+            advance: v.advance,
+            face: v.face,
+            kind: v.kind,
+            bold: v.bold,
+        })
+    }
+    fn dots(&self) -> Result<Vec<(usize, usize, i32, i32)>> {
+        ensure!(
+            (1..=16).contains(&self.height) && self.columns.len() <= 64,
+            "原字格尺寸无效"
+        );
+        let mut dots = vec![];
+        for (dx, &bits) in self.columns.iter().enumerate() {
+            ensure!(
+                self.height == 16 || (bits >> self.height) == 0,
+                "字格含越高墨迹"
+            );
+            for dy in 0..self.height {
+                if bits & (1 << dy) == 0 {
+                    continue;
+                }
+                let x = self.left.checked_add(dx).context("原字格横坐标")?;
+                let y = self.top + i32::from(dy);
+                ensure!(y >= 0, "原字格墨越界");
+                dots.push((x, y as usize, x as i32 - self.origin, y))
+            }
+        }
+        Ok(dots)
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct LineRecord {
     pub rect: Rect,
     pub baseline: i32,
@@ -58,8 +111,11 @@ pub(crate) struct LineRecord {
     pub capacity: Option<PaperProof>,
     pub layers: Vec<LayerProof>,
     pub advances: Vec<i16>,
+    pub glyphs: Vec<GlyphRecord>,
     pub styles: Vec<StyleRun>,
     pub bold: bool,
+    #[serde(default)]
+    pub initial_imprint: Option<Rect>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ContinuationRow {
@@ -329,6 +385,19 @@ fn style_for_glyph(
     style_evidence(&samples, p.line.size, tables)
 }
 
+fn source_advances(glyphs: &[GlyphRecord]) -> Result<Vec<i16>> {
+    let mut steps = vec![];
+    for (i, g) in glyphs.iter().enumerate() {
+        let right = g.left.checked_add(g.columns.len()).context("源字格右界")? as i32;
+        let next = glyphs
+            .get(i + 1)
+            .map_or(g.origin + i32::from(g.advance), |n| n.origin.max(right));
+        let step = next - g.origin;
+        ensure!(step >= 0 && step <= 128, "实际原字距无法确定");
+        steps.push(i16::try_from(step)?)
+    }
+    Ok(steps)
+}
 fn semantic_style_text(lines: &[LineRecord], styles: &[InkStyle]) -> String {
     let mut active = 0;
     let mut art = 0;
@@ -457,6 +526,13 @@ pub(crate) fn certify_with_peers(
                 ensure!(occupied.insert(pt), "原文图层相互覆盖");
             }
         }
+        let glyph_records = line
+            .line
+            .letters
+            .iter()
+            .map(GlyphRecord::new)
+            .collect::<Result<Vec<_>>>()?;
+        advances = source_advances(&glyph_records)?;
         lines.push(LineRecord {
             rect: line.rect,
             baseline: line.line.top,
@@ -468,7 +544,18 @@ pub(crate) fn certify_with_peers(
             capacity: paper::capacity_proof(image, line, tables, &source.fingerprint, &p.protected),
             layers: line.layers.clone(),
             advances,
+            glyphs: glyph_records,
             styles: runs,
+            initial_imprint: line
+                .line
+                .letters
+                .first()
+                .filter(|l| {
+                    l.variant
+                        .as_ref()
+                        .is_some_and(|v| v.kind == VariantKind::InitialImprint)
+                })
+                .map(|g| g.hit.rect()),
             bold: line
                 .line
                 .letters
@@ -637,6 +724,27 @@ fn validate_line_record(
             "源图层不能逐点重构"
         );
     }
+    if let Some(first) = l.initial_imprint {
+        ensure!(
+            l.baseline == 0
+                && l.rect.contains_rect(first)
+                && first.top == 0
+                && first.height() == l.size as usize,
+            "首字投影印记范围无效"
+        );
+        let cast = l
+            .layers
+            .iter()
+            .find(|x| x.kind == LayerKind::Shadow)
+            .context("首字投影印记缺源影层")?;
+        for (x, y) in coords(l.rect).filter(|&(x, y)| !first.contains(x, y)) {
+            let regular = x > 0 && y > 0 && l.ink.get(x - 1, y - 1) && !l.ink.get(x, y);
+            ensure!(
+                cast.mask.get(x, y) == regular,
+                "首字范围外的源投影与字形不符"
+            );
+        }
+    }
     // Recompute independent paper inference, including hidden pixels. Source
     // reconstruction by itself could not detect tampering beneath the old ink.
     if l.paper.kind == PaperKind::SharedWitness {
@@ -748,6 +856,71 @@ pub(crate) fn override_source_label(record: &mut FieldRecord, text: &str) -> Res
     record.text = text.to_owned();
     Ok(())
 }
+fn verify_original_glyphs(line: &LineRecord, styles: &[InkStyle]) -> Result<()> {
+    ensure!(
+        line.glyphs.len() == line.advances.len()
+            && line.glyphs.iter().map(|g| g.ch).eq(line.text.chars()),
+        "源字格与已测原文不同"
+    );
+    ensure!(
+        line.advances == source_advances(&line.glyphs)?,
+        "实际源字距记录不符"
+    );
+    let primary = layer_colors(
+        line.layers
+            .iter()
+            .find(|l| l.kind == LayerKind::Primary)
+            .context("缺原字主墨")?,
+    );
+    let art = line
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::InlineArt)
+        .map(layer_colors)
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut style_runs = vec![None; line.glyphs.len()];
+    for run in &line.styles {
+        ensure!(
+            run.start < run.end && run.end <= style_runs.len() && run.style < styles.len(),
+            "无效色段"
+        );
+        for i in run.start..run.end {
+            ensure!(style_runs[i].replace(run.style).is_none(), "色段相互重叠")
+        }
+    }
+    for (i, g) in line.glyphs.iter().enumerate() {
+        ensure!(g.advance >= 0, "原字距记录不符");
+        if i == 0 {
+            ensure!(line.origin == g.origin, "原首字横坐标不同")
+        }
+        let dots = g.dots()?;
+        for (x, y, dx, yy) in dots {
+            ensure!(
+                line.rect.contains(x, y) && line.ink.get(x, y),
+                "原字格与主墨或图案层发生冲突"
+            );
+            seen.insert((x, y));
+            if g.ch == '￼' {
+                ensure!(art.contains_key(&(x, y)), "图案源码与实图不符");
+                continue;
+            }
+            let si = style_runs[i].context("可见字格没有实测色段")?;
+            let color = style_color(
+                &styles[si],
+                dx.rem_euclid(16),
+                (yy - line.baseline).clamp(0, i32::from(line.size) - 1),
+            )?;
+            let actual = primary.get(&(x, y)).context("字格缺实际原墨")?;
+            ensure!(
+                color.rgba == actual.rgba && (color.index.is_none() || color.index == actual.index),
+                "色段与原始字形的实际笔画像素不一致"
+            );
+        }
+    }
+    ensure!(seen.len() == line.ink.count(), "原主墨/图案出现未归属像素");
+    Ok(())
+}
 fn verify_record_with_peers(
     image: &ScanImage,
     r: &FieldRecord,
@@ -774,6 +947,7 @@ fn verify_record_with_peers(
     for line in &r.lines {
         ensure!(r.rect.contains_rect(line.rect), "行超出字段");
         validate_line_record(image, line, tables, &r.source, resolver)?;
+        verify_original_glyphs(line, &r.styles)?;
         for run in &line.styles {
             ensure!(
                 run.start < run.end
@@ -805,6 +979,26 @@ fn verify_record_with_peers(
             "图案证明无效"
         );
         let line = &r.lines[art.row];
+        let art_glyph = r
+            .lines
+            .iter()
+            .flat_map(|l| &l.glyphs)
+            .filter(|g| g.ch == '￼')
+            .nth(i)
+            .context("图案原字格缺失")?;
+        ensure!(
+            art_glyph.left == art.source_x
+                && art_glyph.top == art.source_y
+                && art.width == art_glyph.advance as usize
+                && art.height == art_glyph.height as usize
+                && art.offset
+                    == [
+                        art_glyph.left as i32 - art_glyph.origin,
+                        art_glyph.top - line.baseline
+                    ]
+                && line.glyphs.iter().any(|g| g == art_glyph),
+            "图案格距、源位或偏移不符"
+        );
         let source_art = line
             .layers
             .iter()
@@ -1352,7 +1546,30 @@ pub(crate) fn paint_with_options(
                 Alignment::Right => chosen.right as i32 - h,
             };
             let mut row_ink = HashMap::new();
-            for u in units {
+            let source_sequence = units.len() == line.glyphs.len()
+                && units.iter().zip(&line.glyphs).all(|(u, g)| {
+                    u.ch == g.ch || ((0xe000..=0xe0ff).contains(&(u.ch as u32)) && g.ch == '￼')
+                });
+            let tracking = line
+                .glyphs
+                .windows(2)
+                .enumerate()
+                .map(|(i, g)| line.advances[i] - g[0].advance)
+                .collect::<Vec<_>>();
+            let tracking = if tracking.len() >= 2
+                && (1..=2).contains(&tracking[0])
+                && tracking.iter().all(|&v| v == tracking[0])
+            {
+                i32::from(tracking[0])
+            } else {
+                0
+            };
+            for (unit_index, u) in units.into_iter().enumerate() {
+                let step = if source_sequence {
+                    i32::from(line.advances[unit_index])
+                } else {
+                    u.glyph.advance + tracking
+                };
                 if (0xe000..=0xe0ff).contains(&(u.ch as u32)) {
                     let art = &r.inline_art[(u.ch as u32 - 0xe000) as usize];
                     for (p, c) in &art.pixels {
@@ -1367,7 +1584,7 @@ pub(crate) fn paint_with_options(
                             "译文图案超出独立底图或重叠"
                         );
                     }
-                    pen += u.glyph.advance;
+                    pen += step;
                     continue;
                 }
                 for &(dx, dy) in &u.glyph.dots {
@@ -1385,7 +1602,7 @@ pub(crate) fn paint_with_options(
                         }
                     }
                 }
-                pen += u.glyph.advance;
+                pen += step;
             }
             let mut base_mask = line
                 .layers
@@ -1399,14 +1616,18 @@ pub(crate) fn paint_with_options(
                 .iter()
                 .filter(|x| matches!(x.kind, LayerKind::Shadow | LayerKind::Outline))
             {
-                let offsets = shape_cast(layer, &base_mask).or_else(|_| {
-                    let art = line
-                        .layers
-                        .iter()
-                        .find(|l| l.kind == LayerKind::InlineArt)
-                        .map(|l| &l.mask);
-                    shape_cast_excluding(layer, &base_mask, art)
-                })?;
+                let offsets = if layer.kind == LayerKind::Shadow && line.initial_imprint.is_some() {
+                    vec![(1, 1)]
+                } else {
+                    shape_cast(layer, &base_mask).or_else(|_| {
+                        let art = line
+                            .layers
+                            .iter()
+                            .find(|l| l.kind == LayerKind::InlineArt)
+                            .map(|l| &l.mask);
+                        shape_cast_excluding(layer, &base_mask, art)
+                    })?
+                };
                 let color = *layer.colors.first().context("空影层")?;
                 ensure!(
                     layer.colors.iter().all(|&p| p == color),
@@ -1751,7 +1972,11 @@ pub(crate) fn paint_banner(
     }
     let mut shadows = HashMap::new();
     if let Some(cast) = cast {
-        let offsets = shape_cast(cast, &line.ink)?;
+        let offsets = if line.initial_imprint.is_some() {
+            vec![(1, 1)]
+        } else {
+            shape_cast(cast, &line.ink)?
+        };
         let color = *cast.colors.first().context("空横幅投影")?;
         ensure!(
             cast.colors.iter().all(|&v| v == color),

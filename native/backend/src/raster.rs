@@ -147,6 +147,13 @@ impl Raster {
         }
         let view = source.view(record.frame.rect, record.transform.scale == 2)?;
         ensure!(view.transform == record.transform, "原始分帧/缩放证据失效");
+        if record.lines.iter().any(|l| l.initial_imprint.is_some()) {
+            let catalog = glyphs.recognition_catalog()?;
+            crate::picture_migration::pipeline::validate_initial_imprints(
+                &view, &record, &catalog,
+            )?;
+        }
+
         let placement = if place.is_object() && place.get("bounds").is_some() {
             let after = rect(region, place);
             if after == frame_rect.xyxy().map(|v| v as i32) {

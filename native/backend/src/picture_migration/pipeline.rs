@@ -707,3 +707,33 @@ pub(crate) fn manual_rows(
     ensure!(!rows.is_empty(), "手选位置没有完整、独立可证的文字字段");
     Ok(rows)
 }
+
+/// For the special clipped-first source imprint, verify the persisted source
+/// mask against the exact actual glyph/retained-shadow reading again.
+pub(crate) fn validate_initial_imprints(
+    view: &ScanImage,
+    record: &render::FieldRecord,
+    catalog: &GlyphCatalog,
+) -> Result<()> {
+    if !record.lines.iter().any(|l| l.initial_imprint.is_some()) {
+        return Ok(());
+    }
+    let hits = locator::locate(view, catalog)?;
+    let rows = joining::join(view, &hits, catalog)?;
+    for line in record.lines.iter().filter(|l| l.initial_imprint.is_some()) {
+        let first = line.initial_imprint.unwrap();
+        let expected = line
+            .layers
+            .iter()
+            .find(|l| l.kind == LayerKind::Shadow)
+            .context("首字缺投影")?;
+        ensure!(
+            rows.iter()
+                .any(|r| r.confirmed_text().as_deref() == Some(&line.text)
+                    && r.letters.first().is_some_and(|l| l.hit.rect() == first)
+                    && joining::initial_cast(view, r, line.rect).as_ref() == Some(&expected.mask)),
+            "首字原投影印记无法再次确证"
+        );
+    }
+    Ok(())
+}

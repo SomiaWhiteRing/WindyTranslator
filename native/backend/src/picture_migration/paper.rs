@@ -862,10 +862,23 @@ fn with_layers(
         paint = combine(&paint, &m)?;
         Ok(true)
     };
+    let initial = line.letters.first().is_some_and(|l| {
+        l.variant
+            .as_ref()
+            .is_some_and(|v| v.kind == VariantKind::InitialImprint)
+    });
+    if initial && shape != 1 {
+        return Ok(vec![]);
+    }
     match shape {
         0 => {}
         1 => {
-            if !add(LayerKind::Shadow, cast_mask(&primary, 1, 1)?)? {
+            let cast = if initial {
+                super::joining::initial_cast(image, line, r).context("切边首字投影印记未证")?
+            } else {
+                cast_mask(&primary, 1, 1)?
+            };
+            if !add(LayerKind::Shadow, cast)? {
                 return Ok(vec![]);
             }
         }

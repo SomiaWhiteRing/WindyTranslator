@@ -272,7 +272,7 @@ pub struct SystemTables {
     pub styles: Vec<StyleSlot>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum VariantKind {
     Exact,
     Compressed,
