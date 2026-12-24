@@ -1226,11 +1226,358 @@ fn gap_marks(im: &ScanImage, mut line: Line, catalog: &super::glyph::GlyphCatalo
     }
     line
 }
+/// Very weak complete source cells cannot seed localization. The real
+/// loaded advance-cell inventory can nevertheless certify one after a
+/// witnessed baseline, including a *row-varying* foreground. This is
+/// narrower than sampling a colour seen anywhere on the previous glyph.
+fn profiled_periods(
+    im: &ScanImage,
+    mut line: Line,
+    catalog: &super::glyph::GlyphCatalog,
+) -> (Line, Vec<Rect>) {
+    let mut blocked = Vec::new();
+    if line.size != 12
+        || line.strip
+        || line.top < 0
+        || line.top + 12 > im.height as i32
+        || !line
+            .letters
+            .iter()
+            .any(|g| g.hit.shape.anchor && !g.unresolved)
+    {
+        return (line, blocked);
+    }
+    let y = line.top as usize;
+    let real = line
+        .letters
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.hit.shape.area > 0)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    for (k, &i) in real.iter().enumerate().rev() {
+        let a = &line.letters[i];
+        let Some(v) = a.variant.as_ref() else {
+            continue;
+        };
+        let j = real.get(k + 1).copied();
+        let next = j.map(|j| &line.letters[j]);
+        if a.dy != 0
+            || a.hit.top != line.top
+            || a.hit.shape.clipped
+            || !v.ch.is_ascii_digit() && v.ch != '%' && !(next.is_some() && v.ch.is_alphanumeric())
+        {
+            continue;
+        }
+        let Some(x) = usize::try_from(a.end())
+            .ok()
+            .filter(|&x| x >= a.hit.right && x < im.width)
+        else {
+            continue;
+        };
+        let gap = next.and_then(|b| usize::try_from(b.origin() - a.end()).ok());
+        if next.is_some() && gap.is_none_or(|w| w == 0 || w > 4) {
+            continue;
+        }
+        if line.letters[i + 1..j.unwrap_or(line.letters.len())]
+            .iter()
+            .any(|g| g.hit.shape.area > 0)
+        {
+            continue;
+        }
+        let faces = a
+            .hit
+            .shape
+            .variants
+            .iter()
+            .filter(|q| {
+                q.ch == v.ch
+                    && q.bearing == v.bearing
+                    && q.advance == v.advance
+                    && !q.bold
+                    && q.kind == VariantKind::Exact
+            })
+            .map(|q| q.face)
+            .collect::<BTreeSet<_>>();
+        if faces.is_empty() {
+            continue;
+        }
+        let profiles = || {
+            catalog
+                .cells
+                .iter()
+                .filter(|g| {
+                    g.ch == '.'
+                        && g.height == 12
+                        && faces.contains(&g.face)
+                        && !g.columns.is_empty()
+                        && g.columns.len() <= 4
+                })
+                .filter(|g| {
+                    let area = g.columns.iter().map(|c| c.count_ones()).sum::<u32>();
+                    area > 0 && area <= 4
+                })
+                .collect::<Vec<_>>()
+        };
+        let Some(right_witness) = next.or_else(|| k.checked_sub(1).map(|k| &line.letters[real[k]]))
+        else {
+            continue;
+        };
+        if right_witness.dy != 0
+            || right_witness.hit.top != line.top
+            || right_witness.hit.shape.clipped
+        {
+            continue;
+        }
+        let limit = line.column_end.unwrap_or(im.width).min(im.width);
+        let end = next.map_or_else(|| (x + 6).min(limit), |b| b.origin().max(0) as usize);
+        if end <= x || end > limit || next.is_some_and(|b| end > b.hit.left) {
+            continue;
+        }
+        let slot = Rect::new(x, y, end, y + 12);
+        let ink = |u: usize, w: usize| line.letters.iter().any(|g| glyph_ink_at(&g.hit, u, w));
+        let known_cast = |u: usize, w: usize| u > 0 && w > 0 && ink(u - 1, w - 1) && !ink(u, w);
+        let bounds = |g: &Letter| {
+            let l = g.origin().max(0) as usize;
+            let r = g.end().max(g.hit.right as i32).max(0) as usize;
+            l.min(im.width)..r.min(im.width)
+        };
+        let previous_colors = (y..y + 12)
+            .flat_map(|yy| {
+                bounds(a)
+                    .filter(move |&u| glyph_ink_at(&a.hit, u, yy))
+                    .map(move |u| index_or_rgba(im, u, yy))
+            })
+            .collect::<BTreeSet<_>>();
+        // The unknown mark may cast exactly into the next cell's first
+        // physical column. Do not use that single *possible* effect pixel
+        // as a paper witness before the full catalog cell is verified.
+        let potential_cast = |u: usize, yy: usize| {
+            next.is_some()
+                && u == end
+                && yy > y
+                && previous_colors.contains(&index_or_rgba(im, u - 1, yy - 1))
+        };
+        let colors = |g: &Letter, yy: usize, primary: bool| {
+            bounds(g)
+                .filter(|&u| {
+                    if primary {
+                        glyph_ink_at(&g.hit, u, yy)
+                    } else {
+                        !ink(u, yy) && !known_cast(u, yy) && !potential_cast(u, yy)
+                    }
+                })
+                .map(|u| index_or_rgba(im, u, yy))
+                .collect::<BTreeSet<_>>()
+        };
+        let plausible = (x..end).any(|u| {
+            (y..y + 12)
+                .any(|yy| !known_cast(u, yy) && previous_colors.contains(&index_or_rgba(im, u, yy)))
+        });
+        let mut paper = Vec::new();
+        let mut shared = Vec::new();
+        let mut acceptable = true;
+        for dy in 0..12 {
+            let left = colors(a, y + dy, false);
+            let right = colors(right_witness, y + dy, false);
+            if left.len() > 1 || right.len() > 1 || left.is_empty() && right.is_empty() {
+                acceptable = false;
+                break;
+            }
+            let c = left.first().or_else(|| right.first()).copied().unwrap();
+            if !left.is_empty() && !right.is_empty() {
+                if left != right {
+                    acceptable = false;
+                    break;
+                }
+                shared.push(c);
+            }
+            paper.push(c);
+        }
+        // A single missing exposed bearing is okay only on a genuinely
+        // constant surface independently shown by both neighbours across
+        // the other rows, not an extrapolation of a row gradient.
+        if shared.len() != 12 && (shared.len() < 6 || paper.iter().any(|c| *c != shared[0])) {
+            acceptable = false
+        }
+        let mut strokes = Vec::new();
+        if acceptable {
+            for g in [a, right_witness] {
+                let s = (0..12)
+                    .flat_map(|dy| {
+                        bounds(g)
+                            .filter(move |&u| known_cast(u, y + dy))
+                            .map(move |u| (u, dy))
+                    })
+                    .filter_map(|(u, dy)| {
+                        let c = index_or_rgba(im, u, y + dy);
+                        (c != paper[dy]).then_some(c)
+                    })
+                    .collect::<BTreeSet<_>>();
+                strokes.push(s);
+            }
+            if strokes[0] != strokes[1] || strokes[0].len() > 1 {
+                acceptable = false
+            }
+        }
+        if !acceptable {
+            if plausible && !profiles().is_empty() {
+                blocked.push(slot);
+                line.unread.push(slot)
+            }
+            continue;
+        }
+        let shade = strokes[0].first().copied();
+        let residual = (x..end).any(|u| {
+            (0..12).any(|dy| {
+                let expected = if known_cast(u, y + dy) {
+                    shade.unwrap_or(paper[dy])
+                } else {
+                    paper[dy]
+                };
+                index_or_rgba(im, u, y + dy) != expected
+            })
+        });
+        if !residual {
+            continue;
+        }
+        // Blank metric gaps do not scan the full advance inventory. Only
+        // a real residual source point invokes the weak-cell lookup.
+        let profiles = profiles();
+        if profiles.is_empty() {
+            continue;
+        }
+        let fits = |cell: &super::glyph::GlyphCell| {
+            if next.is_some() && gap != Some(cell.columns.len()) || x + cell.columns.len() > end {
+                return false;
+            }
+            let at = |u: usize, dy: usize| {
+                u >= x && u - x < cell.columns.len() && cell.columns[u - x] & (1 << dy) != 0
+            };
+            for dy in 0..12 {
+                let lit = cell.columns.iter().any(|c| c & (1 << dy) != 0);
+                let pen = if lit {
+                    let ca = colors(a, y + dy, true);
+                    let cb = colors(right_witness, y + dy, true);
+                    if ca.len() != 1 || ca != cb || ca.contains(&paper[dy]) {
+                        return false;
+                    }
+                    ca.first().copied()
+                } else {
+                    None
+                };
+                for u in x..end {
+                    let expected = if at(u, dy) {
+                        pen.unwrap()
+                    } else if known_cast(u, y + dy) || u > 0 && dy > 0 && at(u - 1, dy - 1) {
+                        shade.unwrap_or(paper[dy])
+                    } else {
+                        paper[dy]
+                    };
+                    if index_or_rgba(im, u, y + dy) != expected {
+                        return false;
+                    }
+                }
+            }
+            if next.is_some() && end == x + cell.columns.len() && end < im.width {
+                let last = *cell.columns.last().unwrap();
+                for dy in 0..11 {
+                    if last & (1 << dy) != 0 && !ink(end, y + dy + 1) {
+                        if index_or_rgba(im, end, y + dy + 1) != shade.unwrap_or(paper[dy + 1]) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
+        let matching = profiles
+            .iter()
+            .copied()
+            .filter(|g| fits(g))
+            .collect::<Vec<_>>();
+        let first = matching.first().copied();
+        if let Some(first) = first.filter(|g| matching.iter().all(|q| q.columns == g.columns)) {
+            let cols = &first.columns;
+            let lo = cols.iter().position(|&c| c != 0).unwrap();
+            let hi = cols.iter().rposition(|&c| c != 0).unwrap() + 1;
+            // Equal raw codepoints of several providers are equivalent;
+            // different actual codepoints with the very same complete
+            // advance mask are not decided by a nearby number.
+            let variants = catalog
+                .cells
+                .iter()
+                .filter(|g| g.height == 12 && faces.contains(&g.face) && g.columns == *cols)
+                .map(|g| GlyphVariant {
+                    face: g.face,
+                    ch: g.ch,
+                    bearing: lo as i16,
+                    advance: cols.len() as i16,
+                    bold: false,
+                    cropped_bottom: vec![],
+                    missing_column: 0,
+                    kind: VariantKind::Exact,
+                })
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let Some(chosen) = variants
+                .iter()
+                .find(|v| v.face == first.face && v.ch == '.')
+                .cloned()
+            else {
+                continue;
+            };
+            let unresolved = a.unresolved
+                || right_witness.unresolved
+                || variants.iter().any(|v| v.ch != chosen.ch);
+            let g = Letter {
+                hit: GlyphHit {
+                    top: line.top,
+                    baseline: line.top,
+                    line_size: 12,
+                    left: x + lo,
+                    right: x + hi,
+                    shape: Arc::new(GlyphShape {
+                        height: 12,
+                        columns: cols[lo..hi].to_vec(),
+                        variants,
+                        area: cols.iter().map(|c| c.count_ones() as usize).sum(),
+                        anchor: false,
+                        clipped: false,
+                    }),
+                    planes: vec![],
+                },
+                variant: Some(chosen),
+                dy: 0,
+                unresolved,
+            };
+            if line
+                .unread
+                .iter()
+                .any(|r| r.intersect(slot).is_some() && !slot.contains_rect(*r))
+            {
+                blocked.push(slot);
+                line.unread.push(slot);
+                continue;
+            }
+            line.letters
+                .splice(i + 1..j.unwrap_or(line.letters.len()), [g]);
+            line.unread.retain(|r| !slot.contains_rect(*r));
+        } else {
+            blocked.push(slot);
+            line.unread.push(slot);
+        }
+    }
+    (line, blocked)
+}
+
 /// Legacy 12-pixel proportional type can put a terminal dot one row below
 /// its ordinary baseline; a 2×2 raised centre dot occupies a six-pixel
 /// advance. Neither can seed localization. Bind tiny imprints to complete
 /// adjacent original cells, and retain wrong-position near-misses as unread.
-fn metric_marks(im: &ScanImage, mut line: Line) -> Line {
+fn metric_marks(im: &ScanImage, line: Line, catalog: &super::glyph::GlyphCatalog) -> Line {
+    let (mut line, blocked) = profiled_periods(im, line, catalog);
     let size = line.size;
     if size != 12
         || line.strip
@@ -1270,6 +1617,9 @@ fn metric_marks(im: &ScanImage, mut line: Line) -> Line {
         else {
             continue;
         };
+        if blocked.iter().any(|r| r.left <= x && x < r.right) {
+            continue;
+        }
         let j = known.get(k + 1).copied();
         let next = j.map(|j| &line.letters[j]);
         if next.is_some_and(|b| {
@@ -3191,7 +3541,7 @@ pub(crate) fn join(
     }
     let joined = aligned_runs(im, stepped(lines))
         .into_iter()
-        .map(|l| metric_marks(im, gap_marks(im, l, catalog)))
+        .map(|l| metric_marks(im, gap_marks(im, l, catalog), catalog))
         .collect();
     let mut lines: Vec<_> = control_slots(
         im,
@@ -3804,6 +4154,342 @@ mod initial_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+    #[test]
+    fn a_complete_proportional_period_uses_both_original_same_row_pens() {
+        use super::super::{fields, paper};
+        let mut base = "森高道雨雪123"
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                let w = if ch.is_ascii_digit() { 6 } else { 12 };
+                let mut columns = vec![0u16; w];
+                let mut state = (i as u32 + 20).wrapping_mul(0x9e3779b9);
+                for y in 1..10 {
+                    for x in 1..w - 1 {
+                        state ^= state << 13;
+                        state ^= state >> 17;
+                        state ^= state << 5;
+                        if state % 5 < 2 {
+                            columns[x] |= 1 << y;
+                        }
+                    }
+                }
+                columns[1] |= (1 << 1) | (1 << 9);
+                columns[w - 2] |= 1 << 9;
+                GlyphCell {
+                    face: 3,
+                    ch,
+                    height: 12,
+                    columns,
+                }
+            })
+            .collect::<Vec<_>>();
+        base.push(GlyphCell {
+            face: 3,
+            ch: '.',
+            height: 12,
+            columns: vec![0, 1 << 9],
+        });
+        base.push(GlyphCell {
+            face: 3,
+            ch: '・',
+            height: 12,
+            columns: vec![0, 3 << 5, 3 << 5, 0, 0, 0],
+        });
+        for (mode, word, confirmed) in [
+            (0, "森高1.2道", Some("森高1.2道")),
+            (0, "雨雪3.", Some("雨雪3.")),
+            (0, "森高・道", Some("森高・道")),
+            (1, "森高1.2道", Some("森高1.2道")),
+            (2, "森高1.2道", None),
+            (3, "森高1.2道", None),
+            (4, "森高1.2道", None),
+            (5, "森高1.2道", Some("森高12道")),
+            (6, "森高1.2道", None),
+            (7, "森高1.2道", None),
+        ] {
+            let mut cells = base.clone();
+            if mode == 6 {
+                cells.push(GlyphCell {
+                    face: 3,
+                    ch: 'x',
+                    height: 12,
+                    columns: vec![0, 1 << 9],
+                });
+            }
+            let cat = GlyphCatalog::from_cells(cells.clone(), vec![]);
+            let (w, h) = (100usize, 25usize);
+            let mut x = 9;
+            let top = 4;
+            let mut body = vec![0u8; w * h];
+            let mut marks = vec![];
+            for ch in word.chars() {
+                let g = cells.iter().find(|g| g.ch == ch).unwrap();
+                for (dx, &c) in g.columns.iter().enumerate() {
+                    for dy in 0..12 {
+                        if c & (1u16 << dy) == 0 || ch == '.' && mode == 5 {
+                            continue;
+                        }
+                        let actual_y = if ch == '.' && mode == 3 { dy - 1 } else { dy };
+                        let color = if mode == 1 {
+                            2
+                        } else if ch == '.' && mode == 2 {
+                            6
+                        } else if ch == '2' && mode == 7 {
+                            14 + dy as u8
+                        } else {
+                            2 + dy as u8
+                        };
+                        body[(top + actual_y) * w + x + dx] = color;
+                        if ch == '.' {
+                            marks.push((x + dx, top + actual_y, color))
+                        }
+                    }
+                }
+                if ch == '.' && mode == 4 {
+                    body[(top + 4) * w + x] = 6
+                }
+                x += g.columns.len();
+            }
+            let mut pal = vec![[65, 12, 8, 255], [0, 0, 0, 255]];
+            pal.extend((0..12).map(|i| [248 - 3 * i, 248 - 3 * i, 248 - 3 * i, 255]));
+            pal.extend((0..12).map(|i| [170, 205 - 5 * i, 240 - 4 * i, 255]));
+            let ix = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    if body[y * w + x] != 0 {
+                        body[y * w + x]
+                    } else if x > 0 && y > 0 && body[(y - 1) * w + x - 1] != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<_>>();
+            let im = ScanImage::new(
+                w,
+                h,
+                ix.iter().map(|&i| pal[i as usize]).collect(),
+                Some(ix),
+                pal,
+                true,
+                FrameTransform {
+                    origin_x: 0,
+                    origin_y: 0,
+                    scale: 1,
+                },
+            )
+            .unwrap();
+            let hits = locator::locate(&im, &cat).unwrap();
+            let lines = join(&im, &hits, &cat).unwrap();
+            assert!(
+                hits.iter().all(|g| g.shape.area > 1),
+                "one original dot must never seed a line"
+            );
+            let proved = lines
+                .iter()
+                .map(|l| {
+                    paper::prove_line(&im, l, &SystemTables::default(), "gradient metric fixture")
+                })
+                .collect();
+            let fs = fields::fields(&im, proved, &[]).unwrap();
+            if let Some(text) = confirmed {
+                let p = fs
+                    .iter()
+                    .find(|p| p.status == FieldStatus::Confirmed && p.text == text)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{mode} {word}: {:?}",
+                            fs.iter()
+                                .map(|p| (&p.text, p.status, &p.issues))
+                                .collect::<Vec<_>>()
+                        )
+                    });
+                for &(x, y, color) in &marks {
+                    let l = &p.lines[0];
+                    assert!(l.ink.get(x, y));
+                    let glyph = l
+                        .line
+                        .letters
+                        .iter()
+                        .find(|g| g.hit.shape.area == 1 && g.hit.rect().contains(x, y))
+                        .unwrap();
+                    assert_eq!(glyph.ch(), Some('.'));
+                    assert_eq!(glyph.variant.as_ref().unwrap().advance, 2);
+                    assert_eq!(im.pixel(x, y).unwrap().index, Some(color));
+                }
+            } else {
+                assert!(
+                    !fs.iter().any(|p| p.status == FieldStatus::Confirmed),
+                    "{mode} wrongly formal: {:?}",
+                    fs.iter()
+                        .map(|p| (&p.text, p.status, &p.issues))
+                        .collect::<Vec<_>>()
+                );
+                if mode == 6 {
+                    assert!(lines
+                        .iter()
+                        .flat_map(|l| &l.letters)
+                        .any(|g| g.hit.shape.area == 1
+                            && g.unresolved
+                            && g.hit.shape.variants.iter().any(|v| v.ch == 'x')));
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn real_ms_pgothic_twelve_pixel_gradient_period_obeys_loaded_raw_cell() {
+        use super::super::{fields, paper};
+        let path = std::env::var_os("WINDY_TEST_MODULES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../modules")
+            });
+        let cat = GlyphCatalog::build(&path).unwrap();
+        let pick = |ch| {
+            cat.cells
+                .iter()
+                .find(|g| g.face == 3 && g.height == 12 && g.ch == ch)
+                .unwrap()
+        };
+        let dot = pick('.');
+        assert_eq!(
+            dot.columns,
+            vec![0, 1 << 9],
+            "actual provider is the real installed proportional cell"
+        );
+        let digits = ['2', '3', '4', '5', '1', '0']
+            .into_iter()
+            .filter(|&c| {
+                let g = pick(c);
+                g.columns.len() == 6 && g.columns.iter().any(|v| v & (1 << 9) != 0)
+            })
+            .take(2)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            digits.len(),
+            2,
+            "two measured real digits must supply same-y primary evidence"
+        );
+        let word = format!("森高{}.{}道", digits[0], digits[1]);
+        let (w, h) = (104usize, 24usize);
+        let top = 4;
+        for mode in 0..4 {
+            let mut x = 9;
+            let mut mark = None;
+            let mut body = vec![0u8; w * h];
+            for ch in word.chars() {
+                let g = pick(ch);
+                for (dx, &bits) in g.columns.iter().enumerate() {
+                    for dy in 0..12 {
+                        if bits & (1 << dy) == 0 {
+                            continue;
+                        }
+                        let yy = if ch == '.' && mode == 1 { dy - 1 } else { dy };
+                        let tone = if ch == '.' && mode == 2 {
+                            6
+                        } else {
+                            2 + dy as u8
+                        };
+                        body[(top + yy) * w + x + dx] = tone;
+                        if ch == '.' {
+                            mark = Some((x + dx, top + yy, tone))
+                        }
+                    }
+                }
+                if ch == '.' && mode == 3 {
+                    body[(top + 4) * w + x] = 6
+                }
+                x += g.columns.len();
+            }
+            let pal = std::iter::once([65, 12, 8, 255])
+                .chain(std::iter::once([0, 0, 0, 255]))
+                .chain((0..12).map(|i| [248 - 3 * i, 248 - 3 * i, 248 - 3 * i, 255]))
+                .collect::<Vec<_>>();
+            let ix = (0..h)
+                .flat_map(|y| (0..w).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    if body[y * w + x] != 0 {
+                        body[y * w + x]
+                    } else if x > 0 && y > 0 && body[(y - 1) * w + x - 1] != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .collect::<Vec<_>>();
+            let im = ScanImage::new(
+                w,
+                h,
+                ix.iter().map(|&i| pal[i as usize]).collect(),
+                Some(ix.clone()),
+                pal,
+                true,
+                FrameTransform {
+                    origin_x: 0,
+                    origin_y: 0,
+                    scale: 1,
+                },
+            )
+            .unwrap();
+            let hits = locator::locate(&im, &cat).unwrap();
+            let lines = join(&im, &hits, &cat).unwrap();
+            let ps = lines
+                .iter()
+                .map(|l| {
+                    paper::prove_line(
+                        &im,
+                        l,
+                        &SystemTables::default(),
+                        "actual MS PGothic source fixture",
+                    )
+                })
+                .collect();
+            let fs = fields::fields(&im, ps, &[]).unwrap();
+            if mode == 0 {
+                let f = fs
+                    .iter()
+                    .find(|p| p.status == FieldStatus::Confirmed && p.text == word)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} {:?}",
+                            word,
+                            fs.iter()
+                                .map(|p| (&p.text, p.status, &p.issues))
+                                .collect::<Vec<_>>()
+                        )
+                    });
+                let (mx, my, c) = mark.unwrap();
+                let q = &f.lines[0];
+                assert!(q.ink.get(mx, my));
+                let letter = q
+                    .line
+                    .letters
+                    .iter()
+                    .find(|g| g.ch() == Some('.') && g.hit.rect().contains(mx, my))
+                    .unwrap();
+                assert_eq!(letter.hit.shape.area, 1);
+                assert_eq!(letter.variant.as_ref().unwrap().advance, 2);
+                assert_eq!(im.pixel(mx, my).unwrap().index, Some(c));
+                if ix[(my + 1) * w + mx + 1] == 1 {
+                    assert!(q
+                        .layers
+                        .iter()
+                        .any(|l| l.kind == LayerKind::Shadow && l.mask.get(mx + 1, my + 1)));
+                }
+            } else {
+                assert!(
+                    !fs.iter().any(|p| p.status == FieldStatus::Confirmed
+                        && (p.text.contains(digits[0]) || p.text.contains(digits[1]))),
+                    "mode {mode}: {:?}",
+                    fs.iter()
+                        .map(|p| (&p.text, p.status, &p.issues))
+                        .collect::<Vec<_>>()
+                );
             }
         }
     }
