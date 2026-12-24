@@ -1573,4 +1573,124 @@ mod tests {
         assert_eq!(tables.styles[19].slot, 19);
         assert_eq!(tables.styles[20].slot, 0);
     }
+
+    #[test]
+    fn cp932_trail_backslash_role_proof_does_not_choose_extension_priority_as_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        fs::create_dir_all(game.join("Picture/ソ")).unwrap();
+        // The first 0x5c is a CP932 trail byte of ソ; the second is a
+        // resource path separator. Normalizing bytes before decoding would
+        // corrupt the character and connect the wrong physical asset.
+        let raw_name = vec![0x83, 0x5c, 0x5c, b'A'];
+        assert_eq!(decode("932", &raw_name).as_deref(), Some("ソ\\A"));
+        assert_eq!(key(&decode("932", &raw_name).unwrap()), "ソ/a");
+        let mut names: Vec<Vec<u8>> = (0..48)
+            .map(|i| format!("runtime{i}").into_bytes())
+            .collect();
+        names.push(raw_name);
+        let mut bank = ber(4);
+        for ev in 1..=4 {
+            bank.extend(ber(ev));
+            let mut list = vec![];
+            for name in &names {
+                let mut p = [0u32; 14];
+                p[0] = ev;
+                p[1] = 1;
+                p[5] = 100;
+                op(&mut list, 11110, name, &p);
+            }
+            list.push(0);
+            chunk(&mut bank, 0x16, &list);
+            bank.push(0);
+        }
+        let mut db = vec![];
+        blob(&mut db, b"LcfDataBase");
+        chunk(&mut db, 0x19, &bank);
+        db.push(0);
+        fs::write(game.join("RPG_RT.ldb"), db).unwrap();
+        let mut ix = vec![0u8; 144];
+        for y in 3..8 {
+            for x in 4..7 {
+                if x == 4 || y == 3 || y == 7 {
+                    ix[y * 12 + x] = 1;
+                }
+            }
+        }
+        let png = {
+            let mut out = vec![];
+            let mut e = png::Encoder::new(&mut out, 12, 12);
+            e.set_color(png::ColorType::Indexed);
+            e.set_depth(png::BitDepth::Eight);
+            e.set_palette(vec![0, 0, 0, 255, 255, 255]);
+            e.write_header().unwrap().write_image_data(&ix).unwrap();
+            out
+        };
+        for i in 0..48 {
+            fs::write(game.join(format!("Picture/runtime{i}.png")), &png).unwrap();
+        }
+        let bmp = {
+            let mut out = vec![0u8; 62];
+            out[..2].copy_from_slice(b"BM");
+            out[2..6].copy_from_slice(&206u32.to_le_bytes());
+            out[10..14].copy_from_slice(&62u32.to_le_bytes());
+            out[14..18].copy_from_slice(&40u32.to_le_bytes());
+            out[18..22].copy_from_slice(&12i32.to_le_bytes());
+            out[22..26].copy_from_slice(&(-12i32).to_le_bytes());
+            out[26..28].copy_from_slice(&1u16.to_le_bytes());
+            out[28..30].copy_from_slice(&8u16.to_le_bytes());
+            out[34..38].copy_from_slice(&144u32.to_le_bytes());
+            out[46..50].copy_from_slice(&2u32.to_le_bytes());
+            out[58..61].copy_from_slice(&[255, 255, 255]);
+            out.extend_from_slice(&ix);
+            out
+        };
+        fs::write(game.join("Picture/ソ/A.bmp"), bmp).unwrap();
+        let program = ProgramRoles::from_game(game, "932");
+        assert!(program.single.contains("ソ/a"));
+        let index = FrameIndex::parse(
+            &serde_json::to_vec(&json!({"Picture/ソ/A":[{"Item1":0,"Item2":0,"Item3":0}]}))
+                .unwrap(),
+        )
+        .unwrap();
+        let first = ResourceCatalog::discover(game, &Value::Null).unwrap();
+        let bank = RuntimeBanks::prove(&first, &program, |r| SourceRaster::read(&r.path));
+        assert_eq!(bank.names.len(), 49);
+        assert!(bank.names.contains("Picture/ソ/A.bmp"));
+        let asset = first
+            .files
+            .iter()
+            .find(|r| r.actual_name == "Picture/ソ/A.bmp")
+            .unwrap();
+        let src = SourceRaster::read(&asset.path).unwrap();
+        let plan = plan_asset(asset, &src, &index, &program, &bank);
+        assert!(plan.frames.is_empty());
+        assert!(plan
+            .roles
+            .iter()
+            .any(|p| p.kind == RoleKind::RuntimeGlyphBank));
+        fs::write(game.join("Picture/ソ/A.png"), png).unwrap();
+        let second = ResourceCatalog::discover(game, &Value::Null).unwrap();
+        let bank = RuntimeBanks::prove(&second, &program, |r| SourceRaster::read(&r.path));
+        assert_eq!(bank.names.len(), 48);
+        for name in ["Picture/ソ/A.bmp", "Picture/ソ/A.png"] {
+            let res = second.files.iter().find(|r| r.actual_name == name).unwrap();
+            assert!(
+                !bank.names.contains(name),
+                "extensionless runtime evidence must not choose {name}"
+            );
+            let src = SourceRaster::read(&res.path).unwrap();
+            let plan = plan_asset(res, &src, &index, &program, &bank);
+            assert!(!plan
+                .roles
+                .iter()
+                .any(|p| p.kind == RoleKind::RuntimeGlyphBank));
+            assert_eq!(plan.frames.len(), 1);
+            assert_eq!(
+                index.for_resource(res).is_empty(),
+                name.ends_with(".png"),
+                "only engine alias selects BMP"
+            );
+        }
+    }
 }
