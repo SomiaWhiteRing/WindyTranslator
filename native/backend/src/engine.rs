@@ -497,6 +497,9 @@ fn rename(p: &Paths, modules: &Path, code: &str, out: &Events) -> Result<()> {
             resources.push(folder);
         }
     }
+    let staged_sources = snapshot.as_ref()
+        .map(|_| crate::legacy_picture::runtime::capture_stage_rename_sources(stage))
+        .transpose()?;
     rewrite(
         modules,
         stage,
@@ -590,6 +593,7 @@ fn rename(p: &Paths, modules: &Path, code: &str, out: &Events) -> Result<()> {
             modules,
             code,
             &saved_layout,
+            staged_sources.as_ref().context("缺少重命名临时原图身份")?,
             out,
         )?;
         // Raw inventory apart from already recorded writeback/status must

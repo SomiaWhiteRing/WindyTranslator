@@ -311,7 +311,7 @@ def original_native_rgba_sha(image):
     return sha(struct.pack("<QQ",w,h)+rgba)
 
 
-def generate_game(game, font, source_code="932", ordinary_stem="ordinary", manual=False):
+def generate_game(game, font, source_code="932", ordinary_stem="ordinary", manual=False, duplicate_stem=None):
     codec = "cp932" if source_code=="932" else "gbk"
     title = FIXTURE_TITLE if source_code=="932" else "图像识别验证"
     ordinary_file=ordinary_stem+".png"
@@ -320,6 +320,14 @@ def generate_game(game, font, source_code="932", ordinary_stem="ordinary", manua
     ordinary = bytearray(72*28)
     font.paint(ordinary,72,28,8,8,"項目選択",edition="2021")
     (picture/ordinary_file).write_bytes(png8(72,28,ordinary))
+    duplicate_file=None
+    if duplicate_stem is not None:
+        duplicate_file=duplicate_stem+".png"
+        require(duplicate_file!=ordinary_file and not duplicate_stem.isascii(),"same-byte fixture requires another physical non-ASCII source")
+        duplicate_stem.encode(codec)
+        (picture/duplicate_file).write_bytes((picture/ordinary_file).read_bytes())
+        a,b=(picture/ordinary_file).stat(),(picture/duplicate_file).stat()
+        require(a.st_ino and b.st_ino and (a.st_dev,a.st_ino)!=(b.st_dev,b.st_ino),"same-byte fixture accidentally shares one physical object")
     frames = bytearray(144*32)
     font.paint(frames,144,32,8,10,"通常攻撃",edition="2021")
     font.paint(frames,144,32,80,10,"項目選択",edition="2012")
@@ -348,10 +356,12 @@ def generate_game(game, font, source_code="932", ordinary_stem="ordinary", manua
             raw=bytearray(48*32);font.paint(raw,48,32,8,8,"腕");(picture/(name+".png")).write_bytes(png8(48,32,raw))
             ordinary_commands.append(show_picture(name,i,codec=codec))
     events.append((5,"Generated ordinary and frame fixture",ordinary_commands))
+    if duplicate_stem is not None:
+        events.append((6,"Generated independent same-byte source",[show_picture(duplicate_stem,1,codec=codec)]))
     (game/"RPG_RT.ldb").write_bytes(common_events(events,codec))
     (game/"RPG_RT.lmt").write_bytes(lcf_blob(b"LcfMapTree")+bytes(4))
     (game/"RPG_RT.ini").write_bytes(f"[RPG_RT]\r\nGameTitle={title}\r\n".encode(codec))
-    return {ordinary_file:"項目選択","ordinary_file":ordinary_file,"title":title,"source_code":source_code,"framesheet.png":{1:"通常攻撃",2:"項目選択"},"runtime":names,"rail":"rail.png","manual":manual}
+    return {ordinary_file:"項目選択","ordinary_file":ordinary_file,"duplicate_file":duplicate_file,"title":title,"source_code":source_code,"framesheet.png":{1:"通常攻撃",2:"項目選択"},"runtime":names,"rail":"rail.png","manual":manual}
 
 
 def child_environment():
@@ -498,6 +508,11 @@ def raw_frame_reference(exe,game,probe,timeout,source_code="932"):
     return observed,sha(index.read_bytes())
 
 
+def actual_picture_refs(index,name):
+    data=read_json(index);stem=Path(name).stem.casefold()
+    return [v for k,v in data.items() if Path(str(k).replace("\\","/")).stem.casefold()==stem]
+
+
 def image_name(value):
     return Path(value.replace("\\","/")).name
 
@@ -585,22 +600,23 @@ def validate_scan(game,work,before,fixture,selected_frame,receipt):
     require(re.fullmatch(r"[0-9a-f]{64}",environment.get("ordered_system_sha256","")),"actual ordered System matrices fingerprint missing")
     receipt["synthetic_source_glyph_family"]="Misaki 8px; all five actual Windows reader profiles verified separately in this live production catalog"
     receipt["actual_runtime_font_sources"]=environment
-    require(len(assets)==2,f"expected two complete original f788 ordinary/frame fields; found {[(image_name(v['file']),v['text']) for v in assets.values()]}")
     ordinary_name=fixture["ordinary_file"]
-    ordinary=[(k,v) for k,v in assets.items() if image_name(v["file"])==ordinary_name]
+    ordinary_names=[ordinary_name]+([fixture["duplicate_file"]] if fixture.get("duplicate_file") else [])
+    require(len(assets)==len(ordinary_names)+1,f"expected complete original f788 ordinary/frame fields; found {[(image_name(v['file']),v['text']) for v in assets.values()]}")
+    ordinary=[(k,v) for k,v in assets.items() if image_name(v["file"]) in ordinary_names]
     framed=[(k,v) for k,v in assets.items() if image_name(v["file"])=="framesheet.png"]
-    require(len(ordinary)==len(framed)==1,"field layout did not distinguish ordinary and framed resources")
+    require(len(ordinary)==len(ordinary_names) and {image_name(v["file"]) for k,v in ordinary}==set(ordinary_names) and len(framed)==1,"field layout did not distinguish both independent original resources and frame")
     targets=dict(ordinary+framed)
     for ident,row in targets.items():
         n=image_name(row["file"])
-        expect=fixture[ordinary_name] if n==ordinary_name else fixture["framesheet.png"][selected_frame]
+        expect=fixture[ordinary_name] if n in ordinary_names else fixture["framesheet.png"][selected_frame]
         require(row["text"]==r"\C[#181818]"+expect,f"incorrect exact old raw reading {n}: {row['text']!r}")
         proof=proofs[ident];original=(game/"Picture"/n).read_bytes()
         require(proof["source"]["relative_path"]==row["file"] and layout["resources"][row["file"]]["source"]==proof["source"],f"actual original resource/proof identity mismatch {n}")
         require(layout["resources"][row["file"]]["actual"]==n and layout["resources"][row["file"]]["extensionless_alias"]==Path(n).stem,"actual original resource and preferred stem alias differ")
         verify_actual_source_proof(row,proof,original)
         a,b,c,d=bounds(row)
-        if n==ordinary_name:
+        if n in ordinary_names:
             require(row.get("frame") is None and (a,b,c,d)==(8,8,40,16) and proof["actual_frame"]=={"kind":"whole"} and rect_tuple(proof["frame_px"])==(0,0,72,28),"ordinary exact old physical geometry invalid")
         else:
             require(row.get("grid")==[2,1] and row.get("frame")==selected_frame and proof["actual_frame"]=={"kind":"sheet","grid":[2,1],"frame":selected_frame},"actual stdio frame disagrees with independent Rewriter")
@@ -684,7 +700,7 @@ def verify_encoding_output(game,work,target,fixture):
 def translation_values(work,targets,owners,fixture):
     source=read_json(work/"untranslated"/"translation.json");values={}
     for pid,row in targets.items():
-        n=image_name(row["file"]);translation="手" if n=="manual.png" else ("菜单" if n==fixture["ordinary_file"] else ("攻击" if row["text"].endswith("通常攻撃") else "选择"))
+        n=image_name(row["file"]);translation="手" if n=="manual.png" else ("菜单" if n==fixture["ordinary_file"] else ("选项" if n==fixture.get("duplicate_file") else ("攻击" if row["text"].endswith("通常攻撃") else "选择")))
         file,key=owners[pid];meta=source[file][key]
         require(meta["picture_id"]==pid and meta["text_to_translate"]==row["text"] and not meta.get("picture_ref"),"result source owner is not exact actual original")
         # Mirror an actual translation result's original identity, not a
@@ -742,6 +758,13 @@ def check_actual_import(game,work,backend,targets,owners,inventory_path,before,f
         require(owner_receipt["original_blake2b"]==source_fingerprint(original_data[n]) and owner_receipt["rendered_blake2b"]==source_fingerprint(new_bytes),"new independent original/current source receipt differs")
         changed[n]=len(diff)
     after=image_hashes(game)
+    if fixture.get("duplicate_file"):
+        pids={image_name(row["file"]):pid for pid,row in targets.items()}
+        pair=[fixture["ordinary_file"],fixture["duplicate_file"]]
+        actual=[image_name(layout["resources"][n]["actual"]) for n in pair]
+        require(len(set(actual))==2 and all(n in changed for n in actual),"same-byte independent translated assets did not both receive their own writes")
+        require(after[actual[0]]!=after[actual[1]] and previews[pids[pair[0]]]!=previews[pids[pair[1]]],"two independent same-byte original sources were rendered as one translation")
+        receipt["same_byte_sources"]["distinct_actual_write_and_preview"]=True
     require(set(after)==set(before),"actual import created or removed unowned picture resource")
     require(all(after[n]==h for n,h in before.items() if n not in changed),"actual import modified another picture")
     backend.request("action",name="import")
@@ -900,7 +923,7 @@ def run_case(args,root,receipt,source_code="932",mode="utf8",ordinary_stem="ordi
     write_json(app/"app_config.json",ini)
     game=root/"GeneratedRMFixture"
     font=Misaki(app/"_internal/modules/PictureFonts/misaki-gothic.zip")
-    fixture=generate_game(game,font,source_code,ordinary_stem,manual=(negative and not args.scan_only))
+    fixture=generate_game(game,font,source_code,ordinary_stem,manual=(negative and not args.scan_only),duplicate_stem="画面乙" if mode=="legacy" else None)
     before=image_hashes(game)
     data_before={n:sha((game/n).read_bytes()) for n in ("RPG_RT.ldb","RPG_RT.lmt","RPG_RT.ini")}
     receipt["stage"]="direct_frame_reference"
@@ -908,6 +931,15 @@ def run_case(args,root,receipt,source_code="932",mode="utf8",ordinary_stem="ordi
     receipt["actual_rewriter_ran"]=True
     receipt["actual_rewriter_frame"]={"columns":observed["Item1"],"rows":observed["Item2"],"number":observed["Item3"],"sha256":index_sha}
     require(image_hashes(game)==before,"frame reference probe changed synthetic original game")
+    ordinary_refs={}
+    if fixture.get("duplicate_file"):
+        pair=[fixture["ordinary_file"],fixture["duplicate_file"]]
+        for n in pair:
+            ordinary_refs[n]=actual_picture_refs(root/"frame-probe"/"frame-index.json",n)
+        require(ordinary_refs[pair[0]]==ordinary_refs[pair[1]],"same-byte ordinary sources unexpectedly differ in actual original frame metadata")
+        first,second=[(game/"Picture"/n).stat() for n in pair]
+        require(before[pair[0]]==before[pair[1]] and (first.st_dev,first.st_ino)!=(second.st_dev,second.st_ino),"independent originals do not share bytes only")
+        receipt["same_byte_sources"]={"names":pair,"original_sha256":before[pair[0]],"actual_original_frame_metadata":ordinary_refs,"original_physical_ids":[[first.st_dev,first.st_ino],[second.st_dev,second.st_ino]]}
     receipt["stage"]="start_package"
     receipt["attempted_executable_launch"]=True
     backend=Backend(app/"WindyTranslator.exe",args.timeout)
@@ -924,21 +956,35 @@ def run_case(args,root,receipt,source_code="932",mode="utf8",ordinary_stem="ordi
             receipt["stage"]="actual_legacy_resource_rename"
             require(not ordinary_stem.isascii(),"legacy rename fixture needs actual non-ASCII source resource")
             backend.request("action",name="rename")
-            stable=fixture["ordinary_file"]
+            stable_names=[fixture["ordinary_file"]]+([fixture["duplicate_file"]] if fixture.get("duplicate_file") else [])
             layout=read_json(game/"StringScripts"/"PictureText"/"layout.json")
-            current=layout["resources"][stable]["actual"]
-            require(current.isascii() and current!=stable and current.lower().endswith(".png"),"real legacy rename did not bind stable original to actual renamed ASCII resource")
-            require((game/"Picture"/current).is_file() and sha((game/"Picture"/current).read_bytes())==before[stable],"actual ASCII resource did not preserve source bytes")
             require(set(layout["assets"])==set(targets),"legacy rename lost fresh source IDs or used stale duplicate aliases")
-            require(layout["resources"][stable]["extensionless_alias"]==Path(current).stem,"actual renamed alias did not rebind")
-            names=read_json(inventory_path.parent/"filenames_v3.json")
-            require(names[stable]==current,"fresh filename/source identity receipt not rebound")
+            names=read_json(inventory_path.parent/"filenames_v3.json");mapping={}
+            for stable in stable_names:
+                current=layout["resources"][stable]["actual"]
+                expected=''.join(ch if ch.isascii() else f'u{ord(ch):04x}' for ch in Path(stable).stem)+Path(stable).suffix
+                require(current==expected and current.isascii() and current!=stable and current.lower().endswith(".png"),"real legacy rename did not bind exact stable original to its actual old ASCII name")
+                require((game/"Picture"/current).is_file() and sha((game/"Picture"/current).read_bytes())==before[stable],"actual ASCII resource did not preserve source bytes")
+                require(layout["resources"][stable]["extensionless_alias"]==Path(current).stem,"actual renamed alias did not rebind")
+                require(names[stable]==current,"fresh filename/source identity receipt not rebound")
+                mapping[stable]=current
+            require(len(set(mapping.values()))==len(mapping),"same-byte original resources were conflated")
+            new_observed,_=raw_frame_reference(app/"_internal/modules/RPGRewriter/RPGRewriter.exe",game,root/"renamed-frame-probe",args.timeout,source_code)
+            require(new_observed==observed,"renaming unrelated names changed actual original frame selection")
+            for stable,current in mapping.items():
+                index=root/"renamed-frame-probe"/"frame-index.json"
+                require(actual_picture_refs(index,stable)==[] and actual_picture_refs(index,current)==ordinary_refs[stable],"actual Rewriter frame metadata did not move to its ASCII alias")
             targets=layout["assets"];before=image_hashes(game)
-            receipt["legacy_rename"]={"stable":stable,"actual":current,"same_original_sha256":True,"fresh_ids_retained":True}
+            receipt["legacy_rename"]={"stable":stable_names[0],"actual":mapping[stable_names[0]],"mapping":mapping,"same_original_sha256":True,"fresh_ids_retained":True,"actual_rewriter_frame_metadata_preserved":True}
         receipt["stage"]="actual_stdio_create_json"
         backend.request("action",name="create_json")
         owners=verify_owners(game,work,targets,source_code)
         require(image_hashes(game)==before,"create_json changed source pictures")
+        if fixture.get("duplicate_file"):
+            pids={image_name(row["file"]):pid for pid,row in targets.items()}
+            a,b=(owners[pids[n]] for n in (fixture["ordinary_file"],fixture["duplicate_file"]))
+            require(a[0]!=b[0],"independent original Common events were merged into one actual source owner")
+            receipt["same_byte_sources"]["distinct_actual_owners"]=[a[0],b[0]]
         receipt["owner"]={"fields":len(owners),"actual_unique":True,"catalog_pending_cleared":True,"source_encoding_before":source_code}
         if args.scan_only:
             receipt["import"]={"ran":False,"reason":"explicit --scan-only; not a full package writeback pass"}

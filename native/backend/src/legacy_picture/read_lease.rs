@@ -34,9 +34,8 @@ use {
     },
 };
 
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct FileIdentity {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FileIdentity {
     volume: u64,
     file: [u8; 16],
 }
@@ -62,6 +61,54 @@ fn identity(file: &File) -> Result<FileIdentity> {
         volume: info.VolumeSerialNumber,
         file: info.FileId.Identifier,
     })
+}
+
+#[cfg(unix)]
+fn identity(file: &std::fs::File) -> Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file() && meta.ino() != 0, "invalid physical file identity");
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&meta.ino().to_le_bytes());
+    Ok(FileIdentity { volume: meta.dev(), file: id })
+}
+
+#[cfg(not(any(windows, unix)))]
+fn identity(_file: &std::fs::File) -> Result<FileIdentity> {
+    anyhow::bail!("physical rename file identity is unavailable on this platform")
+}
+
+/// This receipt is only for independent physical files in the private
+/// Rewriter transaction stage. Ordinary shared read handles are released
+/// before File.Move, not held as write-denying read leases.
+pub(crate) fn staged_rename_receipt(path: &Path) -> Result<(FileIdentity, String)> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(meta.is_file() && !meta.file_type().is_symlink(),
+        "rename stage requires an actual regular file");
+    #[cfg(windows)]
+    anyhow::ensure!(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "rename stage may not use reparse-point files");
+    let mut file = std::fs::File::open(path)?;
+    let handle_meta = file.metadata()?;
+    anyhow::ensure!(handle_meta.is_file(), "invalid staged source file");
+    #[cfg(windows)]
+    anyhow::ensure!(handle_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "invalid staged source handle");
+    let initial = identity(&file)?;
+    anyhow::ensure!(initial.file != [0u8; 16], "unavailable physical staged file identity");
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let final_meta = std::fs::symlink_metadata(path)?;
+    anyhow::ensure!(final_meta.is_file() && !final_meta.file_type().is_symlink(),
+        "staged source path changed");
+    #[cfg(windows)]
+    anyhow::ensure!(final_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+        "staged source path changed to a reparse point");
+    anyhow::ensure!(identity(&file)? == initial
+        && identity(&std::fs::File::open(path)?)? == initial,
+        "staged original changed while collecting physical identity");
+    Ok((initial, crate::raster::fingerprint(&bytes)))
 }
 
 #[cfg(windows)]
@@ -260,6 +307,37 @@ impl ReadLease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(any(windows, unix))]
+    fn independently_moved_same_bytes_have_distinct_staged_file_identities() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = dir.path().join("画面甲.png");
+        let b = dir.path().join("画面乙.png");
+        std::fs::write(&a, b"identical synthetic source")?;
+        std::fs::write(&b, b"identical synthetic source")?;
+        let ra = staged_rename_receipt(&a)?;
+        let rb = staged_rename_receipt(&b)?;
+        assert_eq!(ra.1, rb.1);
+        assert_ne!(ra.0, rb.0);
+        let aa = dir.path().join("u753bu9762u7532.png");
+        let bb = dir.path().join("u753bu9762u4e59.png");
+        std::fs::rename(a, &aa)?;
+        std::fs::rename(b, &bb)?;
+        assert_eq!(staged_rename_receipt(&aa)?, ra);
+        assert_eq!(staged_rename_receipt(&bb)?, rb);
+        // Same bytes at an old target name do not prove that its physical
+        // original survived the move.
+        let replacement = dir.path().join("replacement.png");
+        std::fs::write(&replacement, b"identical synthetic source")?;
+        let other = staged_rename_receipt(&replacement)?;
+        assert_eq!(other.1, ra.1);
+        assert_ne!(other.0, ra.0);
+        std::fs::rename(&aa, dir.path().join("moved-original.png"))?;
+        std::fs::rename(replacement, &aa)?;
+        assert_eq!(staged_rename_receipt(&aa)?, other);
+        assert_ne!(staged_rename_receipt(&aa)?, ra);
+        Ok(())
+    }
     #[test]
     #[cfg(not(windows))]
     fn no_file_share_lease_on_other_platforms() -> Result<()> {

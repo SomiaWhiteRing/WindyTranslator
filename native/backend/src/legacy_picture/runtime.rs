@@ -4,6 +4,7 @@ use super::{
     background::ExposedBand,
     font::{LegacyFontIndex, glyph_cells},
     project::ProjectInputs,
+    read_lease::{FileIdentity, staged_rename_receipt},
     project_scan::{self, FreshProject, FreshRecognition},
     recognition::{self, PendingField},
     system_tables::system_tables,
@@ -1278,12 +1279,32 @@ mod exclusion_observer_tests {
 /// Bind a staged actual RPGRewriter rename to the same original fields by
 /// full read+native proof. Only the actual resource/extensionless alias may
 /// change; every other measurement, role, frame and source hash must match.
+pub(crate) type StagedRenameSources = BTreeMap<String, (FileIdentity, String)>;
+
+/// The original f788 rename follows physical file identity across the
+/// Rewriter's File.Move. Stage copies are independent physical objects,
+/// even for byte-identical game assets: capture their actual identities,
+/// then match those same objects after Rewriter has run.
+pub(crate) fn capture_stage_rename_sources(stage: &Path) -> Result<StagedRenameSources> {
+    let mut sources = BTreeMap::new();
+    let mut identities = BTreeSet::new();
+    for (name, path) in project::graphic_files(stage)? {
+        owned(stage, &path)?;
+        let (id, fingerprint) = staged_rename_receipt(&path)?;
+        ensure!(identities.insert(id), "重命名临时目录出现非独立实际文件");
+        ensure!(sources.insert(name, (id, fingerprint)).is_none(),
+            "重命名临时目录出现重复文件名");
+    }
+    Ok(sources)
+}
+
 pub(crate) fn stage_rename_catalog(
     p: &Paths,
     stage: &Path,
     modules: &Path,
     code: &str,
     saved: &Value,
+    staged_before: &StagedRenameSources,
     out: &Events,
 ) -> Result<(
     FreshCatalog,
@@ -1296,12 +1317,13 @@ pub(crate) fn stage_rename_catalog(
     );
     let known_names = stable_names(p)?;
     let before = ProjectInputs::discover(&p.game, known_names.clone(), BTreeMap::new())?;
-    let staged = project::graphic_files(stage)?;
+    let staged_after = capture_stage_rename_sources(stage)?;
+    ensure!(staged_after.len() == staged_before.len(), "重命名临时目录原图片集合变化");
+    let actual_by_identity = staged_after.iter().map(|(name, (id, _))| (*id, name)).collect::<BTreeMap<_, _>>();
     let original_physical = project::graphic_files(&p.game)?
         .into_iter()
         .map(|(n, _)| n)
         .collect::<BTreeSet<_>>();
-    let actual_staged = staged.iter().cloned().collect::<BTreeMap<_, _>>();
     let mut new_names = known_names;
     let mut aliases: BTreeMap<String, RenameReceipt> =
         serde_json::from_value(crate::object(&p.pictures.join("renamed_sources_v3.json"))?)?;
@@ -1309,36 +1331,22 @@ pub(crate) fn stage_rename_catalog(
         owned(&p.game, source)?;
         let actual = before.actual(stable);
         let old_hash = crate::raster::fingerprint(&fs::read(source)?);
-        if let Some(same) = actual_staged.get(actual) {
-            owned(stage, same)?;
-            ensure!(
-                crate::raster::fingerprint(&fs::read(same)?) == old_hash,
-                "实际重命名改变了原图片内容"
-            );
+        let (id, copied_hash) = staged_before.get(actual)
+            .ok_or_else(|| anyhow::anyhow!("重命名前缺少独立临时原图身份：{stable}"))?;
+        ensure!(*copied_hash == old_hash, "重命名临时原图不是实际原像：{stable}");
+        let new = actual_by_identity.get(id).map(|name| name.as_str().to_owned())
+            .ok_or_else(|| anyhow::anyhow!("重命名后无法找到同一物理原图：{stable}"))?;
+        let new_hash = &staged_after[&new].1;
+        ensure!(*new_hash == old_hash, "实际重命名改变了原图片内容：{stable}");
+        if new == actual {
             continue;
         }
-        let mut matches = vec![];
-        for (name, path) in &staged {
-            if original_physical.contains(name)
-                || path
-                    .extension()
-                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
-                    != source
-                        .extension()
-                        .map(|p| p.to_string_lossy().to_ascii_lowercase())
-            {
-                continue;
-            }
-            owned(stage, path)?;
-            if crate::raster::fingerprint(&fs::read(path)?) == old_hash {
-                matches.push(name.clone());
-            }
-        }
         ensure!(
-            matches.len() == 1,
-            "不能独立确认重命名资源的唯一实际原像：{stable}"
+            !original_physical.contains(&new)
+                && Path::new(&new).extension().map(|p| p.to_string_lossy().to_ascii_lowercase())
+                    == source.extension().map(|p| p.to_string_lossy().to_ascii_lowercase()),
+            "实际重命名目标与原文件名或扩展名冲突：{stable}"
         );
-        let new = matches.pop().unwrap();
         let future = crate::raster::graphic(p, &new)?;
         if future.try_exists()? {
             owned(&p.game, &future)?;
