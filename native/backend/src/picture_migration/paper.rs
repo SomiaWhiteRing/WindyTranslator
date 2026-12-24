@@ -1018,6 +1018,49 @@ fn possible_paper(
     found
 }
 
+/// A saved field may omit an entire effect layer, so its in-rectangle
+/// reconstruction alone is insufficient. Test a proposed *complete exterior*
+/// physical effect against the original independent paper inference. This only
+/// proves ambiguity in the old record; it does not authorize any new edit.
+pub(super) fn supports_exterior_effect(
+    image: &ScanImage,
+    original: &PaperProof,
+    paint: &PixelMask,
+    extra: &HashSet<(usize, usize)>,
+    shade: Rgba,
+    tables: &SystemTables,
+    identity: &str,
+) -> bool {
+    if extra.is_empty()
+        || paint.rect != original.rect
+        || extra.iter().any(|&(x, y)| {
+            original.rect.contains(x, y) || image.pixel(x, y).is_none_or(|c| c.rgba != shade)
+        })
+    {
+        return false;
+    }
+    let domain = extra.iter().fold(original.rect, |r, &(x, y)| {
+        r.union(Rect::new(x, y, x + 1, y + 1))
+    });
+    let Ok(extended) = PixelMask::new(
+        domain,
+        points(domain)
+            .map(|(x, y)| u8::from(paint.get(x, y) || extra.contains(&(x, y))))
+            .collect(),
+    ) else {
+        return false;
+    };
+    possible_paper(image, &extended, tables, identity)
+        .iter()
+        .any(|proof| {
+            points(original.rect).all(|(x, y)| {
+                proof.pixels[idx(domain, x, y)] == original.pixels[idx(original.rect, x, y)]
+            }) && extra
+                .iter()
+                .all(|&(x, y)| proof.pixels[idx(domain, x, y)].rgba != shade)
+        })
+}
+
 fn with_layers(
     image: &ScanImage,
     line: &Line,
@@ -1296,6 +1339,53 @@ mod tests {
             },
         )
         .unwrap()
+    }
+    #[test]
+    fn exterior_missing_effect_requires_a_complete_independent_same_paper_domain() {
+        let (w, h) = (9, 10);
+        let paper = [24, 37, 51, 255];
+        let pen = [240, 245, 251, 255];
+        let shade = [19, 20, 21, 255];
+        let r = Rect::new(2, 2, 5, 8);
+        let dots = [(2, 3), (3, 4), (4, 5), (4, 6)];
+        let extra = HashSet::from([(5, 6), (5, 7)]);
+        let mask = written_mask(r, &dots).unwrap();
+        let mut pixels = vec![paper; w * h];
+        for (x, y) in dots {
+            pixels[y * w + x] = pen;
+        }
+        for &(x, y) in &extra {
+            pixels[y * w + x] = shade;
+        }
+        let original = image(w, h, pixels.clone());
+        let proof = phase_proof(&original, &mask, Phase::Flat, "fixture").unwrap();
+        let check = |im: &ScanImage, shade| {
+            supports_exterior_effect(
+                im,
+                &proof,
+                &mask,
+                &extra,
+                shade,
+                &SystemTables::default(),
+                "fixture",
+            )
+        };
+        assert!(check(&original, shade));
+        let mut bare = pixels.clone();
+        for &(x, y) in &extra {
+            bare[y * w + x] = paper;
+        }
+        assert!(!check(&image(w, h, bare), paper));
+        // A partial match or a different physical original in the enlarged
+        // domain is not proof of a completely missing source shadow.
+        let mut partial = pixels.clone();
+        partial[6 * w + 5] = [170, 53, 84, 255];
+        assert!(!check(&image(w, h, partial), shade));
+        let mut neighbour = pixels;
+        for y in 2..6 {
+            neighbour[y * w + 5] = [100 + y as u8, 36, 96, 255];
+        }
+        assert!(!check(&image(w, h, neighbour), shade));
     }
     #[test]
     fn measured_effect_envelope_extends_width_without_claiming_next_physical_row() {

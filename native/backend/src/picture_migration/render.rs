@@ -924,6 +924,32 @@ fn exact_color(image: &ScanImage, c: PixelColor) -> bool {
         c.index.is_none()
     }
 }
+/// The producer proves the full measured glyph hit, including its physical
+/// nominal height, not just the colored dots. Only the real scan-frame edge
+/// can clip that observed slot; a saved exchange crop cannot redefine it.
+fn verify_nominal_source_domain(image: &ScanImage, line: &LineRecord) -> Result<()> {
+    for g in line
+        .glyphs
+        .iter()
+        .filter(|g| g.columns.iter().any(|&b| b != 0))
+    {
+        ensure!((1..=16).contains(&g.height), "原字格真实名义高度无效");
+        let right = g
+            .left
+            .checked_add(g.columns.len())
+            .context("原字格横坐标越界")?;
+        let top = i64::from(g.top).clamp(0, image.height as i64) as usize;
+        let bottom =
+            (i64::from(g.top) + i64::from(g.height)).clamp(0, image.height as i64) as usize;
+        let slot = Rect::new(g.left.min(image.width), top, right.min(image.width), bottom);
+        ensure!(
+            slot.valid() && line.rect.contains_rect(slot),
+            "证据域切去原字格真实名义范围"
+        );
+    }
+    Ok(())
+}
+
 fn validate_line_record(
     image: &ScanImage,
     l: &LineRecord,
@@ -953,6 +979,7 @@ fn validate_line_record(
             && l.paper.exposed.bits.iter().all(|&v| v <= 1),
         "无效的行掩模"
     );
+    verify_nominal_source_domain(image, l)?;
     let mut paint = PixelMask::zeros(l.rect)?;
     let mut expected = vec![None; n];
     let mut primary = 0;
@@ -1117,6 +1144,7 @@ fn validate_line_record(
         ensure!(l.paper.shared.is_empty(), "非共享证明含共享来源");
         paper::revalidate_paper(image, &paint, &l.paper, tables, &source.fingerprint)?;
     }
+    verify_absent_effect_domains(image, l, &paint, tables, &source.fingerprint)?;
     if let Some(cap) = &l.capacity {
         ensure!(
             cap.rect.within(image.width, image.height)
@@ -1698,16 +1726,8 @@ fn shape_cast_excluding(
 
 /// Keep all exact in-domain explanations for source verification. Choosing the
 /// first matching clipped shape must not hide a possible real exterior cast.
-fn matching_effect_models(
-    layer: &LayerProof,
-    ink: &PixelMask,
-    art: Option<&PixelMask>,
-) -> Result<Vec<Vec<(i32, i32)>>> {
-    let mut expected = HashSet::new();
-    let actual: HashSet<_> = coords(layer.mask.rect)
-        .filter(|&(x, y)| layer.mask.get(x, y))
-        .collect();
-    let options: Vec<Vec<(i32, i32)>> = match layer.kind {
+fn physical_effect_models(kind: LayerKind) -> Result<Vec<Vec<(i32, i32)>>> {
+    Ok(match kind {
         LayerKind::Shadow => vec![vec![(1, 1)], vec![(1, 0)], vec![(0, 1)]],
         LayerKind::Outline => vec![
             vec![(0, -1), (0, 1), (-1, 0), (1, 0)],
@@ -1721,9 +1741,20 @@ fn matching_effect_models(
                 .collect(),
         ],
         _ => bail!("不支持的源图层"),
-    };
+    })
+}
+
+fn matching_effect_models(
+    layer: &LayerProof,
+    ink: &PixelMask,
+    art: Option<&PixelMask>,
+) -> Result<Vec<Vec<(i32, i32)>>> {
+    let mut expected = HashSet::new();
+    let actual: HashSet<_> = coords(layer.mask.rect)
+        .filter(|&(x, y)| layer.mask.get(x, y))
+        .collect();
     let mut models = Vec::new();
-    for opt in options {
+    for opt in physical_effect_models(layer.kind)? {
         expected.clear();
         for (x, y) in coords(ink.rect).filter(|&(x, y)| ink.get(x, y)) {
             for &(dx, dy) in &opt {
@@ -1816,6 +1847,102 @@ fn verify_effect_domain(
             ensure!(
                 ink.rect.contains(a, b) || image.pixel(a, b).is_none_or(|c| c.rgba != color),
                 "原图效果层可能延伸到证据域外"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A complete expected effect may fall outside a saved row's bounds. With
+/// no corresponding recorded layer there is no trusted shade to compare, so
+/// only reject when the *entire* in-frame geometric effect has one actual
+/// opaque colour and a newly inferred independent source paper supports it.
+/// In particular a nearby icon, bar or different-colour edge is not enough.
+fn verify_absent_effect_domains(
+    image: &ScanImage,
+    line: &LineRecord,
+    paint: &PixelMask,
+    tables: &SystemTables,
+    identity: &str,
+) -> Result<()> {
+    let primary = line
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Primary)
+        .context("缺原主墨")?;
+    let art = line
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::InlineArt)
+        .map(|l| &l.mask);
+    let shadow = line.layers.iter().find(|l| l.kind == LayerKind::Shadow);
+    let outline = line.layers.iter().find(|l| l.kind == LayerKind::Outline);
+    for (kind, present) in [(LayerKind::Shadow, shadow), (LayerKind::Outline, outline)] {
+        if present.is_some() {
+            continue;
+        }
+        let mut base = primary.mask.clone();
+        if kind == LayerKind::Outline {
+            if let Some(cast) = shadow {
+                for (i, &v) in cast.mask.bits.iter().enumerate() {
+                    base.bits[i] |= v;
+                }
+            }
+        }
+        for offsets in physical_effect_models(kind)? {
+            let mut extra = HashSet::new();
+            let mut outside = true;
+            'ink: for (x, y) in coords(base.rect).filter(|&(x, y)| base.get(x, y)) {
+                for &(dx, dy) in &offsets {
+                    let a = x as i64 + i64::from(dx);
+                    let b = y as i64 + i64::from(dy);
+                    if a < 0 || b < 0 {
+                        continue;
+                    }
+                    let (a, b) = (a as usize, b as usize);
+                    if image.pixel(a, b).is_none()
+                        || base.get(a, b)
+                        || art.is_some_and(|m| m.get(a, b))
+                    {
+                        continue;
+                    }
+                    if line.rect.contains(a, b) {
+                        outside = false;
+                        break 'ink;
+                    }
+                    extra.insert((a, b));
+                }
+            }
+            if !outside || extra.is_empty() {
+                continue;
+            }
+            let Some(shade) = extra
+                .iter()
+                .next()
+                .and_then(|&(x, y)| image.pixel(x, y))
+                .map(|c| c.rgba)
+            else {
+                continue;
+            };
+            if shade[3] != 255
+                || primary.colors.iter().any(|c| c.rgba == shade)
+                || extra
+                    .iter()
+                    .any(|&(x, y)| image.pixel(x, y).is_none_or(|c| c.rgba != shade))
+            {
+                continue;
+            }
+            ensure!(
+                !paper::supports_exterior_effect(
+                    image,
+                    &line.paper,
+                    paint,
+                    &extra,
+                    shade,
+                    tables,
+                    identity
+                ),
+                "证据域可能遗漏整个原图效果层"
             );
         }
     }

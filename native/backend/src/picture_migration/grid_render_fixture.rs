@@ -599,3 +599,195 @@ fn stored_alpha_and_complete_effect_domain_survive_record_exchange() {
             .all(|((x, y), p)| source.pixel(x, y) == Some(p)));
     }
 }
+#[test]
+fn actual_grid_short_glyph_rejects_complete_effect_omission_including_horizontal_only_crop() {
+    let modules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../modules");
+    let cat = GlyphCatalog::build(&modules).unwrap();
+    let (w, h) = (48, 28);
+    let palette = [
+        243, 231, 178, 255, 255, 255, 105, 105, 105, 21, 57, 104, 180, 147, 29,
+    ];
+    for target in ['一', '丶', '亅'] {
+        let mut paper = vec![0; w * h];
+        for x in [4, 13, 22, 31, 40] {
+            for y in 4..23 {
+                paper[y * w + x] = 4;
+            }
+        }
+        for y in [4, 13, 22] {
+            for x in 4..41 {
+                paper[y * w + x] = 4;
+            }
+        }
+        let mut raw = paper.clone();
+        for (row, text) in [format!("腕{target}雲認"), "選択項目".to_owned()]
+            .into_iter()
+            .enumerate()
+        {
+            for (col, ch) in text.chars().enumerate() {
+                let (left, top) = (5 + 9 * col, 5 + 9 * row);
+                let shape = Target(&cat).measure(8, ch).unwrap();
+                let dots: HashSet<_> = shape.dots.iter().copied().collect();
+                for y in 0..8 {
+                    for x in 0..8 {
+                        let k = (top + y) * w + left + x;
+                        paper[k] = 3;
+                        raw[k] = if dots.contains(&(x as i32, y as i32)) {
+                            1
+                        } else if dots.contains(&(x as i32 - 1, y as i32 - 1)) {
+                            2
+                        } else {
+                            3
+                        };
+                    }
+                }
+                assert!(shape.dots.iter().all(|&(x, y)| x < 7 && y < 7));
+            }
+        }
+        let mut bytes = vec![];
+        {
+            let mut e = png::Encoder::new(&mut bytes, w as u32, h as u32);
+            e.set_color(png::ColorType::Indexed);
+            e.set_depth(png::BitDepth::Eight);
+            e.set_palette(palette.to_vec());
+            e.write_header().unwrap().write_image_data(&raw).unwrap();
+        }
+        let source = SourceRaster::from_bytes(bytes).unwrap();
+        let area = Rect::new(0, 0, w, h);
+        let image = source.view(area, false).unwrap();
+        let id = source.identity("Picture/constructed.png");
+        let frame = FrameSpec {
+            rect: area,
+            grid: None,
+            number: None,
+        };
+        let res = Resource {
+            name: id.relative_path.clone(),
+            actual_name: id.relative_path.clone(),
+            path: PathBuf::new(),
+            aliases: vec![],
+        };
+        let plan = AssetPlan {
+            identity: id,
+            frames: vec![frame],
+            roles: vec![],
+        };
+        let tables = SystemTables::default();
+        let out = pipeline::scan_source(
+            &res,
+            &source,
+            &plan,
+            &cat,
+            &tables,
+            &RuntimeBanks::default(),
+        )
+        .unwrap();
+        assert_eq!(out.rows.len(), 8);
+        let row = out
+            .rows
+            .iter()
+            .find(|r| r["text"] == target.to_string() && r["x"] == 14 && r["y"] == 5)
+            .expect("actual enclosed weak glyph must be naturally confirmed");
+        let record: FieldRecord = serde_json::from_value(row["evidence"].clone()).unwrap();
+        let l = &record.lines[0];
+        assert_eq!(record.lines.len(), 1);
+        assert!(l.grid.is_none());
+        let original = l.rect;
+        let primary = l
+            .layers
+            .iter()
+            .find(|p| p.kind == LayerKind::Primary)
+            .unwrap();
+        let shadow = l
+            .layers
+            .iter()
+            .find(|p| p.kind == LayerKind::Shadow)
+            .unwrap();
+        let points = effect_audit_points(l.rect)
+            .filter(|&(x, y)| primary.mask.get(x, y))
+            .collect::<Vec<_>>();
+        let tight = Rect::new(
+            points.iter().map(|p| p.0).min().unwrap(),
+            points.iter().map(|p| p.1).min().unwrap(),
+            1 + points.iter().map(|p| p.0).max().unwrap(),
+            1 + points.iter().map(|p| p.1).max().unwrap(),
+        );
+        let mut cuts = vec![(tight, false)];
+        if target == '丶' {
+            cuts.push((
+                Rect::new(tight.left, original.top, tight.right, original.bottom),
+                true,
+            ));
+        }
+        let paint = |r: &FieldRecord, t: &str, clear| {
+            render::paint(&image, r, t, &mut Target(&cat), &tables, &[], clear)
+        };
+        let expected = |x: usize, y: usize| {
+            if original.contains(x, y) {
+                paper[y * w + x]
+            } else {
+                raw[y * w + x]
+            }
+        };
+        let good = SourceRaster::from_bytes(
+            source
+                .encode_patch(&paint(&record, "", true).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(effect_audit_points(area)
+            .all(|(x, y)| good.pixel(x, y).unwrap().index == Some(expected(x, y))));
+        let same = SourceRaster::from_bytes(
+            source
+                .encode_patch(&paint(&record, &target.to_string(), false).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(same.indices.as_ref().unwrap(), &raw);
+        for (rect, horizontal_only) in cuts {
+            assert!(!effect_audit_points(rect).any(|(x, y)| shadow.mask.get(x, y)));
+            let crop_mask = |m: &PixelMask| {
+                PixelMask::new(
+                    rect,
+                    effect_audit_points(rect)
+                        .map(|(x, y)| u8::from(m.get(x, y)))
+                        .collect(),
+                )
+                .unwrap()
+            };
+            let mut forged = record.clone();
+            let f = &mut forged.lines[0];
+            f.rect = rect;
+            f.ink = crop_mask(&f.ink);
+            f.paper.rect = rect;
+            f.paper.pixels = effect_audit_points(rect)
+                .map(|(x, y)| {
+                    l.paper.pixels[(y - original.top) * original.width() + x - original.left]
+                })
+                .collect();
+            f.paper.exposed = crop_mask(&l.paper.exposed);
+            f.capacity = None;
+            f.layers.retain(|p| p.kind != LayerKind::Shadow);
+            let p = &mut f.layers[0];
+            p.mask = crop_mask(&p.mask);
+            forged.rect = rect;
+            forged.banner = None;
+            forged.continuation.clear();
+            let forged: FieldRecord =
+                serde_json::from_slice(&serde_json::to_vec(&forged).unwrap()).unwrap();
+            let err = paint(&forged, "", true)
+                .expect_err("the complete original effect cannot disappear from exchange evidence");
+            let why = if horizontal_only {
+                "证据域可能遗漏整个原图效果层"
+            } else {
+                "证据域切去原字格真实名义范围"
+            };
+            assert!(
+                err.to_string().contains(why),
+                "{target} {horizontal_only} {err:#}"
+            );
+            assert!(paint(&forged, &target.to_string(), false).is_err());
+            assert_eq!(source.indices.as_ref().unwrap(), &raw);
+        }
+    }
+}
