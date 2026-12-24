@@ -16,3 +16,6 @@ pub(crate) mod types;
 mod pipeline_source_fixture;
 
 pub(crate) mod manual;
+
+#[cfg(test)]
+mod grid_render_fixture;

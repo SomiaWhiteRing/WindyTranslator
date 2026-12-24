@@ -15,6 +15,9 @@ fn coords(r: Rect) -> impl Iterator<Item = (usize, usize)> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) enum InkStyle {
     Rows(Vec<PixelColor>),
+    /// A strictly witnessed fixed-grid column colour, never extended into an
+    /// unobserved source column or used for a different kind of field.
+    GridColumns(Vec<Option<PixelColor>>),
     System {
         source: String,
         slot: u8,
@@ -398,6 +401,29 @@ fn grid_samples(image: &ScanImage, w: &GridWitness) -> Result<Vec<(usize, usize,
         .collect()
 }
 
+fn grid_column_style(image: &ScanImage, w: &GridWitness) -> Result<InkStyle> {
+    let mut colors = vec![None; w.size as usize];
+    let mut counts = vec![0usize; w.size as usize];
+    for (x, _, c) in grid_samples(image, w)? {
+        let slot = colors.get_mut(x).context("同色格前景越界")?;
+        ensure!(
+            slot.is_none() || *slot == Some(c),
+            "同色格每列前景不是固定原色"
+        );
+        *slot = Some(c);
+        counts[x] += 1;
+    }
+    ensure!(
+        colors.iter().flatten().count() >= 2
+            && colors
+                .iter()
+                .zip(&counts)
+                .all(|(c, &n)| c.is_none() || n >= 2),
+        "缺独立同列原前景色观察"
+    );
+    Ok(InkStyle::GridColumns(colors))
+}
+
 fn source_advances(glyphs: &[GlyphRecord]) -> Result<Vec<i16>> {
     let mut steps = vec![];
     for (i, g) in glyphs.iter().enumerate() {
@@ -527,7 +553,8 @@ pub(crate) fn certify_with_peers(
                         && v.kind == VariantKind::GridObserved,
                     "同色格原字与供体证据不符"
                 );
-                style_evidence(&grid_samples(image, w)?, w.size, tables)?
+                style_evidence(&grid_samples(image, w)?, w.size, tables)
+                    .or_else(|_| grid_column_style(image, w).map(StyleEvidence::Complete))?
             } else {
                 style_for_glyph(line, letter, &colors, tables)?
             };
@@ -971,7 +998,12 @@ pub(crate) fn override_source_label(record: &mut FieldRecord, text: &str) -> Res
     record.text = text.to_owned();
     Ok(())
 }
-fn verify_original_glyphs(image: &ScanImage, line: &LineRecord, styles: &[InkStyle]) -> Result<()> {
+fn verify_original_glyphs(
+    image: &ScanImage,
+    line: &LineRecord,
+    styles: &[InkStyle],
+    tables: &SystemTables,
+) -> Result<()> {
     ensure!(
         line.glyphs.len() == line.advances.len()
             && line.glyphs.iter().map(|g| g.ch).eq(line.text.chars()),
@@ -1025,6 +1057,10 @@ fn verify_original_glyphs(image: &ScanImage, line: &LineRecord, styles: &[InkSty
                 ensure!(primary.contains_key(&(x, y)), "同色格可见原墨未被证实");
                 continue;
             }
+            ensure!(
+                !matches!(styles[si], InkStyle::GridColumns(_)),
+                "普通字格不能使用同色格供体样式"
+            );
             let color = style_color(
                 &styles[si],
                 dx.rem_euclid(16),
@@ -1053,6 +1089,10 @@ fn verify_original_glyphs(image: &ScanImage, line: &LineRecord, styles: &[InkSty
             "同色格原字码点或位置与供体证据不符"
         );
         let style = &styles[style_runs[0].context("同色格缺供体字色")?];
+        let measured = style_evidence(&grid_samples(image, w)?, w.size, tables)
+            .and_then(finish_style)
+            .or_else(|_| grid_column_style(image, w))?;
+        ensure!(*style == measured, "同色格色层并非原供体的确定性独立证明");
         for (x, y, p) in grid_samples(image, w)? {
             let c = style_color(style, x as i32, y as i32)?;
             ensure!(
@@ -1077,6 +1117,15 @@ fn verify_record_with_peers(
             && !r.styles.is_empty(),
         "字段源范围不符"
     );
+    if r.lines.iter().any(|l| l.grid.is_some()) {
+        ensure!(
+            r.lines.len() == 1
+                && r.inline_art.is_empty()
+                && r.banner.is_none()
+                && r.continuation.is_empty(),
+            "同色格不能与其他原始物理格拼接"
+        );
+    }
     if let Some(label) = &r.user_label {
         ensure!(r.text == *label, "人工原文标签不一致");
         validate_user_label(r, label)?;
@@ -1090,7 +1139,7 @@ fn verify_record_with_peers(
     for line in &r.lines {
         ensure!(r.rect.contains_rect(line.rect), "行超出字段");
         validate_line_record(image, line, tables, &r.source, resolver)?;
-        verify_original_glyphs(image, line, &r.styles)?;
+        verify_original_glyphs(image, line, &r.styles, tables)?;
         for run in &line.styles {
             ensure!(
                 run.start < run.end
@@ -1214,6 +1263,13 @@ fn verify_record_with_peers(
                 !v.is_empty() && v.iter().all(|&c| exact_color(image, c)),
                 "无效原行墨色"
             ),
+            InkStyle::GridColumns(v) => ensure!(
+                r.lines.len() == 1
+                    && r.lines[0].grid.is_some()
+                    && !v.is_empty()
+                    && v.iter().flatten().all(|&c| exact_color(image, c)),
+                "无效的原格前景列色"
+            ),
             InkStyle::Tile {
                 width,
                 height,
@@ -1309,6 +1365,11 @@ fn style_color(s: &InkStyle, x: i32, y: i32) -> Result<PixelColor> {
         InkStyle::Rows(v) => *v
             .get(y.clamp(0, v.len().saturating_sub(1) as i32) as usize)
             .context("墨色为空")?,
+        InkStyle::GridColumns(v) => v
+            .get(usize::try_from(x)?)
+            .copied()
+            .flatten()
+            .context("译字需要源格从未观察的前景列色")?,
         InkStyle::Tile {
             width,
             height,
