@@ -1226,6 +1226,171 @@ fn gap_marks(im: &ScanImage, mut line: Line, catalog: &super::glyph::GlyphCatalo
     }
     line
 }
+/// Legacy 12-pixel proportional type can put a terminal dot one row below
+/// its ordinary baseline; a 2×2 raised centre dot occupies a six-pixel
+/// advance. Neither can seed localization. Bind tiny imprints to complete
+/// adjacent original cells, and retain wrong-position near-misses as unread.
+fn metric_marks(im: &ScanImage, mut line: Line) -> Line {
+    let size = line.size;
+    if size != 12
+        || line.strip
+        || line.top < 0
+        || line.top + 12 > im.height as i32
+        || line
+            .letters
+            .iter()
+            .filter(|l| {
+                l.hit.shape.anchor
+                    && !l.unresolved
+                    && l.ch().is_some_and(char::is_alphanumeric)
+                    && l.variant.as_ref().is_some_and(|v| v.face == 3)
+            })
+            .count()
+            < 2
+    {
+        return line;
+    }
+    let y = line.top as usize;
+    let known = line
+        .letters
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.hit.shape.area > 0)
+        .map(|(i, _)| i)
+        .collect::<Vec<_>>();
+    for (k, &i) in known.iter().enumerate().rev() {
+        let a = &line.letters[i];
+        let Some(v) = &a.variant else { continue };
+        if a.unresolved || v.face != 3 || a.dy != 0 || a.hit.top != line.top {
+            continue;
+        }
+        let Some(x) = usize::try_from(a.end())
+            .ok()
+            .filter(|&q| q >= a.hit.right && q < im.width)
+        else {
+            continue;
+        };
+        let j = known.get(k + 1).copied();
+        let next = j.map(|j| &line.letters[j]);
+        if next.is_some_and(|b| {
+            b.unresolved
+                || b.dy != 0
+                || b.hit.top != line.top
+                || b.variant.as_ref().is_none_or(|u| u.face != v.face)
+        }) {
+            continue;
+        }
+        if line.letters[i + 1..j.unwrap_or(line.letters.len())]
+            .iter()
+            .any(|g| {
+                g.hit.shape.area > 0
+                    || g.ch()
+                        .is_none_or(|ch| !ch.is_whitespace() && ch != super::fields::UNKNOWN)
+            })
+        {
+            continue;
+        }
+        let gap = next.map(|b| b.origin() - x as i32);
+        let middle = gap == Some(6);
+        let period = (v.ch.is_ascii_digit() || v.ch == '%')
+            && (gap.is_none() || gap == Some(1) || gap == Some(2))
+            || gap == Some(2) && v.ch.is_alphanumeric();
+        if !middle && !period {
+            continue;
+        }
+        let end = next.map_or_else(
+            || (x + 2).min(im.width),
+            |b| b.hit.left.min(b.origin().max(0) as usize),
+        );
+        if end <= x || end - x > 12 || (middle && end - x < 5) {
+            continue;
+        }
+        let mut colors = BTreeSet::new();
+        for xx in a.hit.left..a.hit.right {
+            for dy in 0..12 {
+                if glyph_ink_at(&a.hit, xx, y + dy) {
+                    colors.insert(index_or_rgba(im, xx, y + dy));
+                }
+            }
+        }
+        if colors.len() != 1 {
+            continue;
+        }
+        let color = *colors.first().unwrap();
+        if next.is_some_and(|b| {
+            (b.hit.left..b.hit.right).any(|xx| {
+                (0..12).any(|dy| {
+                    glyph_ink_at(&b.hit, xx, y + dy) && index_or_rgba(im, xx, y + dy) != color
+                })
+            })
+        }) {
+            continue;
+        }
+        let imprints = (x..end)
+            .map(|xx| {
+                (0..12).fold(0u16, |col, dy| {
+                    col | (u16::from(index_or_rgba(im, xx, y + dy) == color) << dy)
+                })
+            })
+            .collect::<Vec<_>>();
+        let Some(lo) = imprints.iter().position(|&col| col != 0) else {
+            continue;
+        };
+        let hi = imprints.iter().rposition(|&col| col != 0).unwrap() + 1;
+        let c = &imprints[lo..hi];
+        let (ch, adv) = if middle && lo == 1 && c == [3 << 5, 3 << 5] {
+            ('・', 6)
+        } else if period && lo < 2 && c.len() == 1 && matches!(c[0], 512 | 1024) {
+            ('.', lo + 1)
+        } else {
+            // Do not certify a surviving numerical prefix while quietly
+            // throwing away an observed near-period in its margin.
+            if (period || middle) && c.iter().map(|x| x.count_ones()).sum::<u32>() <= 4 {
+                line.unread.push(Rect::new(x + lo, y, x + hi, y + 12));
+            }
+            continue;
+        };
+        if next.is_some() && !middle && gap.is_none_or(|w| w < adv as i32 || w > 2) {
+            continue;
+        }
+        let v = GlyphVariant {
+            face: v.face,
+            ch,
+            bearing: lo as i16,
+            advance: adv as i16,
+            bold: v.bold,
+            cropped_bottom: vec![],
+            missing_column: 0,
+            kind: VariantKind::Exact,
+        };
+        let g = Letter {
+            hit: GlyphHit {
+                top: line.top,
+                baseline: line.top,
+                line_size: size,
+                left: x + lo,
+                right: x + hi,
+                shape: Arc::new(GlyphShape {
+                    height: size,
+                    columns: c.to_vec(),
+                    variants: vec![v.clone()],
+                    area: c.iter().map(|m| m.count_ones() as usize).sum(),
+                    anchor: false,
+                    clipped: false,
+                }),
+                planes: vec![],
+            },
+            variant: Some(v),
+            dy: 0,
+            unresolved: false,
+        };
+        let r = Rect::new(x, y, end, y + 12);
+        line.letters
+            .splice(i + 1..j.unwrap_or(line.letters.len()), [g]);
+        line.unread.retain(|q| !r.contains_rect(*q));
+    }
+    line
+}
 fn aligned_runs(im: &ScanImage, mut lines: Vec<Line>) -> Vec<Line> {
     lines.sort_by_key(|l| (l.top, l.size, l.letters[0].hit.left));
     let mut support = BTreeMap::<(u8, i32, i32), BTreeSet<i32>>::new();
@@ -2113,7 +2278,7 @@ pub(super) fn join(
     }
     let joined = aligned_runs(im, stepped(lines))
         .into_iter()
-        .map(|l| gap_marks(im, l, catalog))
+        .map(|l| metric_marks(im, gap_marks(im, l, catalog)))
         .collect();
     let mut lines: Vec<_> = fixed_strip(repeated_art(im, joined, catalog), im)
         .into_iter()
@@ -2181,6 +2346,76 @@ mod initial_tests {
             height: 12,
             columns: cols,
         }
+    }
+    #[test]
+    fn proportional_marks_are_measured_from_real_source_neighbors_not_standalone_dots() {
+        use super::super::{fields, paper};
+        let cells = [('森', 2), ('高', 3), ('2', 7), ('道', 11)].map(|(c, s)| {
+            let mut g = test_cell(c, s);
+            g.face = 3;
+            g
+        });
+        let catalog = GlyphCatalog::from_cells(cells.to_vec(), vec![]);
+        let raster = |letters: &[(usize, usize)], marks: &[(usize, usize)]| {
+            let (w, h, top) = (100, 24, 5);
+            let pal = vec![[35, 47, 52, 255], [203, 222, 194, 255]];
+            let mut ix = vec![0u8; w * h];
+            for &(i, x) in letters {
+                for (dx, &bits) in cells[i].columns.iter().enumerate() {
+                    for dy in 0..12 {
+                        if bits & (1 << dy) != 0 {
+                            ix[(top + dy) * w + x + dx] = 1;
+                        }
+                    }
+                }
+            }
+            for &(x, y) in marks {
+                ix[(top + y) * w + x] = 1;
+            }
+            ScanImage::new(
+                w,
+                h,
+                ix.iter().map(|&i| pal[usize::from(i)]).collect(),
+                Some(ix),
+                pal,
+                true,
+                FrameTransform {
+                    origin_x: 0,
+                    origin_y: 0,
+                    scale: 1,
+                },
+            )
+            .unwrap()
+        };
+        let scan = |im: &ScanImage| {
+            let h = locator::locate(im, &catalog).unwrap();
+            let ls = join(im, &h, &catalog).unwrap();
+            let ps = ls
+                .iter()
+                .map(|l| paper::prove_line(im, l, &SystemTables::default(), "metric"))
+                .collect();
+            fields::fields(im, ps, &[]).unwrap()
+        };
+        let before = [(0, 10), (1, 22), (2, 34)];
+        for dy in [9, 10] {
+            let f = scan(&raster(&before, &[(47, dy)]));
+            assert_eq!(f.len(), 1);
+            assert_eq!(f[0].text, "森高2.");
+            assert_eq!(f[0].status, FieldStatus::Confirmed, "{:?}", f[0].issues);
+            let q = &f[0].lines[0];
+            assert!(q.ink.get(47, 5 + dy));
+            assert_eq!(q.line.letters.last().unwrap().hit.shape.area, 1);
+        }
+        let ls = [(0, 10), (1, 22), (3, 40)];
+        let good = [(35, 5), (36, 5), (35, 6), (36, 6)];
+        let f = scan(&raster(&ls, &good));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].text, "森高・道");
+        assert_eq!(f[0].status, FieldStatus::Confirmed, "{:?}", f[0].issues);
+        let wrong = scan(&raster(&before, &[(47, 4)]));
+        assert!(!wrong.iter().any(|q| q.status == FieldStatus::Confirmed));
+        let weak = scan(&raster(&[], &good));
+        assert!(weak.is_empty());
     }
     #[test]
     fn clipped_first_imprint_uses_retained_source_shadow_without_reconstructing_missing_ink() {
