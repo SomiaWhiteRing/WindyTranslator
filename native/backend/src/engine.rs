@@ -313,23 +313,17 @@ pub(crate) fn export_args<'a>(code: &'a str, scope: &Value) -> Vec<&'a str> {
 fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> Result<()> {
     let temp = tempfile::tempdir_in(&p.game)?;
     let stage = temp.path();
+    let lcf_snapshot = crate::legacy_picture::runtime::lcf_identity(p)?;
     lcf_copy(&p.game, stage)?;
+    ensure!(
+        crate::legacy_picture::runtime::lcf_identity(p)? == lcf_snapshot,
+        "原工程在复制实际帧数据时已变化"
+    );
     let scope = &cfg["pro_mode_settings"]["export_scope"];
     let mut args = export_args(code, scope);
     let full = stage.join("FullScopeScripts");
     let frame_index = stage.join("frames.json");
-    let inv = [
-        "-export",
-        "-pictureframes",
-        frame_index.to_str().context("无效路径")?,
-        "-inventoryscripts",
-        full.to_str().context("无效路径")?,
-        "-readcode",
-        code,
-        "-filereadcode",
-        code,
-        "-miscreadcode",
-        code,
+    let scope_args = [
         "-mapnames",
         "Y",
         "-mapeventnames",
@@ -342,13 +336,35 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
         "Y",
         "-troopnames",
         "Y",
-    ];
-    if let Err(err) = rewrite(modules, stage, &inv, false) {
-        out.log(&err.to_string());
-    }
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let frames = crate::legacy_picture::project_scan::load_references(
+        &frame_index,
+        code,
+        Some((&full, scope_args)),
+        None,
+        |args| {
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            rewrite(modules, stage, &args, false)
+        },
+    )?;
     let mut inventory = supplement::inventory(p, &full, scope)?;
     let picture_folder = stage.join("WindyPictureText");
-    let records = recognition::prepare(p, modules, &picture_folder, out)?;
+    let japanese = crate::legacy_picture::runtime::japanese_source(
+        cfg["translate_config"]["source_language"]
+            .as_str()
+            .unwrap_or("日语"),
+    );
+    let (records, picture_snapshot) = crate::legacy_picture::runtime::prepare(
+        p,
+        modules,
+        &picture_folder,
+        code,
+        japanese,
+        frames.usages,
+        out,
+    )?;
     let index = picture_folder.join("blocks.json");
     if index.is_file() {
         args.extend(["-pictureblocks", index.to_str().context("无效路径")?]);
@@ -376,6 +392,11 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
     if picture_folder.exists() {
         scripts::copy_tree(&picture_folder, &scripts.join("PictureText"))?;
     }
+    picture_snapshot.verify(p, modules, code)?;
+    ensure!(
+        crate::legacy_picture::runtime::lcf_identity(p)? == lcf_snapshot,
+        "实际帧/源工程在导出时变化，请重试"
+    );
     publish(p, &scripts)?;
     if let Ok(time) = fs::metadata(p.game.join("StringScripts_Origin"))?.created() {
         if let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) {
@@ -386,7 +407,8 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
     save(&p.pictures.join("inventory.json"), &records)?;
     let mut settings = object(&p.settings())?;
     let rec = &mut settings["game_paths"][&p.key];
-    rec["picture_text_scan_schema"] = 1.into();
+    rec["picture_text_scan_schema"] = crate::legacy_picture::runtime::SCHEMA.into();
+    rec["picture_source_japanese"] = japanese.into();
     rec["picture_catalog_pending"] = true.into();
     save(&p.settings(), &settings)
 }
@@ -426,10 +448,58 @@ pub fn publish(p: &Paths, scripts: &Path) -> Result<()> {
     }
     Ok(())
 }
-fn rename(p: &Paths, modules: &Path, code: &str) -> Result<()> {
+fn rename(p: &Paths, modules: &Path, code: &str, out: &Events) -> Result<()> {
+    let saved_layout = object(&p.scripts.join("PictureText/layout.json"))?;
+    let active = crate::legacy_picture::runtime::active_layout(&saved_layout);
+    let snapshot = if active {
+        ensure!(
+            object(&p.game.join("StringScripts_Origin/PictureText/layout.json"))? == saved_layout,
+            "实际原始脚本与当前新布局不一致"
+        );
+        Some(crate::legacy_picture::runtime::SourceSnapshot::capture(
+            p, modules, code,
+        )?)
+    } else {
+        None
+    };
+    let lcf_snapshot = crate::legacy_picture::runtime::lcf_identity(p)?;
     let dir = tempfile::tempdir_in(&p.game)?;
     let stage = dir.path();
     let files = lcf_copy(&p.game, stage)?;
+    // RPGRewriter -F enumerates physical resource directories, not just
+    // the LCF references. Match the original flow by staging those files
+    // before asking for its actual filename list.
+    let mut resources = vec![];
+    for folder in [
+        "Backdrop",
+        "Battle",
+        "Battle2",
+        "BattleCharSet",
+        "BattleWeapon",
+        "CharSet",
+        "ChipSet",
+        "FaceSet",
+        "Frame",
+        "GameOver",
+        "Monster",
+        "Movie",
+        "Music",
+        "Panorama",
+        "Picture",
+        "Sound",
+        "System",
+        "System2",
+        "Title",
+    ] {
+        let src = p.game.join(folder);
+        if src.is_dir() {
+            scripts::copy_tree(&src, &stage.join(folder))?;
+            resources.push(folder);
+        }
+    }
+    let staged_sources = snapshot.as_ref()
+        .map(|_| crate::legacy_picture::runtime::capture_stage_rename_sources(stage))
+        .transpose()?;
     rewrite(
         modules,
         stage,
@@ -465,34 +535,6 @@ fn rename(p: &Paths, modules: &Path, code: &str) -> Result<()> {
         input.push_str("\r\n");
     }
     fs::write(stage.join("input.txt"), input.as_bytes())?;
-    let mut resources = vec![];
-    for folder in [
-        "Backdrop",
-        "Battle",
-        "Battle2",
-        "BattleCharSet",
-        "BattleWeapon",
-        "CharSet",
-        "ChipSet",
-        "FaceSet",
-        "Frame",
-        "GameOver",
-        "Monster",
-        "Movie",
-        "Music",
-        "Panorama",
-        "Picture",
-        "Sound",
-        "System",
-        "System2",
-        "Title",
-    ] {
-        let src = p.game.join(folder);
-        if src.is_dir() {
-            scripts::copy_tree(&src, &stage.join(folder))?;
-            resources.push(folder);
-        }
-    }
     rewrite(
         modules,
         stage,
@@ -524,13 +566,10 @@ fn rename(p: &Paths, modules: &Path, code: &str) -> Result<()> {
             changed.insert(f, bytes);
         }
     }
-    let mut paths = object(&p.pictures.join("filenames.json"))?;
-    let inv = object(&p.pictures.join("inventory.json"))?;
     let mut todo = resources
         .into_iter()
         .map(|f| stage.join(f))
         .collect::<Vec<_>>();
-    let mut names = std::collections::HashMap::<String, Vec<String>>::new();
     while let Some(dir) = todo.pop() {
         for e in fs::read_dir(dir)? {
             let item = e?;
@@ -542,40 +581,76 @@ fn rename(p: &Paths, modules: &Path, code: &str) -> Result<()> {
             let rel = f.strip_prefix(stage)?;
             let dest = p.game.join(rel);
             if !dest.exists() {
-                let bytes = fs::read(&f)?;
-                let name = rel.to_string_lossy().replace('\\', "/");
-                let key = name
-                    .strip_prefix("Picture/")
-                    .filter(|t| !t.contains('/'))
-                    .unwrap_or(&name);
-                names
-                    .entry(crate::raster::fingerprint(&bytes))
-                    .or_default()
-                    .push(key.to_string());
-                changed.insert(dest, bytes);
-            }
-        }
-    }
-    for (name, r) in map(&inv) {
-        let now = paths[name].as_str().unwrap_or(name);
-        let rel = if now.contains('/') {
-            now.to_string()
-        } else {
-            format!("Picture/{now}")
-        };
-        if !child(stage, &rel)?.is_file() {
-            if let Some([path]) = names.get(s(&r["source"])).map(Vec::as_slice) {
-                paths[name] = path.clone().into();
+                changed.insert(dest, fs::read(&f)?);
             }
         }
     }
     changed.insert(p.game.join("input.txt"), input.into_bytes());
-    if !names.is_empty() {
-        changed.insert(
-            p.pictures.join("filenames.json"),
-            serde_json::to_vec(&paths)?,
+    if let Some(snapshot) = snapshot {
+        let (catalog, names, aliases) = crate::legacy_picture::runtime::stage_rename_catalog(
+            p,
+            stage,
+            modules,
+            code,
+            &saved_layout,
+            staged_sources.as_ref().context("缺少重命名临时原图身份")?,
+            out,
+        )?;
+        // Raw inventory apart from already recorded writeback/status must
+        // also stay equal. The new actual filename and its extensionless
+        // alias are the only allowable layout mutations.
+        let previous_inventory = object(&p.pictures.join("inventory.json"))?;
+        let mut inventory = serde_json::to_value(&catalog.inventory)?;
+        ensure!(
+            map(&inventory).count() == map(&previous_inventory).count(),
+            "重命名后原图片源集合变化"
         );
+        for (name, row) in inventory.as_object_mut().unwrap() {
+            let mut previous = previous_inventory[name].clone();
+            let old = previous.as_object_mut().context("缺少原图片记录")?;
+            let wb = old.remove("writeback");
+            let result = old.remove("result");
+            ensure!(&previous == row, "重命名后实际图片记录变化：{name}");
+            if let Some(v) = wb {
+                row["writeback"] = v;
+            }
+            if let Some(v) = result {
+                row["result"] = v;
+            }
+        }
+        for root in [&p.scripts, &p.game.join("StringScripts_Origin")] {
+            let folder = root.join("PictureText");
+            changed.insert(
+                folder.join("layout.json"),
+                serde_json::to_vec_pretty(&catalog.layout)?,
+            );
+            changed.insert(
+                folder.join("blocks.json"),
+                serde_json::to_vec_pretty(&catalog.blocks)?,
+            );
+            changed.insert(
+                folder.join("pending.json"),
+                serde_json::to_vec_pretty(&catalog.pending)?,
+            );
+        }
+        changed.insert(
+            p.pictures.join("inventory.json"),
+            serde_json::to_vec(&inventory)?,
+        );
+        changed.insert(
+            p.pictures.join("filenames_v3.json"),
+            serde_json::to_vec(&names)?,
+        );
+        changed.insert(
+            p.pictures.join("renamed_sources_v3.json"),
+            serde_json::to_vec(&aliases)?,
+        );
+        snapshot.verify(p, modules, code)?;
     }
+    ensure!(
+        crate::legacy_picture::runtime::lcf_identity(p)? == lcf_snapshot,
+        "原工程在重写文件名期间已变化"
+    );
     commit(changed)
 }
 fn import(
@@ -588,7 +663,13 @@ fn import(
 ) -> Result<()> {
     let temp = tempfile::tempdir_in(&p.game)?;
     let dir = temp.path();
+    let lcf_snapshot = crate::legacy_picture::runtime::lcf_identity(p)?;
     let paths = lcf_copy(&p.game, dir)?;
+    ensure!(
+        crate::legacy_picture::runtime::lcf_identity(p)? == lcf_snapshot,
+        "原工程在复制实际帧数据时已变化"
+    );
+    let mut picture_guard = None;
     let scripts = dir.join("StringScripts");
     scripts::copy_tree(&p.scripts, &scripts)?;
     let mut changes = BTreeMap::new();
@@ -611,18 +692,23 @@ fn import(
     }
     if p.scripts.join("PictureText/layout.json").exists() {
         let mut project = Project::open(p)?;
-        project.album.read_scripts(p, &project.catalog)?;
-        let mut glyphs = Glyphs::new(p, modules, target, settings::language(cfg));
-        let plan = import_images::Plan::inspect(&project, &mut glyphs, false, true, out)?;
-        let count = plan
-            .outcomes
-            .values()
-            .filter(|(action, _)| matches!(*action, "skip" | "mixed"))
-            .count();
-        if count > 0 {
-            out.log(&format!("本次导入有{count}张图片需要核对。"));
+        if project.album.stale {
+            out.log("旧图片布局已失效。本次只导入普通文本；请重新识别图片文字后再应用新图片译文。");
+        } else {
+            project.album.read_scripts(p, &project.catalog)?;
+            let mut glyphs = Glyphs::new(p, modules, target, settings::language(cfg));
+            let plan = import_images::Plan::inspect(&project, &mut glyphs, false, true, out)?;
+            let count = plan
+                .outcomes
+                .values()
+                .filter(|(action, _)| matches!(*action, "skip" | "mixed"))
+                .count();
+            if count > 0 {
+                out.log(&format!("本次导入有{count}张图片需要核对。"));
+            }
+            picture_guard = Some(plan.guard);
+            changes.extend(plan.files);
         }
-        changes.extend(plan.files);
     }
     if target != src {
         fs::write(dir.join(".windy-encoding-input.txt"), "")?;
@@ -747,6 +833,13 @@ fn import(
     let mut config = object(&p.settings())?;
     config["game_paths"][&p.key]["source_encoding"] = target.into();
     changes.insert(p.settings(), serde_json::to_vec_pretty(&config)?);
+    ensure!(
+        crate::legacy_picture::runtime::lcf_identity(p)? == lcf_snapshot,
+        "原工程在导入提交前已变化"
+    );
+    if let Some(guard) = picture_guard {
+        guard.verify(p, modules)?;
+    }
     commit(changes)
 }
 pub fn task(
@@ -799,7 +892,7 @@ pub fn task(
         }
         "rename" if target == "65001" => out.status("已保留原文件名"),
         "rename" => {
-            rename(p, modules, &src)?;
+            rename(p, modules, &src, out)?;
             out.status("文件名重写完成");
         }
         _ => bail!("不支持该引擎任务：{name}"),

@@ -1,6 +1,8 @@
 use super::*;
+use crate::legacy_picture::{native_source::SourceRaster, native_source_types::Rect, runtime};
 use crate::raster::{self, num, rect, Glyphs, Raster};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use indexmap::IndexMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const LABELS: [(&str, &str); 23] = [
     ("missing-reference", "脚本缺少图片文字"),
@@ -143,6 +145,7 @@ pub struct Editor {
     drag: Option<BoxDrag>,
     image_size: [i32; 2],
     glyphs: Glyphs,
+    verified: Option<runtime::VerifiedCatalog>,
     multi: BTreeSet<String>,
     selected: BTreeSet<usize>,
     fields: Vec<(String, [i32; 4], String)>,
@@ -154,7 +157,7 @@ pub struct Editor {
     errors: HashMap<String, String>,
     pending: usize,
     modules: PathBuf,
-    edits: Vec<correction::Regions>,
+    edits: Vec<correction::ManualEdit>,
     original_text: String,
 }
 impl Editor {
@@ -165,6 +168,7 @@ impl Editor {
         lang: &str,
         result: bool,
     ) -> Result<Self> {
+        ensure!(!p.album.stale, "旧图片布局已失效，请重新导出图片文字");
         if !p.album.loaded
             && !result
             && p.album.grouped.len() > 14
@@ -199,6 +203,7 @@ impl Editor {
             drag: None,
             image_size: [0; 2],
             glyphs: Glyphs::new(&p.paths, modules, enc, lang),
+            verified: None,
             multi: BTreeSet::new(),
             selected: BTreeSet::new(),
             fields: vec![],
@@ -448,7 +453,12 @@ impl Editor {
                 .iter()
                 .map(|k| {
                     let r = &a.layout["assets"][k];
-                    (k.clone(), bounds(r), raster::strip_colors(s(&r["text"])))
+                    (
+                        k.clone(),
+                        bounds(r),
+                        crate::legacy_picture::selection::reading(r)
+                            .unwrap_or_else(|_| raster::strip_colors(s(&r["text"]))),
+                    )
                 })
                 .collect();
             for hint in list(&a.records[name]["candidates"]) {
@@ -618,31 +628,110 @@ impl Editor {
             return;
         }
         let result = (|| -> Result<_> {
-            let mut img = Raster::read(&raster::path(p, &self.name, self.mode == 3)?)?;
-            self.image_size = [img.image.width() as i32, img.image.height() as i32];
             if matches!(self.mode, 1 | 2) {
+                // No simplified per-field renderer: preview the same complete
+                // original-authorized numeric plan used by staged imports.
+                let current_lcf = runtime::lcf_identity(&p.paths)?;
+                if self.verified.as_ref().is_none_or(|v| {
+                    v.catalog.layout != p.album.layout
+                        || v.lcf != current_lcf
+                        || v.snapshot.verify(&p.paths, &self.modules, &v.code).is_err()
+                }) {
+                    self.glyphs.invalidate_legacy();
+                    self.verified = Some(runtime::verify_live_catalog(
+                        &p.paths,
+                        &self.modules,
+                        &p.album.layout,
+                        out,
+                    )?);
+                }
+                let native =
+                    SourceRaster::from_bytes(std::fs::read(raster::path(p, &self.name, false)?)?)?;
+                let mut targets = BTreeMap::new();
+                let mut places = IndexMap::new();
                 for k in &self.ids {
-                    let r = &p.album.layout["assets"][k];
-                    let value = self.value(p, k).to_owned();
-                    if self.mode == 2 && value == r["text"] && self.places[k].is_null() {
-                        continue;
-                    }
-                    let fit = self.fit(p, &self.name);
-                    if let Err(e) = img.draw(
-                        r,
-                        &value,
-                        &self.places[k],
-                        &mut self.glyphs,
-                        self.mode == 1,
-                        fit,
-                    ) {
-                        self.errors.insert(k.clone(), e.to_string());
-                    } else if self.mode == 2 {
-                        self.errors.remove(k);
+                    let row = &p.album.layout["assets"][k];
+                    targets.insert(
+                        k.clone(),
+                        if self.mode == 1 {
+                            s(&row["text"]).into()
+                        } else {
+                            self.value(p, k).to_owned()
+                        },
+                    );
+                    if self.mode == 2 && self.places[k].is_object() {
+                        places.insert(k.clone(), self.places[k].clone());
                     }
                 }
+                let fit = self.fit(p, &self.name);
+                let protected = list(&p.album.decisions[&self.name]["protected"])
+                    .iter()
+                    .map(|v| {
+                        let [l, t, r, b]: [usize; 4] = serde_json::from_value(v.clone())?;
+                        let rect = Rect::new(l, t, r, b);
+                        ensure!(rect.within(native.width, native.height), "无效保护区域");
+                        Ok(rect)
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let verified = self.verified.as_ref().unwrap();
+                let table = self.glyphs.legacy_table(
+                    verified
+                        .catalog
+                        .assets_by_resource
+                        .get(&self.name)
+                        .into_iter()
+                        .flatten()
+                        .map(|id| {
+                            let r = &verified.catalog.layout["assets"][id];
+                            (
+                                r,
+                                targets.get(id).map(String::as_str).unwrap_or(s(&r["text"])),
+                            )
+                        }),
+                )?;
+                let plan = runtime::render_resource(
+                    &verified.catalog,
+                    &self.name,
+                    &native,
+                    &targets,
+                    &places,
+                    table,
+                    fit,
+                    &protected,
+                    self.mode == 1,
+                );
+                let output = match plan {
+                    Ok(v) => {
+                        for k in &self.ids {
+                            self.errors.remove(k);
+                        }
+                        for (k, e) in v.errors {
+                            self.errors.insert(k, e);
+                        }
+                        if let Some(bytes) = v.bytes {
+                            SourceRaster::from_bytes(bytes)?
+                        } else {
+                            native
+                        }
+                    }
+                    Err(e) => {
+                        for k in &self.ids {
+                            self.errors.insert(k.clone(), e.to_string());
+                        }
+                        native
+                    }
+                };
+                self.image_size = [output.width as i32, output.height as i32];
+                let rgba = output.rgba.iter().flatten().copied().collect();
+                Ok(
+                    image::RgbaImage::from_raw(output.width as u32, output.height as u32, rgba)
+                        .context("无效原生预览")?,
+                )
+            } else {
+                let img = Raster::read(&raster::path(p, &self.name, self.mode == 3)?)?;
+                self.image_size = [img.image.width() as i32, img.image.height() as i32];
+                Ok(img.image)
             }
-            Ok(img.image)
         })();
         if self.page == 0 {
             self.info(p, out);
@@ -660,7 +749,7 @@ impl Editor {
         if op == "undo" {
             self.edits.pop();
         } else {
-            let previous = self.edits.last().unwrap_or(&initial);
+            let previous = self.edits.last().map(|e| &e.rows).unwrap_or(&initial);
             let keys = self
                 .selected
                 .iter()
@@ -679,21 +768,30 @@ impl Editor {
                 p,
                 &self.name,
                 previous,
+                self.edits.last(),
                 op,
                 &keys,
                 area,
                 &self.text,
                 cursor,
                 &self.modules,
+                out,
             )?;
-            if &next != previous {
+            if &next.rows != previous || op == "rescan" {
                 self.edits.push(next);
             }
         }
-        let next = self.edits.last().unwrap_or(&initial);
+        let next = self.edits.last().map(|e| &e.rows).unwrap_or(&initial);
         self.fields = next
             .iter()
-            .map(|(k, r)| (k.clone(), bounds(r), raster::strip_colors(s(&r["text"]))))
+            .map(|(k, r)| {
+                (
+                    k.clone(),
+                    bounds(r),
+                    crate::legacy_picture::selection::reading(r)
+                        .unwrap_or_else(|_| raster::strip_colors(s(&r["text"]))),
+                )
+            })
             .collect();
         self.fields.sort_by_key(|f| (f.1[1], f.1[0]));
         self.selection = None;
@@ -894,7 +992,7 @@ impl Editor {
                     )?;
                 }
                 if let Some(changes) = self.edits.last() {
-                    correction::publish(p, &n, changes)?;
+                    correction::publish(p, &n, changes, &self.modules, out)?;
                 }
                 self.edits.clear();
                 if m["advance"] == true {
@@ -996,7 +1094,7 @@ impl Editor {
                         }
                     }
                 }
-                save(&p.paths.pictures.join("decisions.json"), &decisions)?;
+                save(&p.paths.pictures.join("decisions_v3.json"), &decisions)?;
                 return Ok(Effect::Saved);
             }
             "restore" => {

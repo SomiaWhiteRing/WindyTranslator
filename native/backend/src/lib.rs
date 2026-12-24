@@ -7,6 +7,9 @@ pub mod dictionary;
 mod engine;
 mod fonts;
 mod import_images;
+// Original f788 direct reader/renderer with independent physical write authority.
+#[allow(dead_code)]
+pub(crate) mod legacy_picture;
 mod marshal;
 mod other;
 pub mod pairs;
@@ -14,7 +17,6 @@ mod photos;
 mod picture_upgrade;
 pub mod project;
 mod raster;
-mod recognition;
 pub mod scripts;
 mod settings;
 pub mod storage;
@@ -346,6 +348,9 @@ impl Session {
                             continue;
                         }
                         let id = s(&meta["picture_id"]);
+                        if !id.is_empty() && p.album.layout["assets"].get(id).is_none() {
+                            continue;
+                        }
                         let f = s(&p.album.layout["assets"][id]["file"]);
                         if !id.is_empty()
                             && matches!(
@@ -384,8 +389,8 @@ impl Session {
             "easy_flow" => {
                 let steps = [
                     ("initialize", "初始化"),
-                    ("export", "导出文本"),
                     ("rename", "重写文件名"),
+                    ("export", "导出文本"),
                     ("create_json", "制作JSON文件"),
                     ("generate_dictionary", "生成世界观字典"),
                     ("translate", "翻译JSON文件"),

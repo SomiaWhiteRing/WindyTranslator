@@ -17,7 +17,8 @@ STAMP = TARGET / "launcher-inputs.json"
 
 
 def _inputs():
-    files = [ROOT / "RELEASE.md", ROOT / "assets/icon.ico", ROOT / "native/backend/defaults.json"]
+    files = [ROOT / "RELEASE.md", ROOT / "assets/icon.ico", ROOT / "native/backend/defaults.json",
+             ROOT / "scripts/compile_desktop.py", ROOT / "scripts/native_build_environment.py"]
     for name in ("desktop", "backend", "project_index"):
         crate = ROOT / "native" / name
         files.extend(crate.glob("Cargo.*"))
@@ -37,6 +38,14 @@ def _inputs():
 def _environment():
     env = dict(os.environ, CARGO_TARGET_DIR=str(TARGET))
     env.setdefault("CARGO_BUILD_JOBS", "4")
+    if os.name == "nt":
+        # Bundled FreeType's published MSVC source requires the locked
+        # registry zlib headers, including ordinary desktop builds.
+        if __package__:
+            from .native_build_environment import windows_overrides
+        else:
+            from native_build_environment import windows_overrides
+        env.update(windows_overrides(env))
     return env
 
 

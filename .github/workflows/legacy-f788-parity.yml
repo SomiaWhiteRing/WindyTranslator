@@ -1,0 +1,306 @@
+name: Original f788 direct migration acceptance (development branch only)
+
+on:
+  push:
+    branches: [legacy-f788-direct-port]
+    paths:
+      - '.github/workflows/legacy-f788-parity.yml'
+      - 'native/backend/src/**'
+      - 'native/desktop/**'
+      - 'scripts/build_picture_test_package.py'
+      - 'scripts/test_picture_migration_package.py'
+      - 'scripts/compile_desktop.py'
+      - 'scripts/generate_build_info.py'
+      - 'native/backend/tests/**'
+      - 'native/backend/Cargo.toml'
+      - 'native/desktop/Cargo.lock'
+      - 'scripts/test_legacy_picture*_oracle.py'
+      - 'scripts/native_build_environment.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-f788-parity-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  original-reader:
+    if: github.ref == 'refs/heads/legacy-f788-direct-port'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /RELEASE.md
+            /native/
+            /scripts/test_legacy_picture*_oracle.py
+            /scripts/native_build_environment.py
+            /modules/PictureFonts/
+            /modules/EasyRPG/Player.exe
+            /modules/RPGRewriter/RPGRewriter.exe
+            /modules/RPGRewriter/Newtonsoft.Json.dll
+            /assets/icon.ico
+            /scripts/compile_desktop.py
+            /scripts/generate_build_info.py
+            /scripts/build_picture_test_package.py
+            /scripts/test_picture_migration_package.py
+      - uses: actions/checkout@v4
+        with:
+          ref: f788f226632c3a51559a296a7ea30961b134e8eb
+          path: original-reader
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.gitattributes
+            /.gitignore
+            /core/
+            /modules/PictureFonts/
+            /modules/PictureScan/picture_scan.dll
+            /modules/EasyRPG/Player.exe
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.6'
+      - name: Verify exact historical Windows font providers
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) {
+            $cap = Get-WindowsCapability -Online | Where-Object Name -like 'Language.Fonts.Jpan*'
+            if (!$cap) { throw 'Japanese Windows font capability is unavailable.' }
+            $cap | Where-Object State -ne Installed | Add-WindowsCapability -Online
+          }
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) { throw 'Exact Windows fonts missing; no substitute.' }
+          python -m pip install 'numpy==1.26.4' 'Pillow==10.4.0' 'pyahocorasick==2.3.1'
+          if ($LASTEXITCODE -ne 0) { throw 'Historical Python oracle dependencies unavailable.' }
+          python -c "from PIL import features; import numpy; print('Pillow FreeType:',features.version_module('freetype2'),'RAQM:',features.check_feature('raqm'),'NumPy:',numpy.__version__); assert features.version_module('freetype2')=='2.13.2' and not features.check_feature('raqm')"
+          if ($LASTEXITCODE -ne 0) { throw 'Historical default BASIC profile differs; never substitute a modern profile.' }
+      - name: Prepare locked native dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Exact Rust toolchain unavailable.' }
+          rustup override set 1.92.0
+          python scripts/native_build_environment.py
+          if ($LASTEXITCODE -ne 0) { throw 'Locked native header setup failed.' }
+      - name: Compile locked direct reader
+        id: compile-reader
+        shell: pwsh
+        run: |
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib
+          if ($LASTEXITCODE -ne 0) { throw 'Native direct reader tests failed.' }
+      - name: Original full font and actual glyph locator stages
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          python scripts/test_legacy_picture_oracle.py --legacy-root $root --output-dir $out --locator-fonts all
+          if ($LASTEXITCODE -ne 0) { throw 'Original font/locator oracle failed.' }
+          $env:WINDY_LEGACY_FONT_ORACLE = Join-Path $out 'font.json'
+          $env:WINDY_LEGACY_LOCATOR_ORACLE = Join-Path $out 'locator.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_windows_complete_font_inventory_oracle -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Full historical font inventory differs.' }
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib f788_actual_planes_baselines_and_rows -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Original plane/baseline/locator stage differs.' }
+      - name: Original style and region stages with synthetic indexed sources
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          $dll = Join-Path $root "modules/PictureScan/picture_scan.dll"
+          if ((git -C $root hash-object $dll) -ne "e0db4a5b142e8df836fbc054d70543439e3689b8") { throw "Actual original Windows style DLL identity differs." }
+          python scripts/test_legacy_picture_style_oracle.py --legacy-root $root --native-library $dll --output (Join-Path $out 'styles.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Original native and Python style oracles differ.' }
+          python scripts/test_legacy_picture_region_oracle.py --legacy-root $root --output (Join-Path $out 'regions.json') --font-mode all
+          if ($LASTEXITCODE -ne 0) { throw 'Original region oracle failed.' }
+          $env:WINDY_LEGACY_REGION_ORACLE = Join-Path $out 'regions.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_f788_region_fields_and_sources -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Original region field or source plane differs.' }
+          python scripts/test_legacy_picture_layout_oracle.py --legacy-root $root --output (Join-Path $out 'layout.json') --font-mode all
+          if ($LASTEXITCODE -ne 0) { throw 'Original fresh layout metadata oracle failed.' }
+          $env:WINDY_LEGACY_LAYOUT_ORACLE = Join-Path $out 'layout.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_f788_layout_metadata_oracle -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Original fresh layout metadata differs.' }
+      - name: Original complete numeric writer and independent native write authority
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          python scripts/test_legacy_picture_render_oracle.py --legacy-root $root --output (Join-Path $out 'render.json') --font-mode all
+          if ($LASTEXITCODE -ne 0) { throw 'Actual original full numeric rendering oracle unavailable.' }
+          $render = Get-Content (Join-Path $out 'render.json') -Raw | ConvertFrom-Json
+          if ($render.missing.Count -ne 0) { throw 'Original Windows source controls missing.' }
+          $env:WINDY_F788_RENDER_ORACLE = Join-Path $out 'render.json'
+          $env:WINDY_LEGACY_WRITE_PROOF_ORACLE = $env:WINDY_F788_RENDER_ORACLE
+          foreach ($test in @('original_full_numeric_renderer_oracle','original_f788_fresh_source_write_proofs','original_numeric_successes_through_independent_native_write_gate')) {
+            cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib $test -- --ignored --nocapture
+            if ($LASTEXITCODE -ne 0) { throw "Actual original writer / independent source authority differs: $test" }
+          }
+      - name: Actual measured Kai glyph tuples for historical target encodings
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          $player = Join-Path (Resolve-Path .).Path 'modules/EasyRPG/Player.exe'
+          python scripts/test_legacy_picture_kai_oracle.py --legacy-root $root --player $player --output (Join-Path $out 'kai.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Original real Kai target glyph measurement failed.' }
+          $env:WINDY_LEGACY_KAI_ORACLE = Join-Path $out 'kai.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib actual_windows_original_kai_six_tuple_parity -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual real Kai target tuples differ.' }
+      - name: Original manual selection and independent real-source replay
+        if: ${{ !cancelled() && steps.compile-reader.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          python native/backend/tests/f788_selection_oracle.py --legacy-root $root --repo $root --output (Join-Path $out 'selection.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Actual original manual selection unavailable.' }
+          $env:WINDY_LEGACY_SELECTION_ORACLE = Join-Path $out 'selection.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_manual_selection_and_correct_match_actual_python -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual original manual selection differs.' }
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib manual_replay_actual_source_stable_ordinals_roles_and_source_proof -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Independent manual native source verification failed.' }
+      - name: Actual Windows file-share exclusion, without changing production verification
+        if: ${{ !cancelled() && steps.compile-reader.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib windows_file_share_lease_actual_writer_exclusion -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual Windows file-share exclusion was not proved.' }
+      - name: Build genuine desktop package for silent synthetic acceptance
+        if: ${{ !cancelled() && steps.compile-reader.outcome == 'success' }}
+        id: build-actual-package
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'windy-genuine-desktop-source'
+          @'
+          import hashlib, os, pathlib, subprocess, sys, zipfile
+          root = pathlib.Path.cwd().resolve()
+          stage = pathlib.Path(sys.argv[1]).resolve()
+          archive = stage.with_suffix('.zip')
+          def git(*args):
+              return subprocess.check_output(['git', '-C', str(root), *args])
+          rev = git('rev-parse', 'HEAD').decode().strip()
+          assert rev == os.environ['GITHUB_SHA'], (rev, os.environ['GITHUB_SHA'])
+          tree = git('rev-parse', 'HEAD^{tree}').decode().strip()
+          wanted = ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','scripts/native_build_environment.py','native/desktop','native/backend','native/project_index','.cargo/config','.cargo/config.toml','rust-toolchain','rust-toolchain.toml']
+          expected = {}
+          for record in git('ls-tree','-r','-z',rev,'--',*wanted).split(b'\0'):
+              if not record:
+                  continue
+              meta, rawname = record.split(b'\t',1)
+              mode, kind, sha = meta.decode().split()
+              name = rawname.decode('utf-8')
+              p = pathlib.PurePosixPath(name)
+              assert kind == 'blob' and mode in ('100644','100755'), (mode,kind,name)
+              assert not p.is_absolute() and '..' not in p.parts and '\\' not in name and ':' not in name, name
+              assert p.suffix.lower() not in {'.exe','.dll','.mp3','.ogg','.wav','.flac','.mid','.midi','.aac','.m4a','.opus','.wma','.mp4','.avi','.mkv','.webm'}, name
+              expected[name] = sha
+          for required in ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','scripts/native_build_environment.py','native/desktop/Cargo.toml','native/desktop/Cargo.lock','native/desktop/build.rs','native/backend/Cargo.toml','native/backend/defaults.json','native/project_index/Cargo.toml']:
+              assert required in expected, required
+          assert not archive.exists() and not stage.exists()
+          # git archive can apply the Windows checkout text filter. Read each
+          # already allowlisted immutable raw blob, not the working tree or
+          # filtered archive representation; verify again when extracting.
+          with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED) as z:
+              for name, oid in sorted(expected.items()):
+                  b = git('cat-file', 'blob', oid)
+                  assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest() == oid, name
+                  z.writestr(name, b)
+          stage.mkdir()
+          with zipfile.ZipFile(archive) as z:
+              files = [entry for entry in z.infolist() if not entry.is_dir()]
+              assert sorted(e.filename for e in files) == sorted(expected), 'archive member mismatch'
+              for e in files:
+                  b = z.read(e)
+                  assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest() == expected[e.filename], e.filename
+                  target = stage.joinpath(*pathlib.PurePosixPath(e.filename).parts)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(b)
+          print('Verified genuine source archive', rev, tree, len(expected), hashlib.sha256(archive.read_bytes()).hexdigest())
+          '@ | python - $stage
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned source-only build stage failed.' }
+          $env:RUSTUP_TOOLCHAIN = '1.92.0'
+          python "$stage/scripts/compile_desktop.py"
+          if ($LASTEXITCODE -ne 0) { throw 'Actual desktop build failed.' }
+          $exe = Join-Path $stage 'WindyTranslator.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          Copy-Item -LiteralPath $exe -Destination './WindyTranslator.exe' -Force
+          if ((Get-FileHash -LiteralPath './WindyTranslator.exe' -Algorithm SHA256).Hash -ne $hash) { throw 'Genuine built executable copy differs.' }
+          Write-Host "Genuine built desktop EXE SHA256 $hash"
+          python scripts/generate_build_info.py
+          if ($LASTEXITCODE -ne 0) { throw 'Build identity failed.' }
+          python scripts/build_picture_test_package.py "$env:RUNNER_TEMP/legacy-picture-test.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Isolated actual package assembly failed.' }
+      - name: Actual complete packaged original export, translate release, writeback and restore
+        if: ${{ !cancelled() && steps.build-actual-package.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          python scripts/test_picture_migration_package.py "$env:RUNNER_TEMP/legacy-picture-test.zip" --expect-commit $env:GITHUB_SHA --output "$env:RUNNER_TEMP/legacy-picture-acceptance.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Actual packaged native schema3 picture workflow failed.' }
+      - name: Upload only the privately generated synthetic acceptance summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-picture-acceptance
+          path: ${{ runner.temp }}/legacy-picture-acceptance.json
+          if-no-files-found: ignore
+      # No release distribution, publishing, deployment, user data or system-font upload.
+
+  isolated-scan-build:
+    if: github.ref == 'refs/heads/legacy-f788-direct-port'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /RELEASE.md
+            /native/
+            /scripts/native_build_environment.py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.6'
+      - name: Prepare locked native dependencies
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Exact Rust toolchain unavailable.' }
+          rustup override set 1.92.0
+          python scripts/native_build_environment.py
+          if ($LASTEXITCODE -ne 0) { throw 'Locked native header setup failed.' }
+      - name: Compile the isolated fingerprinted scan-only test
+        shell: pwsh
+        run: |
+          $messages = cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib --no-run --message-format=json
+          $buildExit = $LASTEXITCODE
+          $events = @($messages | ForEach-Object { $_ | ConvertFrom-Json })
+          $events | Where-Object { $_.reason -eq 'compiler-message' } | ForEach-Object {
+            if ($_.message.rendered) { Write-Host $_.message.rendered } else { Write-Host $_.message.message }
+          }
+          if ($buildExit -ne 0) { throw 'Isolated direct reader test build failed.' }
+          $tests = @($events | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'windy_backend' -and $_.profile.test -eq $true -and $_.executable })
+          if ($tests.Count -ne 1) { throw 'Expected exactly one backend test executable.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'legacy-f788-scan-only'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $exe = Join-Path $dir 'windy-legacy-f788-scan-test.exe'
+          Copy-Item -LiteralPath $tests[0].executable -Destination $exe
+          $record = @{revision=$env:GITHUB_SHA;tree=(git rev-parse 'HEAD^{tree}');length=(Get-Item $exe).Length;sha256=(Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant();entry='legacy_picture::isolated_scan::actual_legacy_scan_only'}
+          $record | ConvertTo-Json | Set-Content -Path (Join-Path $dir 'manifest.json') -Encoding utf8
+      - name: Upload only the scan-only test executable and identity
+        uses: actions/upload-artifact@v4
+        with:
+          name: legacy-f788-scan-only
+          path: ${{ runner.temp }}/legacy-f788-scan-only
+          if-no-files-found: error
