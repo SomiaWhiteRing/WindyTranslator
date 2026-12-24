@@ -202,8 +202,17 @@ impl Raster {
         }
         // Keep the original per-resource engine roles even when a saved field
         // was edited. The typed frame evidence, not a mutable checkbox, controls.
-        for role in list(&entry["roles"]) {
-            let role: RoleEvidence = serde_json::from_value(role.clone())?;
+        let mut current_roles: Vec<RoleEvidence> = list(&entry["roles"])
+            .iter()
+            .map(|v| serde_json::from_value(v.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(windows)]
+        for role in glyphs.check_live_frame(&record, source)? {
+            if !current_roles.contains(&role) {
+                current_roles.push(role)
+            }
+        }
+        for role in current_roles {
             if matches!(
                 role.kind,
                 RoleKind::TranslationCandidate | RoleKind::Unreferenced
@@ -369,6 +378,10 @@ pub struct Glyphs {
     game: PathBuf,
     modules: PathBuf,
     pictures: PathBuf,
+    #[cfg(windows)]
+    project_paths: Paths,
+    #[cfg(windows)]
+    role_context: Option<LiveRoleContext>,
     tables: Option<SystemTables>,
     recognition_catalog: Option<std::sync::Arc<crate::picture_migration::glyph::GlyphCatalog>>,
     encoding: String,
@@ -391,6 +404,10 @@ impl Glyphs {
             game: p.game.clone(),
             modules: modules.into(),
             pictures: p.pictures.clone(),
+            #[cfg(windows)]
+            project_paths: p.clone(),
+            #[cfg(windows)]
+            role_context: None,
             tables: None,
             recognition_catalog: None,
             encoding: encoding.into(),
@@ -504,5 +521,149 @@ impl TargetGlyphs for Glyphs {
             advance: g.advance,
             dots: g.pixels.clone(),
         })
+    }
+}
+
+// Versioned picture proof is tied not only to the immutable image but also
+// to current runtime uses. Re-derive the actual RPGRewriter frame references
+// once per real native paint session. The Linux-only component harnesses do
+// not claim this Windows actor check.
+#[cfg(windows)]
+struct LiveRoleContext {
+    catalog: crate::picture_migration::roles::ResourceCatalog,
+    frames: crate::picture_migration::roles::FrameIndex,
+    programs: crate::picture_migration::roles::ProgramRoles,
+    banks: crate::picture_migration::roles::RuntimeBanks,
+    identity: Vec<(PathBuf, u64, std::time::SystemTime)>,
+}
+#[cfg(windows)]
+fn current_lcf_identity(game: &Path) -> Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+    let mut paths = vec![];
+    for ent in fs::read_dir(game)? {
+        let ent = ent?;
+        let path = ent.path();
+        if path.is_file()
+            && path.extension().is_some_and(|e| {
+                ["lmu", "lmt", "ldb"]
+                    .iter()
+                    .any(|s| e.eq_ignore_ascii_case(s))
+            })
+        {
+            let meta = ent.metadata()?;
+            paths.push((path, meta.len(), meta.modified()?));
+        }
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(paths)
+}
+#[cfg(windows)]
+impl Glyphs {
+    fn check_live_frame(
+        &mut self,
+        record: &FieldRecord,
+        source: &SourceRaster,
+    ) -> Result<Vec<RoleEvidence>> {
+        use crate::picture_migration::{joining, locator, roles};
+        let state = current_lcf_identity(&self.game)?;
+        if self
+            .role_context
+            .as_ref()
+            .is_none_or(|x| x.identity != state)
+        {
+            let settings = object(&self.project_paths.settings())?;
+            let code = match s(&settings["game_paths"][&self.project_paths.key]["source_encoding"])
+            {
+                "" | "auto" => engine::detect_encoding(&self.project_paths, &self.modules)?,
+                x => x.to_owned(),
+            };
+            let stage = tempfile::tempdir()?;
+            let frame_file = stage.path().join("frames.json");
+            engine::picture_frames(
+                &self.project_paths,
+                &self.modules,
+                &code,
+                stage.path(),
+                &frame_file,
+            )?;
+            let frames = roles::FrameIndex::parse(&fs::read(frame_file)?)?;
+            let names = object(&self.pictures.join("filenames.json"))?;
+            let rendered = object(&self.pictures.join("rendered.json"))?;
+            let catalog = roles::ResourceCatalog::discover(&self.game, &names)?;
+            let programs = roles::ProgramRoles::from_game(&self.game, &code);
+            let banks = roles::RuntimeBanks::prove(&catalog, &programs, |r| {
+                SourceRaster::from_bytes(roles::ResourceCatalog::source_bytes(
+                    r,
+                    &self.pictures.join("original"),
+                    &rendered,
+                )?)
+            });
+            self.role_context = Some(LiveRoleContext {
+                catalog,
+                frames,
+                programs,
+                banks,
+                identity: state,
+            });
+        }
+        let glyphs = self.recognition_catalog()?;
+        let context = self.role_context.as_ref().context("缺少当前画面角色索引")?;
+        let resource = context
+            .catalog
+            .files
+            .iter()
+            .find(|r| r.name == record.source.relative_path)
+            .context("当前事件资源身份不同")?;
+        let plan = roles::plan_asset(
+            resource,
+            source,
+            &context.frames,
+            &context.programs,
+            &context.banks,
+        );
+        ensure!(
+            plan.frames.contains(&record.frame),
+            "当前游戏事件分帧/程序角色已经改变，请重新扫描原图"
+        );
+        let mut roles = plan.roles;
+        let view = source.view(record.frame.rect, record.transform.scale == 2)?;
+        if view.transform.scale == 1 && context.banks.shapes.len() >= 48 {
+            let hits = locator::locate(&view, &glyphs)?;
+            let lines = joining::join(&view, &hits, &glyphs)?;
+            let groups = lines
+                .iter()
+                .filter(|l| {
+                    l.confirmed_text()
+                        .is_some_and(|s| s.split_whitespace().all(|w| w.chars().count() == 1))
+                })
+                .filter_map(|l| {
+                    let region = view.transform.original_rect(l.rect()?)?;
+                    let cells = l
+                        .letters
+                        .iter()
+                        .filter(|g| g.ch().is_some_and(|c| !c.is_whitespace()))
+                        .filter_map(|g| {
+                            view.transform
+                                .original_rect(g.hit.rect().intersect(view.bounds())?)
+                        })
+                        .collect();
+                    Some((region, cells))
+                })
+                .collect::<Vec<_>>();
+            roles.extend(context.banks.protect_keyboard(source, &groups));
+        }
+        if context.catalog.counter_unit(
+            resource,
+            source,
+            &strip_colors(&record.text),
+            &context.frames,
+        ) {
+            roles.push(RoleEvidence {
+                kind: RoleKind::RuntimeNumberBank,
+                rect: Some(source.bounds()),
+                mask: None,
+                detail: "当前运行时计数单位".into(),
+            });
+        }
+        Ok(roles)
     }
 }
