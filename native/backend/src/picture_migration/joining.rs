@@ -2218,6 +2218,52 @@ fn framed_prefix_art(
         detail:"independent complete source illustration slot; whole original paper gutter; no compatible font/cast".into()})
 }
 
+// Private bounded test trace. It captures an actual first veto, not an
+// inferred font or a second recognition pass. The isolated runner alone
+// enables the thread-local, before the natural edge_guards invocation.
+#[cfg(test)]
+thread_local! {
+    static PREFIX_VETO_TRACE:std::cell::RefCell<Option<Vec<serde_json::Value>>>=const{std::cell::RefCell::new(None)};
+}
+#[cfg(test)]
+pub(super) fn start_prefix_veto_trace(enabled: bool) {
+    PREFIX_VETO_TRACE.with(|q| *q.borrow_mut() = enabled.then(Vec::new));
+}
+#[cfg(test)]
+pub(super) fn take_prefix_veto_trace() -> Option<Vec<serde_json::Value>> {
+    PREFIX_VETO_TRACE.with(|q| q.borrow_mut().take())
+}
+#[cfg(test)]
+fn record_prefix_veto(
+    reason: &str,
+    shape: &GlyphShape,
+    left: i32,
+    actual: &[u16],
+    placed: &[u16],
+    outside: &[u16],
+    envelope: &[u16],
+    cast: &[u16],
+    exterior: &[&[u16; 16]],
+    hues: &BTreeMap<[u8; 4], [u16; 16]>,
+) {
+    PREFIX_VETO_TRACE.with(|q|{
+        let mut q=q.borrow_mut();let Some(v)=q.as_mut()else{return};
+        if v.len()>=3{return}
+        let intersection=actual.iter().zip(placed).map(|(&a,&b)|a&b).collect::<Vec<_>>();
+        let count=|cs:&[u16]|cs.iter().map(|c|c.count_ones()as usize).sum::<usize>();
+        v.push(serde_json::json!({"branch":reason,"shape_height":shape.height,"loaded_shape_columns":shape.columns,
+            "actual_variant_count":shape.variants.len(),"actual_loaded_variants":shape.variants.iter().take(16).map(|g|serde_json::json!({"ch":g.ch,"face":g.face,"bearing":g.bearing,"advance":g.advance,"bold":g.bold,"kind":g.kind,"cropped_bottom":g.cropped_bottom,"missing_column":g.missing_column})).collect::<Vec<_>>(),
+            "variants_truncated":shape.variants.len()>16,"shape_clipped":shape.clipped,"shape_anchor":shape.anchor,
+            "placement_x":left,"slot_original_columns":actual,"placed_candidate_columns":placed,
+            "original_intersection_columns":intersection,"intersection_points":count(&intersection),
+            "placed_candidate_points":count(placed),"original_outside_columns":outside,"original_outside_points":count(outside),
+            "legacy_envelope_candidate":envelope,"legacy_cast_candidate":cast,
+            "actual_slot_hues":hues.iter().map(|(rgba,m)|serde_json::json!({"rgba":rgba,"columns":m})).collect::<Vec<_>>(),
+            "actual_exterior_hues":hues.iter().filter(|(_,m)|exterior.iter().any(|&q|std::ptr::eq(q,*m)))
+                .map(|(rgba,m)|serde_json::json!({"rgba":rgba,"columns":m})).collect::<Vec<_>>() }));
+    });
+}
+
 /// Reject an apparent illustration if its visible marks still admit a
 /// legal font, including a partial cell and its own colour-independent
 /// cast/outline. The check is a veto only; it never invents missing ink.
@@ -2291,6 +2337,19 @@ fn possible_prefix_glyph(
                 outside[x] = cols[x] & !m[x]
             }
             if outside[..n].iter().all(|&v| v == 0) {
+                #[cfg(test)]
+                record_prefix_veto(
+                    "visible_primary_subset",
+                    s,
+                    left,
+                    cols,
+                    &m[..n],
+                    &outside[..n],
+                    &[],
+                    &[],
+                    &[],
+                    &hue_planes,
+                );
                 return true;
             }
             let exterior = hue_planes
@@ -2311,6 +2370,19 @@ fn possible_prefix_glyph(
                 cast[x] = (m[x - 1] << 1) & full;
             }
             if compatible(&outside[..n], &cast[..n], &cast[..n], &exterior) {
+                #[cfg(test)]
+                record_prefix_veto(
+                    "visible_cast_envelope_subset",
+                    s,
+                    left,
+                    cols,
+                    &m[..n],
+                    &outside[..n],
+                    &cast[..n],
+                    &cast[..n],
+                    &exterior,
+                    &hue_planes,
+                );
                 return true;
             }
             // Independently protect a potentially outlined glyph as well.
@@ -2318,7 +2390,7 @@ fn possible_prefix_glyph(
             // colours must fit the same real geometric shell/cast, not just
             // the bounding rectangle or a percentage-of-ink heuristic.
             let mut dil = m;
-            for _ in 0..2 {
+            for _radius in 1..=2 {
                 let old = dil;
                 for x in 0..n {
                     let here = old[x]
@@ -2335,6 +2407,23 @@ fn possible_prefix_glyph(
                     expanded[x] |= shifted[x];
                 }
                 if compatible(&outside[..n], &expanded[..n], &shifted[..n], &exterior) {
+                    #[cfg(test)]
+                    record_prefix_veto(
+                        if _radius == 1 {
+                            "visible_outline_radius1_envelope_subset"
+                        } else {
+                            "visible_outline_radius2_envelope_subset"
+                        },
+                        s,
+                        left,
+                        cols,
+                        &m[..n],
+                        &outside[..n],
+                        &expanded[..n],
+                        &shifted[..n],
+                        &exterior,
+                        &hue_planes,
+                    );
                     return true;
                 }
             }
@@ -3870,6 +3959,56 @@ mod initial_tests {
                     .any(|f| f.text == "<" && f.status == FieldStatus::Protected));
             }
         }
+    }
+    #[test]
+    fn bounded_prefix_trace_reports_the_actual_veto_without_changing_it() {
+        let g = test_cell('木', 4);
+        let cat = GlyphCatalog::from_cells(vec![g.clone()], vec![]);
+        let n = 12;
+        let mut ix = vec![0u8; n * n];
+        for (x, &col) in g.columns.iter().enumerate() {
+            for y in 0..n {
+                if col & (1 << y) != 0 {
+                    ix[y * n + x] = 1 + ((x + y) % 3) as u8
+                }
+            }
+        }
+        let pal = vec![
+            [20, 22, 24, 255],
+            [220, 180, 190, 255],
+            [180, 90, 110, 255],
+            [60, 130, 160, 255],
+        ];
+        let im = ScanImage::new(
+            n,
+            n,
+            ix.iter().map(|&i| pal[i as usize]).collect(),
+            Some(ix),
+            pal,
+            true,
+            FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+        )
+        .unwrap();
+        assert!(possible_prefix_glyph(&im, &cat, &g.columns, n));
+        assert!(take_prefix_veto_trace().is_none());
+        start_prefix_veto_trace(true);
+        assert!(possible_prefix_glyph(&im, &cat, &g.columns, n));
+        let v = take_prefix_veto_trace().unwrap();
+        assert_eq!(v.len(), 1);
+        assert!(v[0]["actual_loaded_variants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["ch"] == "木"));
+        assert!(v[0]["intersection_points"].as_u64().unwrap() > 0);
+        assert!(v[0]["slot_original_columns"].is_array());
+        start_prefix_veto_trace(false);
+        assert!(possible_prefix_glyph(&im, &cat, &g.columns, n));
+        assert!(take_prefix_veto_trace().is_none());
     }
     #[test]
     fn a_full_height_original_illustration_has_its_own_color_and_cast() {
