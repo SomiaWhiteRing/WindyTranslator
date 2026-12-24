@@ -921,3 +921,25 @@ mod tests {
         assert!(xor_proof(&image(6, 6, p), &m, "test").is_none());
     }
 }
+
+pub(crate) fn revalidate_paper(
+    image: &ScanImage,
+    paint: &PixelMask,
+    record: &PaperProof,
+    tables: &SystemTables,
+    identity: &str,
+) -> Result<()> {
+    ensure!(
+        paint.rect == record.rect && paint.bits.len() == record.pixels.len(),
+        "底图证据的范围不符"
+    );
+    let candidates = possible_paper(image, paint, tables, identity);
+    ensure!(!candidates.is_empty(), "底图独立观测已失效");
+    ensure!(
+        candidates
+            .iter()
+            .all(|p| p.pixels == record.pixels && p.exposed == record.exposed),
+        "隐藏底图与重新推断结果不符"
+    );
+    Ok(())
+}

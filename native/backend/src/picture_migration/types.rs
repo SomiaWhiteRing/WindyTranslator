@@ -439,7 +439,7 @@ pub enum PaperKind {
     Layered,
     SharedWitness,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Witness {
     pub asset: String,
     pub rect: Rect,
@@ -456,7 +456,7 @@ pub struct PaperProof {
     /// Original observed paper, not inferred/painted pixels.
     pub exposed: PixelMask,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayerKind {
     Primary,
     Shadow,
