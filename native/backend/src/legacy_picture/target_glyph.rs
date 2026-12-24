@@ -133,7 +133,14 @@ pub(crate) fn query_glyphs(
         output.status.success(),
         "Actual EasyRPG Kai glyph query failed"
     );
-    parse_glyphs(std::str::from_utf8(&output.stdout)?, encoding, size)
+    let raw = std::str::from_utf8(&output.stdout)?;
+    #[cfg(test)]
+    ACTUAL_KAI_RAW.with(|previous| *previous.borrow_mut() = Some(raw.to_owned()));
+    parse_glyphs(raw, encoding, size)
+}
+#[cfg(test)]
+thread_local! {
+    static ACTUAL_KAI_RAW: std::cell::RefCell<Option<String>> = const {std::cell::RefCell::new(None)};
 }
 // render.py:105. Group by the original requested size; a 12px bare key
 // remains 12 in this internal typed map, not a new glyph convention.
@@ -276,6 +283,11 @@ mod tests {
                 case["glyphs"],
                 "actual direct full glyph tuple {encoding}/{language:?}/{size}"
             );
+            let new_raw = ACTUAL_KAI_RAW
+                .with(|r| r.borrow_mut().take())
+                .context("actual direct Kai raw response")?;
+            assert_eq!(new_raw.lines().collect::<Vec<_>>(),old_raw.lines().collect::<Vec<_>>(),
+               "actual sentinel, complete raw glyph tuples, width protocol header and row order {encoding}/{language:?}/{size}");
             let without = chars
                 .iter()
                 .filter(|x| !new.contains_key(*x))
