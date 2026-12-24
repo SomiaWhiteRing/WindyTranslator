@@ -155,6 +155,23 @@ jobs:
           $env:WINDY_LEGACY_KAI_ORACLE = Join-Path $out 'kai.json'
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib actual_windows_original_kai_six_tuple_parity -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Actual real Kai target tuples differ.' }
+      - name: Original manual selection and independent real-source replay
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          python native/backend/tests/f788_selection_oracle.py --legacy-root $root --repo $root --output (Join-Path $out 'selection.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Actual original manual selection unavailable.' }
+          $env:WINDY_LEGACY_SELECTION_ORACLE = Join-Path $out 'selection.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_manual_selection_and_correct_match_actual_python -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual original manual selection differs.' }
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib manual_replay_actual_source_stable_ordinals_roles_and_source_proof -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Independent manual native source verification failed.' }
+      - name: Actual Windows file-share exclusion, without changing production verification
+        shell: pwsh
+        run: |
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib windows_file_share_lease_actual_writer_exclusion -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Actual Windows file-share exclusion was not proved.' }
       - name: Build genuine desktop package for silent synthetic acceptance
         shell: pwsh
         run: |
