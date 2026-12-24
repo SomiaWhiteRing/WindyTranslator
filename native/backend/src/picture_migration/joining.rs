@@ -890,6 +890,191 @@ fn enclosed_art(
         unresolved: false,
     })
 }
+struct InitialLayer {
+    left: usize,
+    width: usize,
+    face: u8,
+    layer: Vec<u8>,
+    shade: u64,
+}
+/// Independent ink, cast and flat paper for an already occupied single-line
+/// strip. A clipped leading cell has its own observed residual shadow; that
+/// shadow is important evidence and is not an excuse to restore missing ink.
+fn initial_layer(im: &ScanImage, letters: &[Letter], top: i32, size: u8) -> Option<InitialLayer> {
+    let n = usize::from(size);
+    let first = letters.first()?;
+    let last = letters.last()?;
+    let face = first.variant.as_ref()?.face;
+    if top != 0 || im.height != n || letters.len() < 2 || !matches!(face, 2 | 4) {
+        return None;
+    }
+    let off = first.origin() - i32::from(size);
+    if (off < i32::from(size) && off != -1)
+        || usize::try_from(last.end()).ok()? > im.width
+        || letters.iter().enumerate().any(|(i, l)| {
+            l.unresolved
+                || l.hit.top != 0
+                || l.origin() != off + (i as i32 + 1) * i32::from(size)
+                || l.variant
+                    .as_ref()
+                    .is_none_or(|v| v.face != face || v.advance != i16::from(size))
+        })
+    {
+        return None;
+    }
+    let l = off.max(0) as usize;
+    let start = usize::try_from(first.origin()).ok()?;
+    let end = usize::try_from(last.end()).ok()?;
+    let w = start.checked_sub(l)?;
+    if w == 0 || start >= end {
+        return None;
+    }
+    let body = |x: usize, y: usize| letters.iter().any(|g| glyph_ink_at(&g.hit, x, y));
+    let mut paper = None;
+    let mut shade = None;
+    let mut pens = BTreeSet::new();
+    for y in 0..n {
+        for x in start..end {
+            let c = index_or_rgba(im, x, y);
+            if body(x, y) {
+                if im.pixel(x, y)?.rgba[3] != 255 {
+                    return None;
+                }
+                pens.insert(c);
+                continue;
+            }
+            let cast = x > 0 && y > 0 && body(x - 1, y - 1);
+            let dst = if cast { &mut shade } else { &mut paper };
+            if dst.is_some_and(|p| p != c) {
+                return None;
+            }
+            *dst = Some(c);
+        }
+    }
+    let bg = paper?;
+    let shadow = shade?;
+    if pens.is_empty() || bg == shadow || pens.contains(&bg) || pens.contains(&shadow) {
+        return None;
+    }
+    let mut layer = Vec::with_capacity(w * n);
+    for y in 0..n {
+        for x in l..start {
+            let v = index_or_rgba(im, x, y);
+            layer.push(if v == bg {
+                0
+            } else if v == shadow {
+                2
+            } else if pens.contains(&v) && im.pixel(x, y)?.rgba[3] == 255 {
+                1
+            } else {
+                return None;
+            });
+        }
+    }
+    Some(InitialLayer {
+        left: l,
+        width: w,
+        face,
+        layer,
+        shade: shadow,
+    })
+}
+fn clipped_initial(
+    im: &ScanImage,
+    line: &Line,
+    cat: &super::glyph::GlyphCatalog,
+) -> Option<Letter> {
+    let q = initial_layer(im, &line.letters, line.top, line.size)?;
+    let ch = cat.initial(q.face, &q.layer)?;
+    let h = usize::from(line.size);
+    let cols: Vec<u16> = (0..q.width)
+        .map(|x| {
+            (0..h).fold(0, |m, y| {
+                m | (u16::from(q.layer[y * q.width + x] == 1) << y)
+            })
+        })
+        .collect();
+    let area = cols.iter().map(|v| v.count_ones() as usize).sum();
+    if area == 0 {
+        return None;
+    }
+    let v = GlyphVariant {
+        face: q.face,
+        ch,
+        bearing: 0,
+        advance: i16::try_from(q.width).ok()?,
+        bold: false,
+        cropped_bottom: vec![],
+        missing_column: 0,
+        kind: VariantKind::InitialImprint,
+    };
+    Some(Letter {
+        hit: GlyphHit {
+            top: line.top,
+            baseline: line.top,
+            line_size: line.size,
+            left: q.left,
+            right: q.left + q.width,
+            shape: Arc::new(GlyphShape {
+                height: line.size,
+                columns: cols,
+                variants: vec![v.clone()],
+                area,
+                anchor: false,
+                clipped: true,
+            }),
+            planes: vec![],
+        },
+        variant: Some(v),
+        dy: 0,
+        unresolved: false,
+    })
+}
+/// Exact source cast for the previously catalog-bound leading imprint.
+/// All other letters use the normal +1 horizontal, +1 vertical cast. A
+/// changed physical source (including a changed shade sample) is refused.
+pub(crate) fn initial_cast(
+    im: &ScanImage,
+    line: &Line,
+    r: Rect,
+) -> Option<super::types::PixelMask> {
+    let first = line.letters.first()?;
+    if first.variant.as_ref()?.kind != VariantKind::InitialImprint || !r.within(im.width, im.height)
+    {
+        return None;
+    }
+    let q = initial_layer(im, &line.letters[1..], line.top, line.size)?;
+    let h = usize::from(line.size);
+    if first.hit.left != q.left || first.hit.right != q.left + q.width || first.hit.top != 0 {
+        return None;
+    }
+    let r0 = Rect::new(q.left, 0, q.left + q.width, h);
+    if !r.contains_rect(r0) {
+        return None;
+    }
+    let ink = |x: usize, y: usize| line.letters.iter().any(|l| glyph_ink_at(&l.hit, x, y));
+    let mut mask = super::types::PixelMask::zeros(r).ok()?;
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            let on = if r0.contains(x, y) {
+                let obs = q.layer[y * q.width + x - q.left];
+                if (obs == 1) != glyph_ink_at(&first.hit, x, y) {
+                    return None;
+                }
+                obs == 2
+            } else {
+                x > 0 && y > 0 && ink(x - 1, y - 1) && !ink(x, y)
+            };
+            if on {
+                if index_or_rgba(im, x, y) != q.shade {
+                    return None;
+                }
+                mask.bits[(y - r.top) * r.width() + x - r.left] = 1;
+            }
+        }
+    }
+    (mask.count() > 0).then_some(mask)
+}
 /// Tiny marks cannot start searches. Recover them only from a gap bounded by
 /// established source glyphs, with the same observed pen, real baseline and an
 /// exact catalog mask (or the old measured-cell imprint with witnessed width).
@@ -1438,6 +1623,176 @@ pub(super) fn join(
         .into_iter()
         .flat_map(|l| closed_buttons(&l).unwrap_or_else(|| vec![l]))
         .collect();
+    if lines.len() == 1 && !lines[0].strip && lines[0].column_end.is_none() {
+        let source = &lines[0];
+        let mut initial = None;
+        for i in 0..source.letters.len().saturating_sub(1) {
+            let mut tail = source.clone();
+            tail.letters = source.letters[i..].to_vec();
+            if let Some(c) = clipped_initial(im, &tail, catalog) {
+                if source.letters[..i]
+                    .iter()
+                    .all(|v| c.hit.left <= v.hit.left && v.hit.right <= c.hit.right)
+                {
+                    let bounds = c.hit.rect();
+                    tail.letters.insert(0, c);
+                    tail.unread.retain(|r| !bounds.contains_rect(*r));
+                    initial = Some(tail);
+                    break;
+                }
+            }
+            // A previous full measured cell cannot be a fragment of the
+            // single missing initial slot before any later anchor.
+            if i > 0
+                && source.letters[i]
+                    .hit
+                    .left
+                    .saturating_sub(source.letters[0].hit.left)
+                    >= usize::from(source.size)
+            {
+                break;
+            }
+        }
+        if let Some(line) = initial {
+            lines[0] = line;
+        }
+    }
     lines.sort_by_key(|l| (l.top, l.letters.first().map(|c| c.hit.left)));
     Ok(lines)
+}
+
+#[cfg(test)]
+mod initial_tests {
+    use super::super::{
+        glyph::{GlyphCatalog, GlyphCell},
+        locator,
+        types::*,
+    };
+    use super::*;
+    fn test_cell(ch: char, seed: usize) -> GlyphCell {
+        let mut cols = vec![0u16; 12];
+        for x in 1..10 {
+            for y in 1..10 {
+                if (x * 17 + y * 13 + x * y * 3 + seed * (x + 2 * y + 5)) % 19 < 8 {
+                    cols[x] |= 1 << y;
+                }
+            }
+        }
+        cols[1] |= 0x12;
+        GlyphCell {
+            face: 2,
+            ch,
+            height: 12,
+            columns: cols,
+        }
+    }
+    #[test]
+    fn clipped_first_imprint_uses_retained_source_shadow_without_reconstructing_missing_ink() {
+        let cells = vec![
+            test_cell('初', 1),
+            test_cell('森', 3),
+            test_cell('坂', 6),
+            test_cell('月', 8),
+        ];
+        let cat = GlyphCatalog::from_cells(cells.clone(), vec![]);
+        let (w, h) = (70, 12);
+        let pal = vec![[15, 20, 25, 255], [239, 220, 205, 255], [83, 62, 43, 255]];
+        let mut idx = vec![0u8; w * h];
+        let mut original = vec![false; w * h];
+        for (i, c) in cells.iter().enumerate() {
+            let x = 12 + i * 12;
+            for (dx, &col) in c.columns.iter().enumerate() {
+                for y in 0..h {
+                    if col & (1 << y) != 0 {
+                        original[y * w + x + dx] = true;
+                    }
+                }
+            }
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let k = y * w + x;
+                idx[k] = if original[k] {
+                    1
+                } else if x > 0 && y > 0 && original[k - w - 1] {
+                    2
+                } else {
+                    0
+                };
+            }
+        }
+        let l = 12 + cells[0].columns.iter().position(|v| *v != 0).unwrap();
+        let mut missing = Vec::new();
+        for y in 0..h {
+            if idx[y * w + l] == 1 {
+                idx[y * w + l] = 0;
+                missing.push((l, y));
+            }
+        }
+        let mut im = ScanImage::new(
+            w,
+            h,
+            idx.iter().map(|v| pal[usize::from(*v)]).collect(),
+            Some(idx),
+            pal,
+            true,
+            FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+        )
+        .unwrap();
+        let scan = |im: &ScanImage| {
+            let hits = locator::locate(im, &cat).unwrap();
+            join(im, &hits, &cat).unwrap()
+        };
+        let lines = scan(&im);
+        let line = lines
+            .iter()
+            .find(|l| {
+                l.letters.first().is_some_and(|g| {
+                    g.variant
+                        .as_ref()
+                        .is_some_and(|v| v.kind == VariantKind::InitialImprint)
+                })
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{:?}",
+                    lines
+                        .iter()
+                        .map(|l| (l.text(), l.rect()))
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!(line.text(), "初森坂月");
+        let g = &line.letters[0];
+        assert!(missing.iter().all(|&(x, y)| !glyph_ink_at(&g.hit, x, y)));
+        let r = Rect::new(12, 0, 60, h);
+        let cast = initial_cast(&im, line, r).unwrap();
+        for y in 0..h {
+            for x in r.left..r.right {
+                assert_eq!(cast.get(x, y), im.indices.as_ref().unwrap()[y * w + x] == 2);
+            }
+        }
+        // A solid change in the shadow, not a change of text or filename,
+        // invalidates the exact two-layer capture.
+        let mut pixel = None;
+        for y in 0..h {
+            for x in 12..24 {
+                if cast.get(x, y) {
+                    pixel = Some(y * w + x);
+                    break;
+                }
+            }
+        }
+        let i = pixel.unwrap();
+        im.rgba[i] = im.palette[0];
+        im.indices.as_mut().unwrap()[i] = 0;
+        assert!(!scan(&im).iter().any(|l| l.letters.iter().any(|g| g
+            .variant
+            .as_ref()
+            .is_some_and(|v| v.kind == VariantKind::InitialImprint))));
+    }
 }
