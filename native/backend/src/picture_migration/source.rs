@@ -47,6 +47,17 @@ pub struct SourceRaster {
     decoded_seal: [u8; 32],
 }
 
+/// A checked immutable borrow prevents changing the source between frame
+/// views, while avoiding an O(full image) seal hash for every sprite cell.
+pub struct VerifiedSource<'a> {
+    source: &'a SourceRaster,
+}
+impl VerifiedSource<'_> {
+    pub fn view(&self, area: Rect, allow_scale: bool) -> Result<ScanImage> {
+        self.source.view_verified(area, allow_scale)
+    }
+}
+
 fn checked_pixels(w: usize, h: usize) -> Result<usize> {
     ensure!(w > 0 && h > 0, "图像尺寸无效");
     let n = w.checked_mul(h).context("图像尺寸溢出")?;
@@ -446,8 +457,14 @@ impl SourceRaster {
     /// Preserve exact original source palette for P, sorted per-frame RGBA
     /// for <=256 direct-colour values, and actual RGBA without fake indices
     /// for high-colour views. Only an entire unframed image is 2x2 reduced.
-    pub fn view(&self, area: Rect, allow_scale: bool) -> Result<ScanImage> {
+    pub fn verified(&self) -> Result<VerifiedSource<'_>> {
         self.verify_integrity()?;
+        Ok(VerifiedSource { source: self })
+    }
+    pub fn view(&self, area: Rect, allow_scale: bool) -> Result<ScanImage> {
+        self.verified()?.view(area, allow_scale)
+    }
+    fn view_verified(&self, area: Rect, allow_scale: bool) -> Result<ScanImage> {
         ensure!(area.within(self.width, self.height), "扫描区域超出源图");
         let [l, t, r, b] = area.xyxy();
         let (mut width, mut height) = (r - l, b - t);
@@ -1417,5 +1434,33 @@ mod tests {
         assert!(src.view(src.bounds(), false).is_err());
         assert!(src.encode_patch(&[]).is_err());
         assert_eq!(src.original_bytes(), raw);
+    }
+
+    #[test]
+    fn verified_lease_reuses_exact_source_for_independent_frame_views() {
+        let mut src = SourceRaster::from_bytes(png_indexed(
+            5,
+            3,
+            png::BitDepth::One,
+            &[[0, 0, 0, 255], [255, 255, 255, 255]],
+            &[0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0],
+        ))
+        .unwrap();
+        {
+            let lease = src.verified().unwrap();
+            for y in 0..3 {
+                for x in 0..5 {
+                    let image = lease.view(Rect::new(x, y, x + 1, y + 1), false).unwrap();
+                    assert_eq!(image.transform.origin_x, x);
+                    assert_eq!(image.transform.origin_y, y);
+                    assert_eq!(image.pixel(0, 0), src.pixel(x, y));
+                }
+            }
+        }
+        src.indices.as_mut().unwrap()[0] = 1;
+        assert!(
+            src.verified().is_err(),
+            "new borrow rejects modified source"
+        );
     }
 }
