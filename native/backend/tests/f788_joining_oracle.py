@@ -11,7 +11,10 @@ provide ordered "rows": [{"top":0,"size":8,"hits":[{"left":0,"right":1,
 original LE byte string; supplying actual rows isolates joining from the
 locator. An optional pixels matrix enables the pixel-dependent later stages. A record
 can instead provide ordered "text_rows": [[x,y,text], ...] to isolate the
-original paragraph grouping without pixel-dependent candidates.
+original paragraph grouping without pixel-dependent candidates. With actual
+"pixels" (or an explicitly synthetic test image), "field_inputs" may supply
+original Line records to compare field segmentation independently of the
+prior line-selection stage.
 
 Provide --manifest and --output. Run with PYTHONHASHSEED=0 if reproducible
 cross-process iteration of the old unordered Hit sets is desired (all original
@@ -111,6 +114,17 @@ def decode_hit(rm, v):
     return rm.Hit(v["left"], v["right"], rm.Shape(s["height"], bytes(s["columns"]), variants, s["area"], s["anchor"], s.get("clipped", False)))
 
 
+def decode_line(rm, j, value):
+    def decode_letter(v):
+        h = decode_hit(rm, v["hit"])
+        x = v["variant"]
+        original = rm.Variant(x["face"], x["char"], x["bearing"], x["advance"], x.get("bold", False),
+                              bytes(x.get("cropped_bottom", [])), x.get("missing_column", 0))
+        return j.Letter(h, original, v.get("dy", 0))
+    return j.Line(value["top"], value["size"], tuple(map(decode_letter, value["letters"])),
+                  value.get("column_end"), value.get("column_start", 0), value.get("strip", False))
+
+
 def marks_value(marks):
     return [[h, b, [list(p) for p in values]] for (h, b), values in marks.items()]
 
@@ -165,6 +179,67 @@ def capture(j, source_id, kind, rows, pixels):
     return record
 
 
+def synthetic_controls(rm, j):
+    """Auxiliary branch tests drawn from the original licensed Misaki cells.
+
+    These are explicitly constructed Line inputs, never natural acceptance
+    counts or replacements for actual original-index source comparisons.
+    """
+    examples = [
+        ("button", "[確認][終了]", {}),
+        ("wide-controls", "［確認］［終了］", {}),
+        ("framed", "●確認●項目", {}),
+        ("arrow-control", "<確認[選択]終了>", {}),
+        ("stars-caption", "評価:★★★", {}),
+        ("digit-unit", "長:12m", {}),
+        ("blank-caption", "番号:", {}),
+        ("ordinary-bracket", "説明[確認]次", {}),
+        ("ordinary-colon", "説明:確認", {}),
+        ("half-gap", "ABCD", {2: 4}),
+        ("closed-separated", "確認終了", {2: 8}),
+        ("weak-edge-foreign", "◆確認項目", {}),
+        ("weak-edge-same", "◆確認項目", {}),
+    ]
+    wanted = set("".join(text for _, text, _ in examples))
+    cells = {}
+    for face, char, cell in rm._glyphs(wanted):
+        if face == 0:
+            cells.setdefault(char, cell)
+    if wanted.difference(cells):
+        raise ValueError("required original Misaki control test glyph cells missing")
+    font = rm.font_index().full[8]
+    for name, value, gaps in examples:
+        letters = []
+        x = 2
+        for i, ch in enumerate(value):
+            x += gaps.get(i, 0)
+            cell = cells[ch]
+            left, right = map(int, np.flatnonzero(cell.any(0))[[0, -1]])
+            right += 1
+            columns = ((1 << np.arange(8, dtype=np.uint16)) @ cell[:, left:right]).astype("<u2")
+            shape = font.get(columns.tobytes().decode("utf-16-le"))
+            variant = rm.Variant(0, ch, left, cell.shape[1])
+            if variant not in shape.variants:
+                raise ValueError("original control cell absent from the complete old font index")
+            letters.append(j.Letter(rm.Hit(x + left, x + right, shape), variant))
+            x += cell.shape[1]
+        pixels = np.zeros((8, x + 2), dtype=np.uint8)
+        for i, c in enumerate(letters):
+            mask = c.hit.shape.mask().astype(bool)
+            tile = pixels[:, c.hit.left:c.hit.right]
+            if name == "weak-edge-foreign" and i == 0:
+                for k, (y, x) in enumerate(zip(*np.where(mask))):
+                    tile[y, x] = 3 + k % 4
+            else:
+                tile[mask] = 1
+        if name == "weak-edge-same":
+            pixels[:3, 1] = [3, 4, 5]
+        if name == "closed-separated":
+            a, b = letters[1], letters[2]
+            pixels[:, (a.hit.right + b.hit.left) // 2] = 5
+        yield {"id": f"synthetic-licensed-Misaki-control-{name}",
+               "pixels": pixels.tolist(), "field_inputs": [line(j.Line(0, 8, tuple(letters)))]}
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[3])
@@ -172,11 +247,15 @@ def main():
     parser.add_argument("--windows-root", type=Path)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--synthetic-controls", action="store_true", help="append auxiliary original Misaki positional-control tests")
     args = parser.parse_args()
     rm, j, missing_font_root = load_original(args.repo, args.modules or args.repo / "modules", args.windows_root)
     manifest = json.loads(args.manifest.read_bytes())
     output = []
-    for rec in manifest["records"]:
+    inputs = list(manifest["records"])
+    if args.synthetic_controls:
+        inputs.extend(synthetic_controls(rm, j))
+    for rec in inputs:
         if "text_rows" in rec and "rows" not in rec and "pixels" not in rec:
             text_rows = rec["text_rows"]
             output.append({"source_id": rec["id"], "kind": "supplied_text_rows_same_input",
@@ -184,9 +263,20 @@ def main():
                            "paragraphs": list(j.paragraphs(text_rows))})
             continue
         pixels = np.asarray(rec["pixels"], dtype=np.uint8) if "pixels" in rec else None
+        if "field_inputs" in rec:
+            if pixels is None:
+                raise ValueError("field inputs require explicit pixel matrix")
+            field_inputs = [decode_line(rm, j, q) for q in rec["field_inputs"]]
+            output.append({"source_id": rec["id"], "kind": "supplied_field_lines_same_input",
+                           "rows": [], "marks": [], "field_pixels": pixels.tolist(),
+                           "field_inputs": [{"input": line(v), "output": [line(q) for q in j.field_lines(v, pixels)],
+                                             "without_art": None if (t := j.without_art(v, pixels)) is None else line(t)}
+                                            for v in field_inputs]})
+            continue
         if "rows" in rec:
             rows = { (row["top"], row["size"]): [decode_hit(rm, h) for h in row["hits"]] for row in rec["rows"] }
-            kind = "trace_actual_full_source_same_input" if pixels is not None else "trace_same_input"
+            kind = ("trace_actual_bounded_crop_same_input" if rec.get("source_scope") == "bounded_crop" else
+                    "trace_actual_full_source_same_input") if pixels is not None else "trace_same_input"
         else:
             if pixels is None:
                 raise ValueError("actual source matrix required when no ordered Hit rows are supplied")

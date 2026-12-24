@@ -2411,4 +2411,42 @@ mod oracle_tests {
         );
         eprintln!("old field line inputs {frames} frames, {candidate_count} candidates, {segments} field-line output segments; original paragraph function {row_groups} ordered groups of input, {row_inputs} input rows, {groups} yielded, {multi_groups} multi-row");
     }
+    #[test]
+    #[ignore = "requires explicit original Python positional field-line input records"]
+    fn f788_supplied_field_line_inputs_match_original_control_and_art_split() {
+        let mut count = 0;
+        let mut split_count = 0;
+        let mut art_count = 0;
+        for rec in source_records() {
+            let Some(raw) = rec.get("field_pixels") else {
+                continue;
+            };
+            let pixels = indexed(raw);
+            for case in rec["field_inputs"].as_array().unwrap() {
+                let input = decode_line(&case["input"]);
+                let actual = field_lines(&input, &pixels);
+                let art = without_art(&input, &pixels);
+                assert_eq!(
+                    json!(actual.iter().map(value).collect::<Vec<_>>()),
+                    case["output"],
+                    "field inputs {}",
+                    rec["source_id"]
+                );
+                assert_eq!(
+                    json!(art.as_ref().map(value)),
+                    case["without_art"],
+                    "without_art inputs {}",
+                    rec["source_id"]
+                );
+                count += 1;
+                split_count += usize::from(actual.len() > 1);
+                art_count += usize::from(art.is_some());
+            }
+        }
+        assert!(
+            count > 0 && split_count > 0 && art_count > 0,
+            "provide explicit field inputs exercising original split and edge-art branches"
+        );
+        eprintln!("explicit same-input field cases {count}, multi-field splits {split_count}, edge-art retries {art_count}");
+    }
 }
