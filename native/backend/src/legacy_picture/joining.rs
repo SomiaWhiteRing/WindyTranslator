@@ -1532,6 +1532,506 @@ pub(crate) fn candidates(rows: &Rows, pixels: &Matrix<u8>, index: &LegacyFontInd
     out
 }
 
+fn _button(mut l: Line, start: usize, stop: usize) -> Line {
+    l.letters = l.letters[start..stop].to_vec();
+    for j in [0, l.letters.len() - 1] {
+        let c = l.letters[j].clone();
+        if let Some(v) = c
+            .hit
+            .shape
+            .variants
+            .iter()
+            .filter(|v| "[]".contains(v.ch))
+            .min_by_key(|v| (v.advance != l.size as i32 / 2, v.face != c.variant.face))
+        {
+            l.letters[j] = letter(c.hit.clone(), v.clone());
+        }
+    }
+    l.column_start = l.letters[0].origin();
+    l.column_end = Some(l.letters.last().unwrap().end());
+    l
+}
+fn _controls(mut l: Line) -> Vec<Line> {
+    let text = l.text();
+    let chars: Vec<_> = text.chars().collect();
+    // f788's original two anchored regular-expression alternatives, with
+    // their precedence and the greedy final-colon match preserved.
+    let first_caption = if chars.len() > 2
+        && ('一'..='鿿').contains(&chars[0])
+        && ":：".contains(chars[1])
+    {
+        let digits = chars[2..].iter().take_while(|&&c| decimal(c)).count();
+        digits > 0
+            && 2 + digits < chars.len()
+            && chars[2 + digits..].iter().all(|&c| {
+                c.is_ascii_alphabetic() || ('ａ'..='ｚ').contains(&c) || ('Ａ'..='Ｚ').contains(&c)
+            })
+    } else {
+        false
+    };
+    let caption_end = if first_caption {
+        Some(2)
+    } else {
+        chars
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|&(i, &c)| ":：".contains(c) && chars[i + 1..].iter().all(|&v| v == '★'))
+            .map(|(i, _)| i + 1)
+    };
+    if let Some(end) = caption_end {
+        l.letters.truncate(end);
+        l.column_end = Some(l.letters.last().unwrap().end());
+        return vec![l];
+    }
+    if chars.first().is_some_and(|&c| "■●◆".contains(c)) {
+        if let Some(j) = (2..chars.len().saturating_sub(1)).find(|&j| {
+            chars[j] == chars[0] && chars[j + 1..].iter().all(|c| ('一'..='鿿').contains(c))
+        }) {
+            return vec![
+                _slot(l.top, l.size, l.letters[1..j].to_vec()),
+                _slot(l.top, l.size, l.letters[j + 1..].to_vec()),
+            ];
+        }
+    }
+    let buttons = re_ranges(&BUTTON, &text);
+    if buttons.len() >= 2
+        && !buttons
+            .iter()
+            .any(|&(a, b)| chars[a..b].iter().any(|&c| ":：".contains(c)))
+        && chars.iter().enumerate().all(|(i, c)| {
+            buttons.iter().any(|&(a, b)| a <= i && i < b)
+                || !('ぁ'..='ヿ').contains(c) && !('一'..='鿿').contains(c)
+        })
+    {
+        return buttons
+            .into_iter()
+            .map(|(a, b)| _button(l.clone(), a, b))
+            .collect();
+    }
+    if buttons.len() == 1 && text.starts_with('<') && text.ends_with('>') {
+        let (first, last) = buttons[0];
+        if first > 1 && last < chars.len() - 1 {
+            let mut prefix = l.clone();
+            prefix.letters = l.letters[1..first].to_vec();
+            prefix.column_start = l.size as i32;
+            let mut suffix = l.clone();
+            suffix.letters = l.letters[last..l.letters.len() - 1].to_vec();
+            suffix.column_end = Some(l.letters[l.letters.len() - 2].end());
+            return vec![prefix, _button(l, first, last), suffix];
+        }
+    }
+    if l.letters.iter().any(|c| c.variant.ch.is_ascii_alphabetic()) {
+        let mut ls = vec![l.letters[0].clone()];
+        for pair in l.letters.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            let gap = b.origin() - a.end();
+            if l.size as i32 / 3 <= gap
+                && gap <= l.size as i32 / 2
+                && (b.variant.ch.is_ascii_alphabetic()
+                    || "「『".contains(b.variant.ch)
+                    || (a.variant.ch.is_ascii_alphabetic() && b.hit.shape.anchor))
+            {
+                ls.push(spacer(a.end(), gap, a.variant.face, l.size, ' '));
+            }
+            ls.push(b.clone());
+        }
+        l.letters = ls;
+    }
+    vec![l]
+}
+
+pub(crate) fn without_art(l: &Line, pixels: &Matrix<u8>) -> Option<Line> {
+    let band = band(pixels, l.top, l.top + l.size as i32);
+    if band.height != l.size || l.letters.len() < 3 {
+        return None;
+    }
+    for end in [false, true] {
+        let mut letters = l.letters.clone();
+        if end {
+            letters.reverse();
+        }
+        for i in 0..letters.len() - 2 {
+            let c = &letters[i];
+            if c.hit.shape.anchor
+                || c.hit.shape.clipped
+                || decimal(c.variant.ch)
+                || c.hit.shape.area == 0
+            {
+                break;
+            }
+            let nxt = &letters[i + 1];
+            let (a, b) = (c.hit.left, c.hit.right);
+            let patch = if end {
+                band.crop([a, 0, a + l.size as i32, l.size as i32])
+            } else {
+                band.crop([(b - l.size as i32).max(0), 0, b, l.size as i32])
+            };
+            if unique(&patch.data).len() < 4 {
+                break;
+            }
+            let mark = mask_values(&band.crop([a, 0, b, l.size as i32]), &c.hit.shape.mask());
+            let neighbor = unique(
+                &band
+                    .crop([nxt.hit.left, 0, nxt.hit.right, l.size as i32])
+                    .data,
+            );
+            if mark.iter().all(|v| neighbor.contains(v)) && nxt.variant.ch != '】' {
+                break;
+            }
+            if nxt.hit.shape.anchor || decimal(nxt.variant.ch) || "【】".contains(nxt.variant.ch)
+            {
+                let mut part = letters[i + 1..].to_vec();
+                if end {
+                    part.reverse();
+                }
+                let mut new = l.clone();
+                new.letters = part;
+                return Some(new);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn field_lines(l: &Line, pixels: &Matrix<u8>) -> Vec<Line> {
+    static VALUE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\A[A-Za-z0-9０-９]+([一-鿿])[A-Za-z0-9０-９]+\z").unwrap());
+    let band = band(pixels, l.top.max(0), l.bounds().unwrap()[3]);
+    let text = l.text();
+    let chars: Vec<_> = text.chars().collect();
+    if pixels.height == l.size
+        && text.starts_with('【')
+        && chars[..chars.len() - 1].contains(&'】')
+        && l.letters[0].origin() < l.size as i32
+        && l.size as i32 <= l.bounds().unwrap()[0]
+        && unique(&band.crop([0, 0, l.size as i32, band.height as i32]).data).len() > 3
+    {
+        let stop = chars.iter().position(|&c| c == '】').unwrap() + 1;
+        let (left, right) = (&l.letters[stop - 1], &l.letters[stop]);
+        let gap = band.crop([left.hit.right + 1, 0, right.hit.left, band.height as i32]);
+        if gap.width >= l.size / 2 && rows_uniform(&gap) {
+            let mut a = l.clone();
+            let mut b = l.clone();
+            a.letters = l.letters[..stop].to_vec();
+            a.column_start = l.bounds().unwrap()[0];
+            a.column_end = Some(left.hit.right + 1);
+            b.letters = l.letters[stop..].to_vec();
+            b.column_start = right.origin();
+            return vec![a, b];
+        }
+    }
+    let mut cuts = vec![0];
+    let mut slots = HashSet::new();
+    for (i, p) in l.letters.windows(2).enumerate() {
+        let j = i + 1;
+        let (left, right) = (&p[0], &p[1]);
+        if left.end() < right.origin()
+            && left.hit.shape.anchor
+            && right.hit.shape.anchor
+            && left.variant.advance == l.size as i32
+            && right.variant.advance == l.size as i32
+        {
+            for cell in [left, right] {
+                let (x, r) = (cell.origin(), cell.end());
+                if 0 < x && x < r && r < band.width as i32 {
+                    let paper = band[(0, r as usize)];
+                    let rails = (0..band.height).all(|y| {
+                        band[(y, (x - 1) as usize)] == paper && band[(y, r as usize)] == paper
+                    });
+                    if rails
+                        && !band
+                            .crop([x, 0, r, band.height as i32])
+                            .data
+                            .contains(&paper)
+                    {
+                        slots.insert(j - 1);
+                        slots.insert(j);
+                        cuts.push(j);
+                        break;
+                    }
+                }
+            }
+            if cuts.last() == Some(&j) {
+                continue;
+            }
+        }
+        if right.hit.left - left.hit.right < 4 {
+            continue;
+        }
+        let gap = band.crop([
+            left.hit.right + 1,
+            0,
+            right.hit.left - 1,
+            band.height as i32,
+        ]);
+        if !uniform(gap.row(0))
+            && (0..gap.width).all(|x| (1..gap.height).all(|y| gap[(y, x)] == gap[(0, x)]))
+        {
+            let edges: HashSet<_> = (0..band.height)
+                .flat_map(|y| {
+                    [
+                        band[(y, (left.hit.right - 1) as usize)],
+                        band[(y, right.hit.left as usize)],
+                    ]
+                })
+                .collect();
+            if !gap.row(0).iter().all(|v| edges.contains(v)) {
+                cuts.push(j);
+            }
+        }
+    }
+    cuts.push(l.letters.len());
+    let mut out = vec![];
+    for p in cuts.windows(2) {
+        let (start, end) = (p[0], p[1]);
+        let mut run = l.clone();
+        run.letters = l.letters[start..end].to_vec();
+        if cuts.len() > 2 {
+            if run.letters.len() == 1 && slots.contains(&start) {
+                out.push(_slot(l.top, l.size, run.letters));
+                continue;
+            }
+            let rt = run.text();
+            if let Some(v) = VALUE.captures(&rt).and_then(|c| c.get(1)) {
+                let i = char_at_byte(&rt, v.start());
+                let c = &run.letters[i];
+                if run.letters[i - 1].end() < c.origin() && c.end() < run.letters[i + 1].origin() {
+                    out.push(_slot(l.top, l.size, vec![c.clone()]));
+                    continue;
+                }
+            }
+        }
+        out.extend(_controls(run));
+    }
+    out
+}
+
+pub(crate) fn interrupted(lines: &[Line]) -> bool {
+    use std::collections::BTreeSet;
+    let Some(first) = lines.first() else {
+        return false;
+    };
+    let size = first.size;
+    let tops: BTreeSet<_> = lines.iter().map(|l| l.top).collect();
+    let tops: Vec<_> = tops.into_iter().collect();
+    tops.len() > 1
+        && tops.windows(2).all(|w| w[1] - w[0] == size as i32)
+        && lines
+            .iter()
+            .all(|l| l.size == size && l.text().chars().any(|c| ('ぁ'..='ゖ').contains(&c)))
+}
+
+pub(crate) type TextRow = (i32, i32, String);
+fn _finish(s: &str) -> bool {
+    s.ends_with(['。', '！', '？'])
+}
+fn _quote(s: &str) -> bool {
+    s.contains(['「', '」', '『', '』'])
+}
+fn _prose(rows: &[TextRow], group: &[usize]) -> bool {
+    static PAREN_SUFFIX: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r".+[（(][^()（）]+[）)]$").unwrap());
+    if group.len() < 2 {
+        return false;
+    }
+    let values: Vec<_> = group.iter().map(|&i| rows[i].2.as_str()).collect();
+    let markers = values.iter().filter(|s| s.starts_with(['・', '･'])).count();
+    if markers == values.len() {
+        return false;
+    }
+    if markers == 0 && values.iter().all(|s| _finish(s)) {
+        let mut endings = IndexMap::<Vec<char>, usize>::new();
+        for s in &values {
+            let v: Vec<_> = s.chars().rev().take(4).collect();
+            *endings.entry(v).or_default() += 1;
+        }
+        if endings.values().max().unwrap() * 2 > values.len() {
+            return false;
+        }
+    }
+    let first = values[0];
+    let last = *values.last().unwrap();
+    if first
+        .rfind(['(', '（'])
+        .is_some_and(|i| !first[i..].contains(['）', ')']))
+        && last.ends_with(['）', ')'])
+    {
+        return true;
+    }
+    if first.starts_with(['「', '『']) {
+        return last.ends_with(['」', '』', '？', '！', '。', '!', '?']);
+    }
+    if values.iter().any(|s| _quote(s)) {
+        return false;
+    }
+    if values.iter().filter(|s| PAREN_SUFFIX.is_match(s)).count() >= 2 {
+        return false;
+    }
+    values[..values.len() - 1]
+        .iter()
+        .all(|s| s.chars().count() >= 4)
+        && (last.chars().count() >= 4 || _finish(last))
+        && values.iter().any(|s| s.chars().count() >= 7)
+        && values
+            .iter()
+            .any(|s| s.contains(['，', '。', '！', '？', '、', '；']))
+        && (group.len() >= 3 || !_finish(first))
+}
+fn _sentences(rows: &[TextRow], mut group: &[usize], out: &mut Vec<Vec<usize>>) {
+    if group.len() < 2 {
+        return;
+    }
+    let values: Vec<_> = group.iter().map(|&i| rows[i].2.as_str()).collect();
+    if values.iter().any(|s| s.contains(UNKNOWN))
+        && values[..values.len() - 1].iter().any(|s| _finish(s))
+    {
+        let mut start = 0;
+        while start < group.len() {
+            let missing = rows[group[start]].2.contains(UNKNOWN);
+            let mut end = start + 1;
+            while end < group.len() && rows[group[end]].2.contains(UNKNOWN) == missing {
+                end += 1;
+            }
+            if !missing {
+                _sentences(rows, &group[start..end], out);
+            }
+            start = end;
+        }
+        return;
+    }
+    if values.iter().any(|s| _quote(s)) {
+        let last = *values.last().unwrap();
+        let term = |s: &str| _finish(s) || s.strip_suffix(['」', '』']).is_some_and(_finish);
+        if _finish(last)
+            && group
+                .iter()
+                .all(|&i| (rows[i].0 - rows[group[0]].0).abs() <= 2)
+            && values[..values.len() - 1]
+                .iter()
+                .all(|s| s.chars().count() >= 4 && !term(s))
+            && !values.iter().any(|s| s.starts_with(['・', '･']))
+        {
+            out.push(group.to_vec());
+            return;
+        }
+        let mut start = 0;
+        for (i, p) in values.windows(2).enumerate() {
+            let end = i + 1;
+            if p[0].ends_with(['」', '』']) || p[1].starts_with(['「', '『']) {
+                if _prose(rows, &group[start..end]) {
+                    out.push(group[start..end].to_vec());
+                }
+                start = end;
+            }
+        }
+        group = &group[start..];
+    }
+    if !_prose(rows, group) {
+        return;
+    }
+    if !group
+        .iter()
+        .any(|&i| rows[i].2.contains(['「', '『', '（', '(']))
+    {
+        for i in 2..group.len().saturating_sub(1) {
+            if _finish(&rows[group[i - 1]].2)
+                && _prose(rows, &group[..i])
+                && _prose(rows, &group[i..])
+            {
+                out.push(group[..i].to_vec());
+                group = &group[i..];
+                break;
+            }
+        }
+    }
+    out.push(group.to_vec());
+}
+
+pub(crate) fn paragraphs(rows: &[TextRow]) -> Vec<Vec<usize>> {
+    let mut out = vec![];
+    let mut group: Vec<usize> = vec![];
+    let mut delimiters: Option<(char, char, i32)> = None;
+    for (i, (x, y, text)) in rows.iter().enumerate() {
+        let value: String = text.nfkc().collect();
+        let shared = (i > 0 && rows[i - 1].1 == *y) || rows.get(i + 1).is_some_and(|r| r.1 == *y);
+        let depth = |left, right| {
+            value.chars().filter(|&c| c == left).count() as i32
+                - value.chars().filter(|&c| c == right).count() as i32
+        };
+        if let Some((left, right, mut d)) = delimiters {
+            if !shared
+                && *y - rows[i - 1].1 == 16
+                && (*x - rows[group[0]].0).abs() <= 12
+                && !text.starts_with(['・', '●', '◆', '★', '【'])
+            {
+                group.push(i);
+                d += depth(left, right);
+                if d <= 0 {
+                    out.push(std::mem::take(&mut group));
+                    delimiters = None;
+                } else {
+                    delimiters = Some((left, right, d));
+                }
+                continue;
+            }
+            if group.len() > 1 {
+                out.push(std::mem::take(&mut group));
+            }
+            group.clear();
+            delimiters = None;
+        }
+        if text.ends_with(['、', '､', '，']) {
+            for j in i + 1..rows.len() {
+                let (xx, yy, _) = &rows[j];
+                if *yy - *y >= 16 {
+                    break;
+                }
+                if *yy - *y >= 12 && (*xx - *x).abs() <= 1 {
+                    out.push(vec![i, j]);
+                    break;
+                }
+            }
+        }
+        if !shared {
+            for (left, right) in [('(', ')'), ('【', '】')] {
+                let d = depth(left, right);
+                if d > 0
+                    && value
+                        .rfind(left)
+                        .is_some_and(|at| !value[at..].contains(right))
+                {
+                    _sentences(rows, &group, &mut out);
+                    group = vec![i];
+                    delimiters = Some((left, right, d));
+                    break;
+                }
+            }
+            if delimiters.is_some() {
+                continue;
+            }
+        }
+        let eligible = !shared
+            && (text.starts_with(['「', '『'])
+                || !text.contains([
+                    ':', '：', '→', '←', '↑', '↓', '◆', '★', '※', '【', '】', '［', '］', '[', ']',
+                ]));
+        if let Some(&j) = group.last() {
+            let dx = *x - rows[group[0]].0;
+            let open = text.starts_with(['「', '『']) && !text.contains(['」', '』']);
+            if !eligible || *y - rows[j].1 != 16 || !(-1..=12).contains(&dx) || open {
+                _sentences(rows, &group, &mut out);
+                group.clear();
+            }
+        }
+        if eligible {
+            group.push(i);
+        }
+    }
+    _sentences(rows, &group, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod oracle_tests {
     use super::*;
@@ -1813,5 +2313,102 @@ mod oracle_tests {
         }
         assert!(frames > 0, "provide actual indexed source input records");
         eprintln!("actual indexed input frames {frames}, old candidate outputs {candidates_seen}, independent natural old bitmap frames {actual}");
+    }
+    #[test]
+    #[ignore = "requires actual indexed input and original Python text-row/field-line oracle"]
+    fn f788_actual_field_segments_unread_retry_and_paragraphs_match_the_old_oracle() {
+        let index = LegacyFontIndex::build(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules"),
+        )
+        .unwrap();
+        let mut frames = 0;
+        let mut candidate_count = 0;
+        let mut segments = 0;
+        let mut row_inputs = 0;
+        let mut row_groups = 0;
+        let mut groups = 0;
+        let mut multi_groups = 0;
+        for rec in source_records() {
+            if let Some(raw) = rec.get("pixels") {
+                let pixels = indexed(raw);
+                let records = rec["rows"].as_array().unwrap();
+                let rows: Rows = records
+                    .iter()
+                    .map(|source| {
+                        (
+                            (
+                                source["top"].as_i64().unwrap() as i32,
+                                source["size"].as_u64().unwrap() as usize,
+                            ),
+                            inputs(source),
+                        )
+                    })
+                    .collect();
+                let a = candidates(&rows, &pixels, &index);
+                let f: Vec<_> = a
+                    .iter()
+                    .map(|l| {
+                        field_lines(l, &pixels)
+                            .iter()
+                            .map(value)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                segments += f.iter().map(Vec::len).sum::<usize>();
+                assert_eq!(
+                    json!(f),
+                    rec["field_lines"],
+                    "field_lines {}",
+                    rec["source_id"]
+                );
+                assert_eq!(
+                    json!(a
+                        .iter()
+                        .map(|l| value(&unresolved(l.clone(), &pixels)))
+                        .collect::<Vec<_>>()),
+                    rec["unresolved"],
+                    "unresolved {}",
+                    rec["source_id"]
+                );
+                assert_eq!(
+                    json!(a
+                        .iter()
+                        .map(|l| without_art(l, &pixels).as_ref().map(value))
+                        .collect::<Vec<_>>()),
+                    rec["without_art"],
+                    "without_art {}",
+                    rec["source_id"]
+                );
+                if !a.is_empty() {
+                    assert_eq!(
+                        json!(interrupted(&a)),
+                        rec["interrupted"],
+                        "interrupted {}",
+                        rec["source_id"]
+                    );
+                }
+                frames += 1;
+                candidate_count += a.len();
+            }
+            if let Some(q) = rec.get("text_rows") {
+                let rows: Vec<TextRow> = serde_json::from_value(q.clone()).unwrap();
+                let result = paragraphs(&rows);
+                assert_eq!(
+                    json!(result),
+                    rec["paragraphs"],
+                    "paragraphs {}",
+                    rec["source_id"]
+                );
+                row_inputs += rows.len();
+                groups += result.len();
+                multi_groups += result.iter().filter(|g| g.len() >= 2).count();
+                row_groups += 1;
+            }
+        }
+        assert!(
+            frames > 0 && candidate_count > 0 && row_groups > 0 && groups > 0,
+            "provide actual field and multi-row records"
+        );
+        eprintln!("old field line inputs {frames} frames, {candidate_count} candidates, {segments} field-line output segments; original paragraph function {row_groups} ordered groups of input, {row_inputs} input rows, {groups} yielded, {multi_groups} multi-row");
     }
 }

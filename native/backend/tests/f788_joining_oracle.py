@@ -9,7 +9,9 @@ provide ordered "rows": [{"top":0,"size":8,"hits":[{"left":0,"right":1,
 "bearing":0,"advance":8,"bold":false,"cropped_bottom":[],"missing_column":0}],
 "area":1,"anchor":false,"clipped":false}}]}]. Here shape.columns is the
 original LE byte string; supplying actual rows isolates joining from the
-locator. An optional pixels matrix enables the pixel-dependent later stages.
+locator. An optional pixels matrix enables the pixel-dependent later stages. A record
+can instead provide ordered "text_rows": [[x,y,text], ...] to isolate the
+original paragraph grouping without pixel-dependent candidates.
 
 Provide --manifest and --output. Run with PYTHONHASHSEED=0 if reproducible
 cross-process iteration of the old unordered Hit sets is desired (all original
@@ -155,6 +157,11 @@ def capture(j, source_id, kind, rows, pixels):
         record["field_lines"] = [[line(a) for a in j.field_lines(l, pixels)] for l in candidates]
         record["unresolved"] = [line(j.unresolved(l, pixels)) for l in candidates]
         record["without_art"] = [line(trimmed) if (trimmed := j.without_art(l, pixels)) is not None else None for l in candidates]
+        if candidates:
+            record["interrupted"] = j.interrupted(candidates)
+        text_rows = sorted([(l.box[0], l.box[1], l.text) for l in candidates], key=lambda row: (row[1], row[0]))
+        record["text_rows"] = text_rows
+        record["paragraphs"] = list(j.paragraphs(text_rows))
     return record
 
 
@@ -170,6 +177,12 @@ def main():
     manifest = json.loads(args.manifest.read_bytes())
     output = []
     for rec in manifest["records"]:
+        if "text_rows" in rec and "rows" not in rec and "pixels" not in rec:
+            text_rows = rec["text_rows"]
+            output.append({"source_id": rec["id"], "kind": "supplied_text_rows_same_input",
+                           "rows": [], "marks": [], "text_rows": text_rows,
+                           "paragraphs": list(j.paragraphs(text_rows))})
+            continue
         pixels = np.asarray(rec["pixels"], dtype=np.uint8) if "pixels" in rec else None
         if "rows" in rec:
             rows = { (row["top"], row["size"]): [decode_hit(rm, h) for h in row["hits"]] for row in rec["rows"] }
