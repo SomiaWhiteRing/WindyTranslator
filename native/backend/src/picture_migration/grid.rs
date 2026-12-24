@@ -105,18 +105,33 @@ fn rect_for(g: &Letter) -> Option<Rect> {
     let y = usize::try_from(g.hit.baseline).ok()?;
     Some(Rect::new(x, y, x.checked_add(n)?, y.checked_add(n)?))
 }
-fn canonical(cat: &GlyphCatalog, g: &Letter) -> bool {
-    let Some(v) = &g.variant else { return false };
-    let q = cat.exact_shapes(g.hit.line_size, &g.hit.shape.columns);
-    let ids = q
-        .iter()
-        .flat_map(|h| h.variants.iter())
-        .filter(|a| {
+/// Font providers may contain exactly the same physical advance cell.
+/// Their face IDs alone are not competing readings. Query the observed exact
+/// columns and require unchanged bearing/advance and variant geometry before
+/// selecting a deterministic representative; a different codepoint still
+/// defeats the source donor.
+fn canonical_variant(cat: &GlyphCatalog, g: &Letter) -> Option<GlyphVariant> {
+    let v = g.variant.as_ref()?;
+    let mut representative: Option<GlyphVariant> = None;
+    let mut observed_face = false;
+    for shape in cat.exact_shapes(g.hit.line_size, &g.hit.shape.columns) {
+        for a in shape.variants.iter().filter(|a| {
             a.kind == VariantKind::Exact && a.bearing == v.bearing && a.advance == v.advance
-        })
-        .map(|a| (a.ch, a.face))
-        .collect::<BTreeSet<_>>();
-    ids.len() == 1 && ids.contains(&(v.ch, v.face))
+        }) {
+            if a.ch != v.ch
+                || a.bold != v.bold
+                || a.missing_column != v.missing_column
+                || a.cropped_bottom != v.cropped_bottom
+            {
+                return None;
+            }
+            observed_face |= a.face == v.face;
+            if representative.as_ref().is_none_or(|old| a < old) {
+                representative = Some(a.clone());
+            }
+        }
+    }
+    observed_face.then_some(representative?)
 }
 fn donor(im: &ScanImage, g: &Letter, cat: &GlyphCatalog, seed: bool) -> Option<Donor> {
     let v = g.variant.as_ref()?;
@@ -133,10 +148,10 @@ fn donor(im: &ScanImage, g: &Letter, cat: &GlyphCatalog, seed: bool) -> Option<D
         || g.hit.right > r.right
         || g.hit.right.checked_sub(g.hit.left) != Some(g.hit.shape.columns.len())
         || rail(im, r).is_none()
-        || !canonical(cat, g)
     {
         return None;
     }
+    let variant = canonical_variant(cat, g)?;
     let mut ink = PixelMask::zeros(r).ok()?;
     let mut cast = ink.clone();
     for (dx, &col) in g.hit.shape.columns.iter().enumerate() {
@@ -183,14 +198,31 @@ fn donor(im: &ScanImage, g: &Letter, cat: &GlyphCatalog, seed: bool) -> Option<D
     {
         return None;
     }
+    let mut g = g.clone();
+    g.variant = Some(variant);
     Some(Donor {
         r,
-        g: g.clone(),
+        g,
         ink,
         cast,
         bg,
         shade,
     })
+}
+/// Identical providers may describe the same real cell, never merely a
+/// similar mask. Preserve actual palette/index, paper and cast evidence.
+fn same_donor(a: &Donor, b: &Donor) -> bool {
+    a.r == b.r
+        && a.g.ch() == b.g.ch()
+        && a.g.hit.line_size == b.g.hit.line_size
+        && a.g.variant.as_ref().map(|v| v.advance) == b.g.variant.as_ref().map(|v| v.advance)
+        && a.ink == b.ink
+        && a.cast == b.cast
+        && a.bg == b.bg
+        && a.shade == b.shade
+}
+fn preferred_donor(a: &Donor, b: &Donor) -> bool {
+    a.g.variant.as_ref() < b.g.variant.as_ref()
 }
 fn sample(im: &ScanImage, m: &PixelMask) -> Vec<PixelColor> {
     pts(m.rect)
@@ -430,14 +462,25 @@ fn unique_geometry(im: &ScanImage, d: &Donor, target: Rect, cat: &GlyphCatalog) 
                     && other[x] & !a == 0
             });
             if matches {
-                only.insert((v.ch, v.face));
+                // Hidden source ink must be uniquely determined, not just
+                // the spelling. Distinct complete advance-cell geometries
+                // stay competing even if they have the same Unicode and
+                // observationally identical visible cast.
+                only.insert((v.ch, (0..n).map(col).collect::<Vec<_>>()));
                 if only.len() > 1 {
                     return false;
                 }
             }
         }
     }
-    only.len() == 1 && only.contains(&(d.g.ch().unwrap(), d.g.variant.as_ref().unwrap().face))
+    let donor_cell = (0..n)
+        .map(|x| {
+            (0..n).fold(0u16, |c, y| {
+                c | (u16::from(d.ink.get(d.r.left + x, d.r.top + y)) << y)
+            })
+        })
+        .collect::<Vec<_>>();
+    only.len() == 1 && only.contains(&(d.g.ch().unwrap(), donor_cell))
 }
 fn donors_from<'a>(
     im: &ScanImage,
@@ -456,12 +499,13 @@ fn donors_from<'a>(
             let Some(d) = donor(im, g, cat, true) else {
                 continue;
             };
-            if set
-                .get(&r)
-                .is_some_and(|p: &Donor| p.g.ch() != d.g.ch() || p.ink != d.ink)
-            {
-                set.remove(&r);
-                amb.insert(r);
+            if let Some(old) = set.get(&r) {
+                if !same_donor(old, &d) {
+                    set.remove(&r);
+                    amb.insert(r);
+                } else if preferred_donor(&d, old) {
+                    set.insert(r, d);
+                }
             } else {
                 set.insert(r, d);
             }
@@ -535,14 +579,12 @@ fn cell_donor(im: &ScanImage, r: Rect, cat: &GlyphCatalog) -> Option<Donor> {
                         unresolved: false,
                     };
                     if let Some(d) = donor(im, &g, cat, false) {
-                        if accepted.as_ref().is_some_and(|q| {
-                            q.g.ch() != d.g.ch()
-                                || q.g.variant.as_ref().unwrap().face != v.face
-                                || q.ink != d.ink
-                        }) {
+                        if accepted.as_ref().is_some_and(|q| !same_donor(q, &d)) {
                             return None;
                         }
-                        accepted = Some(d);
+                        if accepted.as_ref().is_none_or(|q| preferred_donor(&d, q)) {
+                            accepted = Some(d);
+                        }
                     }
                 }
             }
@@ -989,6 +1031,112 @@ mod tests {
         im.indices.as_mut().unwrap()[i] = k;
         im.rgba[i] = im.palette[usize::from(k)];
     }
+    #[test]
+    fn equal_provider_aliases_do_not_conflict_but_distinct_complete_ink_still_does() {
+        let original = cells();
+        let im = scene(&original, false);
+        let target = Rect::new(34, 7, 42, 15);
+        let base = GlyphCatalog::from_cells(original.clone(), vec![]);
+        let base_rows = automatic(&im, &base);
+        let source = base_rows
+            .iter()
+            .find(|p| p.rect == target && p.grid.is_some())
+            .unwrap();
+        let witness = source.grid.as_ref().unwrap();
+        let donors = |rows: &[ProvedLine]| {
+            rows.iter()
+                .map(|p| (p.rect, p.line.text()))
+                .collect::<BTreeSet<_>>()
+        };
+        // Two providers measured the exact same full Unicode/advance cell;
+        // duplicate provider metadata cannot remove the original physical labels.
+        let mut equivalent = original.clone();
+        equivalent.extend(original.iter().cloned().map(|mut g| {
+            g.face = 3;
+            g
+        }));
+        for reverse in [false, true] {
+            if reverse {
+                equivalent.reverse();
+            }
+            let cat = GlyphCatalog::from_cells(equivalent.clone(), vec![]);
+            let rows = automatic(&im, &cat);
+            assert_eq!(donors(&rows), donors(&base_rows));
+            let row = rows
+                .iter()
+                .find(|p| p.rect == target && p.grid.is_some())
+                .unwrap();
+            assert_eq!(row.grid.as_ref(), Some(witness));
+            assert_eq!(row.ink, source.ink);
+            // The same actual live-catalog writer guard must remeasure the
+            // stable representative, rather than trust a persisted face ID.
+            verify_with_catalog_roles(&im, witness, &row.ink, &cat, &[]).unwrap();
+            let mut forged = witness.clone();
+            forged.face = 3;
+            assert!(verify_with_catalog_roles(&im, &forged, &row.ink, &cat, &[]).is_err());
+        }
+        // Different Unicode with the very same physical full-cell pen is
+        // still a real ambiguity even if the provider happened to differ.
+        let mut rival = original[0].clone();
+        rival.face = 3;
+        rival.ch = '宮';
+        let different_reading =
+            GlyphCatalog::from_cells(original.iter().cloned().chain([rival]).collect(), vec![]);
+        assert!(!automatic(&im, &different_reading)
+            .iter()
+            .any(|p| p.rect == target && p.grid.is_some()));
+        assert!(
+            verify_with_catalog_roles(&im, witness, &source.ink, &different_reading, &[]).is_err()
+        );
+        // Same Unicode but physically different hidden full-cell pen with
+        // the identical visible cast must also remain ambiguous. Removing
+        // one isolated diagonal-start pen pixel leaves its cast unchanged.
+        let mut rival = original[0].clone();
+        rival.face = 3;
+        let mut altered = false;
+        for x in 1..6 {
+            for y in 1..6 {
+                if !altered
+                    && rival.columns[x] & (1 << y) != 0
+                    && rival.columns[x - 1] & (1 << (y - 1)) == 0
+                    && rival.columns[x + 1] & (1 << (y + 1)) != 0
+                {
+                    rival.columns[x] &= !(1 << y);
+                    altered = true;
+                }
+            }
+        }
+        assert!(altered);
+        let cast = |cols: &[u16]| {
+            (0..cols.len())
+                .map(|x| {
+                    if x == 0 {
+                        0
+                    } else {
+                        (cols[x - 1] << 1) & !cols[x] & 0xff
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_ne!(rival.columns, original[0].columns);
+        assert_eq!(cast(&rival.columns), cast(&original[0].columns));
+        let different_ink =
+            GlyphCatalog::from_cells(original.iter().cloned().chain([rival]).collect(), vec![]);
+        assert!(!automatic(&im, &different_ink)
+            .iter()
+            .any(|p| p.rect == target && p.grid.is_some()));
+        assert!(verify_with_catalog_roles(&im, witness, &source.ink, &different_ink, &[]).is_err());
+        // The equivalence exception never permits a protected actual donor.
+        let cat = GlyphCatalog::from_cells(equivalent, vec![]);
+        let role = RoleEvidence {
+            kind: RoleKind::RuntimeGlyphBank,
+            rect: Some(witness.donor),
+            mask: None,
+            detail: "protected actual donor".into(),
+        };
+        assert!(verify_with_catalog_roles(&im, witness, &source.ink, &cat, &[role]).is_err());
+    }
+
     #[test]
     fn masked_grid_reading_requires_one_exact_cast_font_and_independent_genuine_boxes() {
         let normal = cells();
