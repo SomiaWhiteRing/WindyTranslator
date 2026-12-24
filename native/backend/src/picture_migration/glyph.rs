@@ -630,8 +630,18 @@ fn voiced_shapes(kana: &BTreeMap<char, Vec<u16>>, fallback: &mut Alternatives) {
             '\u{309a}' => &[2, 5, 2],
             _ => continue,
         };
+        // The original 10px composition compares aligned full cells and
+        // considers up to three overlapping columns. Incompatible advances
+        // or a body narrower than that evidence are not reconstructible by
+        // this operation; keep any real natural glyph but don't compose it.
+        if base.len() != cell.len() {
+            continue;
+        }
         let body: Vec<u16> = base.iter().zip(cell).map(|(a, b)| a & b).collect();
         let Some((l, r)) = tight(&body) else { continue };
+        if r - l < 3 {
+            continue;
+        }
         let columns: Vec<u16> = body[l..r].iter().map(|c| c << 2).collect();
         let v = Variant {
             face: 1,
@@ -1317,5 +1327,179 @@ print(json.dumps({'pillow':PIL.__version__, 'ft':features.version('freetype2'), 
                 false, false, true
             ]
         )));
+    }
+    #[test]
+    #[ignore = "requires independent legacy profile oracle from legally available fonts"]
+    fn frozen_legacy_all_variant_profiles() {
+        #[derive(serde::Deserialize)]
+        struct Expected {
+            count: usize,
+            sha: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Oracle {
+            cells: Vec<(u8, u32, usize, Vec<u16>)>,
+            expected: BTreeMap<String, Expected>,
+        }
+        let file = std::env::var_os("WINDY_PICTURE_VARIANT_ORACLE")
+            .expect("legally available profile oracle");
+        let oracle: Oracle = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
+        let mut cells = Vec::new();
+        let mut sources = Vec::new();
+        read_misaki(&root, &mut cells, &mut sources).unwrap();
+        cells.extend(
+            oracle
+                .cells
+                .into_iter()
+                .map(|(face, ch, height, columns)| GlyphCell {
+                    face,
+                    ch: char::from_u32(ch).unwrap(),
+                    height,
+                    columns,
+                }),
+        );
+        let cat = GlyphCatalog::from_cells(cells, sources);
+        let mut shapes: Vec<_> = cat.shapes.values().flatten().collect();
+        shapes.sort_by_key(|s| (s.height, &s.columns));
+        let shapes: Vec<_> = shapes
+            .iter()
+            .map(|s| {
+                let variants = s
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        (
+                            v.face,
+                            v.ch as u32,
+                            v.bearing,
+                            v.advance,
+                            v.bold,
+                            v.cropped_bottom.clone(),
+                            v.missing_column,
+                        )
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                serde_json::json!([s.height, s.columns, variants, s.area, s.anchor, s.clipped])
+            })
+            .collect();
+        let seeds: Vec<_> = cat
+            .seeds
+            .iter()
+            .map(|(mask, heights)| serde_json::json!([mask, heights]))
+            .collect();
+        let mut initials: Vec<_> = cat.initials.iter().collect();
+        initials.sort_by_key(|(k, _)| *k);
+        let initials: Vec<_> = initials
+            .into_iter()
+            .map(|((face, data), ch)| serde_json::json!([face, data, ch.map(|c| c as u32)]))
+            .collect();
+        let mut runs: Vec<_> = cat.runs.iter().collect();
+        runs.sort_by_key(|(k, _)| *k);
+        let runs: Vec<_> = runs
+            .into_iter()
+            .map(|((advance, height, width, order), candidates)| {
+                serde_json::json!([
+                    [advance, height, width, order],
+                    candidates
+                        .iter()
+                        .map(|(ch, strokes)| (*ch as u32, strokes))
+                        .collect::<Vec<_>>()
+                ])
+            })
+            .collect();
+        let mut digits: Vec<_> = cat.digits.iter().collect();
+        digits.sort_by_key(|(k, _)| *k);
+        let digits: Vec<_> = digits
+            .into_iter()
+            .map(|(mask, ch)| serde_json::json!([mask, *ch as u32]))
+            .collect();
+        let sections = [
+            ("shapes", shapes),
+            ("seeds", seeds),
+            ("initials", initials),
+            ("runs", runs),
+            ("digits", digits),
+        ];
+        let old_sections: Option<serde_json::Value> =
+            std::env::var_os("WINDY_PICTURE_VARIANT_SECTIONS")
+                .map(|path| serde_json::from_slice(&fs::read(path).unwrap()).unwrap());
+        let mut errors = Vec::new();
+        for (name, rows) in sections {
+            let expected = &oracle.expected[name];
+            let digest = format!("{:x}", Sha256::digest(serde_json::to_vec(&rows).unwrap()));
+            println!(
+                "legacy profile section {name} old={} new={} sha={digest}",
+                expected.count,
+                rows.len()
+            );
+            if expected.sha != digest || expected.count != rows.len() {
+                errors.push(name.to_owned());
+                if let Some(old) = &old_sections {
+                    let key = |v: &serde_json::Value| {
+                        if name == "shapes" || name == "initials" {
+                            serde_json::to_string(&serde_json::json!([v[0], v[1]])).unwrap()
+                        } else {
+                            serde_json::to_string(&v[0]).unwrap()
+                        }
+                    };
+                    let a = old[name]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| (key(v), v))
+                        .collect::<BTreeMap<_, _>>();
+                    let b = rows.iter().map(|v| (key(v), v)).collect::<BTreeMap<_, _>>();
+                    println!(
+                        "profile {name} old-only={} new-only={} changed={}",
+                        a.keys().filter(|k| !b.contains_key(*k)).count(),
+                        b.keys().filter(|k| !a.contains_key(*k)).count(),
+                        a.iter()
+                            .filter(|(k, v)| b.get(*k).is_some_and(|n| n != *v))
+                            .count()
+                    );
+                    for (k, v) in a
+                        .iter()
+                        .filter(|(k, v)| b.get(*k).is_some_and(|n| n != *v))
+                        .take(2)
+                    {
+                        println!("profile changed old {v} new {}", b[k]);
+                    }
+                    if let Some((_, v)) = a.iter().find(|(k, _)| !b.contains_key(*k)) {
+                        println!("profile old-only example {v}");
+                    }
+                    if let Some((_, v)) = b.iter().find(|(k, _)| !a.contains_key(*k)) {
+                        println!("profile new-only example {v}");
+                    }
+                }
+            }
+        }
+        assert!(errors.is_empty(), "inventory sections differ: {:?}", errors);
+    }
+    #[test]
+    fn voiced_composition_respects_aligned_measured_body_precondition() {
+        let make = |ch, columns: &[u16]| GlyphCell {
+            face: 1,
+            ch,
+            height: 10,
+            columns: columns.to_vec(),
+        };
+        let base = [0, 28, 20, 63, 16, 4, 0, 0, 0, 0];
+        let voiced = [0, 28, 20, 63, 16, 4, 2, 1, 0, 0];
+        let cat = GlyphCatalog::from_cells(vec![make('か', &base), make('が', &voiced)], vec![]);
+        assert!(cat.shapes.get(&12).unwrap().iter().any(|s| s
+            .variants
+            .iter()
+            .any(|v| v.face == 1 && v.ch == 'が' && v.kind == VariantKind::Composed)));
+        let narrow = [0, 4, 12, 0, 0, 0, 0, 0, 0, 0];
+        let mismatch = [0, 4, 12, 1, 0, 0, 0, 0, 0];
+        let bad =
+            GlyphCatalog::from_cells(vec![make('か', &narrow), make('が', &mismatch)], vec![]);
+        assert!(bad.shapes.get(&12).is_none());
+        assert!(bad.shapes[&10]
+            .iter()
+            .any(|s| s.variants.iter().any(|v| v.ch == 'が')));
     }
 }
