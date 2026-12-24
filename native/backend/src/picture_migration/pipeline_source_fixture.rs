@@ -499,6 +499,126 @@ mod d_pipeline_source_fixture {
         check_frame(&got.rows[0], number, (number - 1) * 72, number * 72);
     }
 
+    /// CP932 has two byte encodings of U+9ED1 (NEC-selected IBM and IBM
+    /// extension). Test actual Windows RPGRewriter, not a guessed replacement
+    /// for an unresolvable frame reference. This name shares the CI filter with
+    /// the ordinary actual frame-index smoke above.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires actual bundled Windows Rewriter; run explicitly on Windows CI"]
+    fn actual_windows_rewriter_frame_idx_cp932_vendor() {
+        let d = tempfile::tempdir().unwrap();
+        let game = d.path();
+        fs::create_dir_all(game.join("Picture")).unwrap();
+        let fixtures: [(&[u8], &str); 4] = [
+            (b"a_\xee\xec_end", "a_黑_end"),
+            (b"b_\xfc\x4b_end", "b_黑_end"),
+            // 0x5C here is a Shift-JIS trail byte, not a path separator.
+            (b"c_\x83\x5c_end", "c_ソ_end"),
+            (b"d_\x81\x40_end", "d_　_end"),
+        ];
+        let nominal = png_indexed(16, 8, &vec![0; 16 * 8], png::BitDepth::Eight);
+        for (_, expected) in fixtures {
+            fs::write(
+                game.join("Picture").join(format!("{expected}.png")),
+                &nominal,
+            )
+            .unwrap();
+        }
+        fs::write(
+            game.join("RPG_RT.ini"),
+            b"[RPG_RT]\r\nGameTitle=CP932 frame fixture\r\n",
+        )
+        .unwrap();
+        let mut lmt = vec![];
+        blob(&mut lmt, b"LcfMapTree");
+        lmt.extend([0, 0, 0, 0]);
+        fs::write(game.join("RPG_RT.lmt"), lmt).unwrap();
+        let mut script = vec![];
+        for (i, (bytes, _)) in fixtures.iter().enumerate() {
+            script.extend(ber(11110));
+            script.push(0);
+            blob(&mut script, bytes);
+            script.extend(ber(30));
+            let mut p = [0u32; 30];
+            p[0] = (i + 1) as u32;
+            p[2] = 160;
+            p[3] = 120;
+            p[5] = 100;
+            p[8..12].fill(100);
+            p[22..26].copy_from_slice(&[2, 1, 0, 1]);
+            for n in p {
+                script.extend(ber(n));
+            }
+        }
+        script.extend([0, 0, 0, 0]);
+        let mut bank = ber(1);
+        bank.extend(ber(1));
+        chunk(&mut bank, 0x01, b"CP932 vendor frame fixture");
+        chunk(&mut bank, 0x15, &ber(script.len() as u32));
+        chunk(&mut bank, 0x16, &script);
+        bank.push(0);
+        let mut db = vec![];
+        blob(&mut db, b"LcfDataBase");
+        chunk(&mut db, 0x19, &bank);
+        db.push(0);
+        fs::write(game.join("RPG_RT.ldb"), db).unwrap();
+        let exe =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules/RPGRewriter/RPGRewriter.exe");
+        let output = game.join("actual-cp932-frames.json");
+        crate::engine::run_rewriter(
+            &exe,
+            game,
+            &[
+                "-export",
+                "-pictureframes",
+                output.to_str().unwrap(),
+                "-readcode",
+                "932",
+                "-filereadcode",
+                "932",
+                "-miscreadcode",
+                "932",
+            ],
+            false,
+        )
+        .unwrap();
+        let data = fs::read(&output).expect("actual Rewriter must produce CP932 frame index");
+        let raw: Value =
+            serde_json::from_slice(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))
+                .expect("actual CP932 index must be valid JSON");
+        // Check the actual tool's decoded spelling, so a '?' replacement or
+        // a valid Unicode variant that resolves a different physical asset is
+        // a red gate rather than a fuzzy match in Windy.
+        assert_eq!(
+            raw.as_object().unwrap().len(),
+            fixtures.len(),
+            "actual CP932 index: {raw}"
+        );
+        let index = FrameIndex::parse(&data).unwrap();
+        let catalog = ResourceCatalog::discover(game, &Value::Null).unwrap();
+        assert_eq!(catalog.files.len(), fixtures.len());
+        for (_, expected) in fixtures {
+            assert_eq!(
+                raw[expected],
+                json!([{"Item1":2,"Item2":1,"Item3":1}]),
+                "actual Windows Rewriter did not preserve {expected:?}; actual index: {raw}"
+            );
+            let filename = format!("{expected}.png");
+            let resource = catalog.files.iter().find(|r| r.name == filename).unwrap();
+            let uses = index.for_resource(resource);
+            assert_eq!(uses.len(), 1, "exact physical owner {filename:?}");
+            assert_eq!((uses[0].columns, uses[0].rows, uses[0].number), (2, 1, 1));
+            let source = SourceRaster::read(&resource.path).unwrap();
+            let frames = index.frames(resource, &source).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].number, Some(1));
+            let grid = frames[0].grid.unwrap();
+            assert_eq!((grid.columns, grid.rows), (2, 1));
+            assert_eq!(frames[0].rect.xyxy(), [0, 0, 8, 8]);
+        }
+    }
+
     #[test]
     fn actual_prepare_disk_preserves_frame_owner_and_rejects_stale_originals() {
         use crate::{
