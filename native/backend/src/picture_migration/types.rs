@@ -282,6 +282,8 @@ pub enum VariantKind {
     DigitCompact,
     /// User-selected glyph with independently observed subset of its real template.
     ManualObserved,
+    /// Exact surviving two-layer imprint of a clipped first glyph.
+    InitialImprint,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GlyphVariant {
