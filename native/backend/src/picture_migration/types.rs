@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub type Rgba = [u8; 4];
+pub(crate) const MAX_SOURCE_PIXELS: usize = 64 * 1024 * 1024;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord, Default,
@@ -406,16 +407,31 @@ impl Line {
 
 /// Dense 0/1 mask, row-major, local to the half-open scan rectangle.
 /// When published, use FrameTransform to map to original pixels, not to redefine the evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PixelMask {
     pub rect: Rect,
-    #[serde(with = "packed_mask")]
+    #[serde(serialize_with = "packed_mask::serialize")]
     pub bits: Vec<u8>,
+}
+impl<'de> Deserialize<'de> for PixelMask {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            rect: Rect,
+            #[serde(deserialize_with = "packed_mask::deserialize")]
+            bits: Vec<u8>,
+        }
+        let w = Wire::deserialize(d)?;
+        Self::new(w.rect, w.bits).map_err(serde::de::Error::custom)
+    }
 }
 impl PixelMask {
     pub fn new(rect: Rect, bits: Vec<u8>) -> Result<Self> {
         ensure!(
-            rect.valid() && rect.area() == Some(bits.len()) && bits.iter().all(|&v| v <= 1),
+            rect.valid()
+                && bits.len() <= MAX_SOURCE_PIXELS
+                && rect.area() == Some(bits.len())
+                && bits.iter().all(|&v| v <= 1),
             "无效像素掩模"
         );
         Ok(Self { rect, bits })
@@ -567,11 +583,12 @@ pub struct FieldProposal {
 // New-schema evidence never reconstructs old layout caches; vectors in memory
 // and every source/hidden-proof validator remain unchanged.
 mod packed_mask {
+    use super::MAX_SOURCE_PIXELS;
     use base64::{engine::general_purpose::STANDARD, Engine};
     use serde::{de::Error, ser::Error as _, Deserialize, Deserializer, Serializer};
     pub(super) fn serialize<S: Serializer>(bits: &[u8], s: S) -> Result<S::Ok, S::Error> {
         let n = u32::try_from(bits.len()).map_err(S::Error::custom)?;
-        if bits.iter().any(|&b| b > 1) {
+        if bits.len() > MAX_SOURCE_PIXELS || bits.iter().any(|&b| b > 1) {
             return Err(S::Error::custom("nonbinary source mask"));
         }
         let mut out = vec![0; 4 + bits.len().div_ceil(8)];
@@ -583,6 +600,9 @@ mod packed_mask {
     }
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(d)?;
+        if text.len() > 3 + (4 + MAX_SOURCE_PIXELS.div_ceil(8)).div_ceil(3) * 4 {
+            return Err(D::Error::custom("packed source mask too large"));
+        }
         let raw = STANDARD
             .decode(
                 text.strip_prefix("B1:")
@@ -595,7 +615,8 @@ mod packed_mask {
                 .try_into()
                 .unwrap(),
         ) as usize;
-        if raw.len() != 4 + n.div_ceil(8)
+        if n > MAX_SOURCE_PIXELS
+            || raw.len() != 4 + n.div_ceil(8)
             || (n % 8 != 0 && raw.last().is_some_and(|v| *v >> (n % 8) != 0))
         {
             return Err(D::Error::custom("packed mask size or padding differs"));
@@ -765,6 +786,14 @@ mod packing_tests {
         run.extend_from_slice(&[1, 2, 3, 255, 1, 0]);
         bad["pixels"] = format!("C1:{}", STANDARD.encode(run)).into();
         assert!(serde_json::from_value::<PaperProof>(bad).is_err());
+        let mut wrong = json.clone();
+        wrong["exposed"]["bits"] = format!("B1:{}", STANDARD.encode(0u32.to_le_bytes())).into();
+        assert!(serde_json::from_value::<PaperProof>(wrong).is_err());
+        let mut wrong = json.clone();
+        let mut scant = 4999u32.to_le_bytes().to_vec();
+        scant.resize(4 + 4999usize.div_ceil(8), 0);
+        wrong["exposed"]["bits"] = format!("B1:{}", STANDARD.encode(scant)).into();
+        assert!(serde_json::from_value::<PaperProof>(wrong).is_err());
         let mut raw = 9u32.to_le_bytes().to_vec();
         raw.extend_from_slice(&[0, 0b10000000]);
         let mut bad = json.clone();

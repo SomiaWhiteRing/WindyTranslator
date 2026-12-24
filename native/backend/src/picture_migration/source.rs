@@ -14,8 +14,6 @@ use std::{
     path::Path,
 };
 
-const MAX_PIXELS: usize = 64 * 1024 * 1024;
-
 #[derive(Clone, Debug)]
 enum Format {
     Xyz,
@@ -61,7 +59,7 @@ impl VerifiedSource<'_> {
 fn checked_pixels(w: usize, h: usize) -> Result<usize> {
     ensure!(w > 0 && h > 0, "图像尺寸无效");
     let n = w.checked_mul(h).context("图像尺寸溢出")?;
-    ensure!(n <= MAX_PIXELS, "图像超过无损处理像素上限");
+    ensure!(n <= MAX_SOURCE_PIXELS, "图像超过无损处理像素上限");
     Ok(n)
 }
 fn slice(b: &[u8], p: usize, n: usize) -> Result<&[u8]> {
