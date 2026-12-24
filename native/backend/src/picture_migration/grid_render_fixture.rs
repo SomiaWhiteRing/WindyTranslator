@@ -200,3 +200,130 @@ fn actual_hidden_grid_export_and_writeback_are_independent_of_donor_cells() {
         );
     }
 }
+
+#[test]
+fn transparent_stored_paper_is_proved_without_guessing_the_scene_or_palette_alias() {
+    let modules = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../modules");
+    let cat = GlyphCatalog::build(&modules).unwrap();
+    let (w, h) = (56, 24);
+    let mut original_paper = vec![3u8; w * h];
+    // An independent nontext object outside the text field, with a distinct
+    // opaque native index. It must survive both erase and redraw.
+    for y in 5..13 {
+        for x in 44..49 {
+            original_paper[y * w + x] = 0;
+        }
+    }
+    let mut raw = original_paper.clone();
+    let mut dots = HashSet::new();
+    let mut x = 8;
+    for ch in "確認".chars() {
+        let g = Target(&cat).measure(8, ch).unwrap();
+        for (dx, dy) in g.dots {
+            dots.insert((x + dx as usize, 7 + dy as usize));
+        }
+        x += g.advance as usize;
+    }
+    for &(x, y) in &dots {
+        raw[(y + 1) * w + x + 1] = 2;
+    }
+    for &(x, y) in &dots {
+        raw[y * w + x] = 1;
+    }
+    let make = |raw: &[u8]| {
+        let mut bytes = vec![];
+        {
+            let colors = vec![
+                80, 120, 50, 245, 250, 255, 19, 20, 21, 13, 65, 72, 13, 65, 72, 13, 65, 72,
+            ];
+            let mut e = png::Encoder::new(&mut bytes, w as u32, h as u32);
+            e.set_color(png::ColorType::Indexed);
+            e.set_depth(png::BitDepth::Four);
+            e.set_palette(colors);
+            e.set_trns(vec![255, 255, 255, 0, 0, 127]);
+            let packed = raw
+                .chunks_exact(2)
+                .map(|c| (c[0] << 4) | c[1])
+                .collect::<Vec<_>>();
+            e.write_header().unwrap().write_image_data(&packed).unwrap();
+        }
+        SourceRaster::from_bytes(bytes).unwrap()
+    };
+    let scan = |s: &SourceRaster| {
+        let id = s.identity("Picture/constructed.png");
+        let frame = FrameSpec {
+            rect: Rect::new(0, 0, w, h),
+            grid: None,
+            number: None,
+        };
+        let resource = Resource {
+            name: id.relative_path.clone(),
+            actual_name: id.relative_path.clone(),
+            path: PathBuf::new(),
+            aliases: vec![],
+        };
+        let plan = AssetPlan {
+            identity: id,
+            frames: vec![frame],
+            roles: vec![],
+        };
+        pipeline::scan_source(
+            &resource,
+            s,
+            &plan,
+            &cat,
+            &SystemTables::default(),
+            &RuntimeBanks::default(),
+        )
+        .unwrap()
+    };
+    let source = make(&raw);
+    let got = scan(&source);
+    let row = got
+        .rows
+        .iter()
+        .find(|r| r["text"] == "確認")
+        .unwrap_or_else(|| panic!("{:?}", got.candidates));
+    let record: FieldRecord = serde_json::from_value(row["evidence"].clone()).unwrap();
+    assert_eq!(record.lines[0].paper.kind, PaperKind::TransparentSolid);
+    let image = source.view(Rect::new(0, 0, w, h), false).unwrap();
+    assert!(record.lines[0]
+        .paper
+        .pixels
+        .iter()
+        .all(|p| p.rgba == [13, 65, 72, 0] && p.index == Some(3)));
+    let edits = render::paint(
+        &image,
+        &record,
+        "",
+        &mut Target(&cat),
+        &SystemTables::default(),
+        &[],
+        true,
+    )
+    .unwrap();
+    let erased = SourceRaster::from_bytes(source.encode_patch(&edits).unwrap()).unwrap();
+    assert_eq!(erased.indices.unwrap(), original_paper);
+    let edits = render::paint(
+        &image,
+        &record,
+        "確認",
+        &mut Target(&cat),
+        &SystemTables::default(),
+        &[],
+        false,
+    )
+    .unwrap();
+    let same = SourceRaster::from_bytes(source.encode_patch(&edits).unwrap()).unwrap();
+    assert_eq!(same.indices.unwrap(), raw);
+    let r = record.lines[0].rect;
+    let sample = (r.top..r.bottom)
+        .flat_map(|y| (r.left..r.right).map(move |x| (x, y)))
+        .find(|&(x, y)| raw[y * w + x] == 3)
+        .unwrap();
+    for index in [4, 5] {
+        let mut bad = raw.clone();
+        bad[sample.1 * w + sample.0] = index;
+        assert!(!scan(&make(&bad)).rows.iter().any(|r| r["text"] == "確認"));
+    }
+}

@@ -702,14 +702,10 @@ pub(crate) fn validate_line(image: &ScanImage, p: &ProvedLine) -> Result<()> {
             paper.exposed.bits[i] == u8::from(observed[i].is_none()),
             "可见纸面证据不同"
         );
-        ensure!(paper.pixels[i].rgba[3] == 255, "目标纸面不透明");
-        if image.native_indexed {
-            let index = paper.pixels[i].index.context("原调色索引缺失")?;
-            ensure!(
-                image.palette.get(index as usize) == Some(&paper.pixels[i].rgba),
-                "底图索引不一致"
-            );
-        }
+        ensure!(
+            valid_paper_color(image, paper.pixels[i], paper.kind),
+            "底图的原透明度或调色索引不一致"
+        );
     }
     Ok(())
 }
@@ -883,12 +879,106 @@ fn layered_proofs(image: &ScanImage, paint: &PixelMask, identity: &str) -> Vec<P
     }
     found
 }
+/// A fully transparent PNG can still have a perfectly known *stored* paper
+/// value. This proves the original native index/RGBA; it does not infer the
+/// scene below the image, assume partial-alpha compositing, or change tRNS.
+/// Require independent full raw paper strips as well as every exposed pixel
+/// in the field. Visually identical transparent palette aliases do not vote
+/// for one another.
+fn transparent_solid_proof(
+    image: &ScanImage,
+    paint: &PixelMask,
+    identity: &str,
+) -> Option<PaperProof> {
+    let r = paint.rect;
+    let c = points(r)
+        .filter(|&(x, y)| !paint.get(x, y))
+        .find_map(|(x, y)| image.pixel(x, y))?;
+    if c.rgba[3] != 0 || !valid_paper_color(image, c, PaperKind::TransparentSolid) {
+        return None;
+    }
+    let exposed = PixelMask::new(
+        r,
+        points(r).map(|(x, y)| u8::from(!paint.get(x, y))).collect(),
+    )
+    .ok()?;
+    if exposed.count() < 2
+        || points(r).any(|(x, y)| {
+            let Some(raw) = image.pixel(x, y) else {
+                return true;
+            };
+            if paint.get(x, y) {
+                raw.rgba[3] != 255
+            } else {
+                raw != c
+            }
+        })
+    {
+        return None;
+    }
+    let mut strips = vec![];
+    for x in r.left.saturating_sub(2)..r.right.saturating_add(2).min(image.width) {
+        if r.height() >= 2
+            && (r.top..r.bottom).all(|y| !paint.get(x, y) && image.pixel(x, y) == Some(c))
+        {
+            strips.push(Rect::new(x, r.top, x + 1, r.bottom));
+        }
+    }
+    for y in r.top.saturating_sub(2)..r.bottom.saturating_add(2).min(image.height) {
+        if r.width() >= 2
+            && (r.left..r.right).all(|x| !paint.get(x, y) && image.pixel(x, y) == Some(c))
+        {
+            strips.push(Rect::new(r.left, y, r.right, y + 1));
+        }
+    }
+    if strips.len() < 2 {
+        return None;
+    }
+    let mut witnesses = vec![Witness {
+        asset: identity.into(),
+        rect: r,
+        purpose: "exact exposed original fully transparent stored pixels".into(),
+    }];
+    witnesses.extend(strips.into_iter().map(|rect| Witness {
+        asset: identity.into(),
+        rect,
+        purpose: "independent continuous raw transparent paper".into(),
+    }));
+    Some(PaperProof {
+        rect: r,
+        pixels: vec![c; r.area()?],
+        kind: PaperKind::TransparentSolid,
+        witnesses,
+        shared: vec![],
+        exposed,
+    })
+}
+pub(crate) fn valid_paper_color(im: &ScanImage, c: PixelColor, kind: PaperKind) -> bool {
+    let alpha = if kind == PaperKind::TransparentSolid {
+        0
+    } else {
+        255
+    };
+    c.rgba[3] == alpha
+        && if im.native_indexed {
+            c.index
+                .is_some_and(|i| im.palette.get(i as usize) == Some(&c.rgba))
+        } else {
+            c.index.is_none()
+        }
+}
+
 fn possible_paper(
     image: &ScanImage,
     paint: &PixelMask,
     tables: &SystemTables,
     identity: &str,
 ) -> Vec<PaperProof> {
+    if points(paint.rect).any(|(x, y)| image.pixel(x, y).is_some_and(|p| p.rgba[3] != 255)) {
+        return transparent_solid_proof(image, paint, identity)
+            .into_iter()
+            .collect();
+    }
     let mut found = vec![];
     for phase in [Phase::Flat, Phase::Rows] {
         if let Some(p) = phase_proof(image, paint, phase, identity) {
@@ -1039,7 +1129,7 @@ fn with_layers(
     }
     let mut out = vec![];
     for paper in possible_paper(image, &paint, tables, identity) {
-        if shape == 6 && paper.kind != PaperKind::Solid {
+        if shape == 6 && !paper.kind.uniform() {
             continue;
         }
         let p = ProvedLine {
@@ -1454,9 +1544,10 @@ pub(crate) fn revalidate_paper(
     let candidates = possible_paper(image, paint, tables, identity);
     ensure!(!candidates.is_empty(), "底图独立观测已失效");
     ensure!(
-        candidates
-            .iter()
-            .all(|p| p.pixels == record.pixels && p.exposed == record.exposed),
+        candidates.iter().all(|p| p.pixels == record.pixels
+            && p.exposed == record.exposed
+            && (p.kind == PaperKind::TransparentSolid)
+                == (record.kind == PaperKind::TransparentSolid)),
         "隐藏底图与重新推断结果不符"
     );
     Ok(())
@@ -1965,7 +2056,7 @@ pub(crate) fn capacity_proof(
     let r = base.rect;
     let max_extend = 320usize.min(image.width);
     let period = match base.kind {
-        PaperKind::Solid | PaperKind::RowGradient => 1,
+        PaperKind::Solid | PaperKind::TransparentSolid | PaperKind::RowGradient => 1,
         PaperKind::Periodic { width, .. } if width > 0 && width <= r.width() => width,
         _ => return None,
     };
@@ -2028,7 +2119,7 @@ pub(crate) fn capacity_proof(
     // A solid, physically repeated two-dimensional paper can be extended one
     // normal line vertically if every new raw source pixel independently matches.
     let row_period = match base.kind {
-        PaperKind::Solid => Some(1),
+        PaperKind::Solid | PaperKind::TransparentSolid => Some(1),
         PaperKind::Periodic { height, .. } if height > 0 && height <= r.height() => Some(height),
         _ => None,
     };
@@ -2102,7 +2193,7 @@ pub(crate) fn continuation_paper(
         return None;
     }
     let (w, h) = match base.kind {
-        PaperKind::Solid => (1, 1),
+        PaperKind::Solid | PaperKind::TransparentSolid => (1, 1),
         PaperKind::Periodic { width, height } if width > 0 && height > 0 => (width, height),
         _ => return None,
     };
@@ -2134,7 +2225,7 @@ pub(crate) fn continuation_paper(
         }
         let (a, b) = phase(x, y);
         let p = image.pixel(x, y)?;
-        if p.rgba[3] != 255 || p != base.pixels[idx(base.rect, a, b)] {
+        if !valid_paper_color(image, p, base.kind) || p != base.pixels[idx(base.rect, a, b)] {
             return None;
         }
         pixels.push(p)

@@ -426,7 +426,7 @@ fn projected(im: &ScanImage, p: &ProvedLine, x: usize, y: usize) -> Option<Pixel
     let r = p.rect;
     let q = p.paper.as_ref()?;
     match q.kind {
-        PaperKind::Solid => q.pixels.first().copied(),
+        PaperKind::Solid | PaperKind::TransparentSolid => q.pixels.first().copied(),
         PaperKind::SharedWitness => {
             if r.contains(x, y) {
                 return base_at(p, x, y);
@@ -533,10 +533,7 @@ fn same_surface(im: &ScanImage, a: &ProvedLine, b: &ProvedLine) -> bool {
         }
     }
     // Adjacent or tight rows still cannot cross a change of paper owner.
-    if pa.kind == PaperKind::Solid
-        && pb.kind == PaperKind::Solid
-        && pa.pixels.first() != pb.pixels.first()
-    {
+    if pa.kind.uniform() && pb.kind.uniform() && pa.pixels.first() != pb.pixels.first() {
         return false;
     }
     true
@@ -649,7 +646,7 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
     if let Some(col) = p
         .paper
         .as_ref()
-        .filter(|q| q.kind == PaperKind::Solid)
+        .filter(|q| q.kind.uniform())
         .and_then(|q| q.pixels.first())
     {
         if im.height <= 2 * sz
@@ -664,7 +661,7 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
     if let Some(bg) = p
         .paper
         .as_ref()
-        .filter(|q| q.kind == PaperKind::Solid)
+        .filter(|q| q.kind.uniform())
         .and_then(|q| q.pixels.first())
         .copied()
     {
@@ -690,7 +687,7 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
             let pair = q.line.size == p.line.size
                 && q.paper
                     .as_ref()
-                    .is_some_and(|v| v.kind == PaperKind::Solid && v.pixels.first() == Some(&bg))
+                    .is_some_and(|v| v.kind.uniform() && v.pixels.first() == Some(&bg))
                 && q.issue.is_none()
                 && q.line.confirmed_text().is_some()
                 && ((q.line.letters.len() > 1

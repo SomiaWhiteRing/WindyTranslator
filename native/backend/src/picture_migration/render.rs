@@ -990,7 +990,7 @@ fn validate_line_record(
         let k = pos(l.rect, x, y);
         let p = l.paper.pixels[k];
         ensure!(
-            exact_color(image, p)
+            paper::valid_paper_color(image, p, l.paper.kind)
                 && l.paper.exposed.bits[k] == 1 - paint.bits[k]
                 && image.pixel(x, y) == Some(expected[k].unwrap_or(p)),
             "源图层不能逐点重构"
@@ -1090,7 +1090,7 @@ fn validate_line_record(
         let regular = shape_cast_excluding(effect, &base, art).is_ok();
         let source_only = effect.kind == LayerKind::Shadow
             && art.is_none()
-            && l.paper.kind == PaperKind::Solid
+            && l.paper.kind.uniform()
             && paper::valid_observed_cast(&base, &effect.mask);
         ensure!(
             regular
@@ -1135,7 +1135,8 @@ fn validate_line_record(
         for (x, y) in coords(cap.rect) {
             let k = pos(cap.rect, x, y);
             ensure!(
-                cap.exposed.bits[k] == 1 - expanded.bits[k] && exact_color(image, cap.pixels[k]),
+                cap.exposed.bits[k] == 1 - expanded.bits[k]
+                    && paper::valid_paper_color(image, cap.pixels[k], cap.kind),
                 "扩域掩模或颜色无效"
             );
             if l.rect.contains(x, y) {
@@ -2072,7 +2073,7 @@ pub(crate) fn paint_with_options(
             {
                 let offsets = if layer.kind == LayerKind::Shadow
                     && (line.initial_imprint.is_some()
-                        || line.paper.kind == PaperKind::Solid
+                        || line.paper.kind.uniform()
                             && paper::valid_observed_cast(&base_mask, &layer.mask))
                 {
                     vec![(1, 1)]
@@ -2376,7 +2377,10 @@ pub(crate) fn banner_probe(
         || line.rect.top < 8
         || line.rect.bottom > 24
         || line.layers.iter().any(|l| l.kind == LayerKind::Outline)
-        || line.paper.kind == PaperKind::SharedWitness
+        || matches!(
+            line.paper.kind,
+            PaperKind::SharedWitness | PaperKind::TransparentSolid
+        )
     {
         return None;
     }

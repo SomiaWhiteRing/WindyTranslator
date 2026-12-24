@@ -456,11 +456,21 @@ impl PixelMask {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PaperKind {
     Solid,
+    /// Uniform, exactly witnessed raw fully-transparent stored pixels.
+    TransparentSolid,
     RowGradient,
-    Periodic { width: usize, height: usize },
+    Periodic {
+        width: usize,
+        height: usize,
+    },
     SystemTile,
     Layered,
     SharedWitness,
+}
+impl PaperKind {
+    pub fn uniform(self) -> bool {
+        matches!(self, Self::Solid | Self::TransparentSolid)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Witness {
