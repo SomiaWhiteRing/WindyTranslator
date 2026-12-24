@@ -32,7 +32,9 @@ def windows_overrides(env=None):
     key = "CFLAGS_x86_64_pc_windows_msvc"
     flags = next((env[k] for k in ("CFLAGS_x86_64-pc-windows-msvc", key,
                                    "HOST_CFLAGS", "CFLAGS") if env.get(k)), "")
-    flags = (flags + f' -I"{include.as_posix()}"').strip()
+    flag = f'-I"{include.as_posix()}"'
+    if flag not in flags:
+        flags = (flags + " " + flag).strip()
     return {
         "CC_SHELL_ESCAPED_FLAGS": "1",
         "LIBZ_SYS_STATIC": "1",
