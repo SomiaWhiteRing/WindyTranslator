@@ -550,6 +550,33 @@ fn layout_signal(row: &ProvedLine) -> bool {
 fn japanese(c: char) -> bool {
     ('ぁ'..='ヺ').contains(&c) || ('㐀'..='鿿').contains(&c) || ('ｦ'..='ﾝ').contains(&c)
 }
+fn meaningful_single_context(chars: &[char]) -> bool {
+    let v: Vec<_> = chars.iter().copied().map(syntax).collect();
+    let cjk = |c: char| ('㐀'..='鿿').contains(&c);
+    let jp = v.iter().filter(|&&c| japanese(c)).count();
+    if jp != 1 {
+        return false;
+    }
+    if v.iter().any(|c| c.is_numeric()) {
+        return true;
+    }
+    match &v[..] {
+        ['【', c, '】'] | ['『', c, '』'] | ['「', c, '」'] if cjk(*c) => return true,
+        [c, k] if cjk(*c) && (*k == ':' || ('α'..='ω').contains(k)) => return true,
+        [c, 'ー'] if ('ァ'..='ヺ').contains(c) => return true,
+        _ => (),
+    }
+    if let Some((&end, prefix)) = v.split_last() {
+        if japanese(end)
+            && prefix.len() > 1
+            && prefix.last() == Some(&':')
+            && prefix[..prefix.len() - 1].iter().all(|c| *c == '?')
+        {
+            return true;
+        }
+    }
+    false
+}
 /// A single exact square may be a sprite or a runtime bank. It needs
 /// independent layout evidence: a measured slot, whole-image account, or a
 /// repeated aligned column containing a longer, proved companion.
@@ -562,10 +589,44 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
     }
     if chars.len() > 1 {
         // A source-supported Latin label in a measured slot is legitimate.
-        return chars.iter().filter(|&&c| japanese(c)).count() >= 2
-            || (chars.iter().any(|&c| japanese(c))
-                && (chars.iter().any(|c| c.is_numeric())
-                    || chars.iter().any(|c| "【】「」『』？?：:αβγー".contains(*c))))
+        let jp = chars.iter().filter(|&&c| japanese(c)).count();
+        let english_heading = txt.rsplit_once(' ').is_some_and(|(left, right)| {
+            left.chars()
+                .next()
+                .is_some_and(|c| syntax(c).is_ascii_alphabetic())
+                && left
+                    .chars()
+                    .map(syntax)
+                    .all(|c| c.is_ascii_alphabetic() || " .-".contains(c))
+                && right.chars().count() == 1
+                && right.chars().all(|c| ('㐀'..='鿿').contains(&c))
+        });
+        let repeated_kana = chars
+            .iter()
+            .filter(|&&c| ('ｦ'..='ﾝ').contains(&c))
+            .copied()
+            .collect::<Vec<_>>();
+        if repeated_kana.len() >= 2
+            && repeated_kana.iter().all(|c| c == &repeated_kana[0])
+            && chars
+                .iter()
+                .all(|c| *c == repeated_kana[0] || !c.is_alphanumeric())
+        {
+            return false;
+        }
+        return (jp >= 2
+            && (chars.iter().filter(|c| !"。！？".contains(**c)).count() == 2
+                || p.line
+                    .letters
+                    .iter()
+                    .filter(|g| {
+                        g.hit.shape.area >= usize::from(p.line.size)
+                            && g.ch().is_some_and(char::is_alphanumeric)
+                    })
+                    .count()
+                    >= 2))
+            || meaningful_single_context(&chars)
+            || english_heading
             || ((p.line.column_end.is_some() || p.line.strip)
                 && chars
                     .iter()
@@ -594,6 +655,60 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
             return true;
         }
     }
+    if let Some(bg) = p
+        .paper
+        .as_ref()
+        .filter(|q| q.kind == PaperKind::Solid)
+        .and_then(|q| q.pixels.first())
+        .copied()
+    {
+        let (l, r, _) = lane(im, p);
+        if l > 0
+            && r < im.width
+            && (l + r).abs_diff(p.rect.left + p.rect.right) <= 2
+            && (p.rect.top..p.rect.bottom).all(|y| {
+                (l..r).all(|x| {
+                    im.pixel(x, y) == Some(bg)
+                        || p.ink.get(x, y)
+                        || p.layers.iter().any(|m| m.mask.get(x, y))
+                })
+            })
+        {
+            return true;
+        }
+        // Two rows cannot estimate a pitch statistically. Instead account
+        // for the entire raster, and require an independent complete
+        // neighbour on exactly the same column (or matching isolated slots).
+        if rs.len() == 2 {
+            let q = &rs[1 - i];
+            let pair = q.line.size == p.line.size
+                && q.paper
+                    .as_ref()
+                    .is_some_and(|v| v.kind == PaperKind::Solid && v.pixels.first() == Some(&bg))
+                && q.issue.is_none()
+                && q.line.confirmed_text().is_some()
+                && ((q.line.letters.len() > 1
+                    && q.rect.left == p.rect.left
+                    && (sz..=2 * sz).contains(&q.rect.top.abs_diff(p.rect.top)))
+                    || (im.height == sz
+                        && q.line.letters.len() == 1
+                        && q.rect.left != p.rect.left
+                        && (q.rect.left + p.rect.right).abs_diff(im.width) <= 1
+                        && 2 * q.rect.left.abs_diff(p.rect.left) == im.width));
+            if pair
+                && (0..im.height).all(|y| {
+                    (0..im.width).all(|x| {
+                        im.pixel(x, y) == Some(bg)
+                            || [q, p].iter().any(|o| {
+                                o.ink.get(x, y) || o.layers.iter().any(|m| m.mask.get(x, y))
+                            })
+                    })
+                })
+            {
+                return true;
+            }
+        }
+    }
     let column: Vec<_> = rs
         .iter()
         .enumerate()
@@ -616,6 +731,50 @@ fn legitimate_short(im: &ScanImage, rs: &[ProvedLine], i: usize) -> bool {
             && same_surface(im, b, c)
         {
             return true;
+        }
+    }
+    false
+}
+fn crosses_baseline(im: &ScanImage, p: &ProvedLine) -> bool {
+    for l in &p.line.letters {
+        let g = &l.hit;
+        let n = usize::from(p.line.size);
+        if g.shape.anchor || !(n.saturating_sub(1)..=n).contains(&g.shape.area) {
+            continue;
+        }
+        let mut stroke = vec![];
+        for dy in 0..usize::from(g.shape.height) {
+            for (dx, &c) in g.shape.columns.iter().enumerate() {
+                if c & (1 << dy) != 0 {
+                    stroke.push((g.left as i32 + dx as i32, g.top + dy as i32));
+                }
+            }
+        }
+        if stroke.len() < 3 {
+            continue;
+        }
+        let step = (stroke[1].0 - stroke[0].0, stroke[1].1 - stroke[0].1);
+        if step.1 != 1
+            || !stroke
+                .windows(2)
+                .all(|v| (v[1].0 - v[0].0, v[1].1 - v[0].1) == step)
+        {
+            continue;
+        }
+        let k = stroke.len() - 1;
+        for ((x, y), s) in [(stroke[0], -1), (stroke[k], 1)] {
+            let xx = x + s * step.0;
+            let yy = y + s;
+            if xx >= 0
+                && yy >= 0
+                && x >= 0
+                && y >= 0
+                && im
+                    .pixel(xx as usize, yy as usize)
+                    .is_some_and(|a| Some(a) == im.pixel(x as usize, y as usize))
+            {
+                return true;
+            }
         }
     }
     false
@@ -1356,6 +1515,13 @@ pub(super) fn fields(
                     ));
                 }
             }
+            if crosses_baseline(im, p) {
+                issues.push(why(
+                    "boundary",
+                    "a non-anchor stroke continues beyond its supposed glyph cell",
+                    p.rect,
+                ));
+            }
             if !proof_ok(im, p) {
                 issues.push(why("proof", "source ink or paper is incomplete", p.rect));
             }
@@ -1549,6 +1715,39 @@ mod field_evidence_tests {
             protected: vec![],
             issue: None,
         }
+    }
+    #[test]
+    fn one_glyph_labels_need_a_real_boundary_or_an_accounted_companion() {
+        let mut im = image(90, 38);
+        let a = add(&mut im, 7, 5, "木");
+        let b = add(&mut im, 7, 17, "広場");
+        let rows = [a, b];
+        assert!(legitimate_short(&im, &rows, 0));
+        im.rgba[2] = PEN;
+        assert!(!legitimate_short(&im, &rows, 0));
+        assert!(meaningful_single_context(&['【', '木', '】']));
+        assert!(!meaningful_single_context(&['━', '木', '】']));
+        assert!(meaningful_single_context(&['ア', 'ー']));
+        assert!(!meaningful_single_context(&['━', '一']));
+    }
+    #[test]
+    fn a_weak_diagonal_connected_beyond_the_cell_stays_a_drawing() {
+        let mut im = image(40, 30);
+        let mut p = add(&mut im, 8, 5, "木");
+        let g = &mut p.line.letters[0].hit;
+        let sh = Arc::make_mut(&mut g.shape);
+        sh.anchor = false;
+        sh.area = 8;
+        sh.columns = (0..8).map(|v| 1u16 << v).collect();
+        g.right = g.left + 8;
+        for dy in 0..8 {
+            im.rgba[(5 + dy) * 40 + 8 + dy] = PEN;
+        }
+        assert!(!crosses_baseline(&im, &p));
+        im.rgba[13 * 40 + 16] = PEN;
+        assert!(crosses_baseline(&im, &p));
+        Arc::make_mut(&mut p.line.letters[0].hit.shape).anchor = true;
+        assert!(!crosses_baseline(&im, &p));
     }
     #[test]
     fn shared_paper_side_requires_two_distinct_matching_visible_originals_at_that_pixel() {
