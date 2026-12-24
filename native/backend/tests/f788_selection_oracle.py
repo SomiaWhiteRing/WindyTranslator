@@ -2,10 +2,12 @@
 Only the original licensed bitmap cells and exact f788 functions are used;
 no user game, old layout, or writer output is read.
 """
-import argparse,hashlib,json,os,subprocess,sys,tempfile
+import argparse,json,os,sys,tempfile
 from pathlib import Path
 import numpy as np
 from PIL import Image
+sys.path.insert(0,str(Path(__file__).resolve().parents[3]/"scripts"))
+from test_legacy_picture_source_oracle import original_source_identity
 
 def norm(v):
  if isinstance(v,np.generic):return v.item()
@@ -26,8 +28,10 @@ def main():
  from core.engines.picture import selection,recognition,joining,bitmap
  from core.engines import rm_small_text
  rev='f788f226632c3a51559a296a7ea30961b134e8eb'
+ identities={}
  for name,m in [('core/engines/picture/selection.py',selection),('core/engines/picture/recognition.py',recognition),('core/engines/picture/joining.py',joining),('core/engines/rm_small_text.py',rm_small_text)]:
-  assert Path(m.__file__).read_bytes()==subprocess.check_output(['git','-C',str(a.repo),'show',f'{rev}:{name}'])
+  identities[name]=original_source_identity(root,a.repo,rev,name,m)
+  print('original selection source identity:',name,identities[name])
  cells={c:bits for f,c,bits in rm_small_text._glyphs(set('確認項目選択終了文章次画面')) if f==0 and bits.shape==(8,8)}
  assert set('確認項目選択終了')<=cells.keys()
  palette=np.zeros((256,3),np.uint8);palette[0]=[40,80,100];palette[1]=[245,230,220];palette[2]=[12,16,20];palette[3]=[120,150,80]
@@ -80,6 +84,6 @@ def main():
  add('sheet-number-bank',np.hstack([plain,plain]),{'grid':[2,1],'numbers':1},[4,3,40,15])
  add('exact-scale2',plain.repeat(2,0).repeat(2,1),{},[8,6,80,30])
  add('no-letter',plain,{},[60,22,80,36])
- a.output.write_text(json.dumps({'revision':rev,'scope':'actual original source selection on fresh synthetic native indexed rasters and legal Misaki cells','cases':samples},ensure_ascii=False,separators=(',',':')),encoding='utf-8')
+ a.output.write_text(json.dumps({'revision':rev,'scope':'actual original source selection on fresh synthetic native indexed rasters and legal Misaki cells','source_identity':identities,'cases':samples},ensure_ascii=False,separators=(',',':')),encoding='utf-8')
  print('cases',len(samples),'positive',sum(c['expected']['ok']for c in samples));temp.cleanup()
 if __name__=='__main__':main()

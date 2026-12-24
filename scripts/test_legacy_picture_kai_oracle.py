@@ -9,8 +9,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
+
+from test_legacy_picture_source_oracle import original_source_identity
 
 REV = "f788f226632c3a51559a296a7ea30961b134e8eb"
 PLAYER_BLOB = "bc1629bda96b52569b6c150e10f036a3d1e57ae6"
@@ -85,9 +86,8 @@ def main():
     assert actual["old"]["sha256"] == actual["current"]["sha256"]
     sys.path.insert(0, str(root))
     from core.utils import file_system, message_widths as old
-    module_sha = sha(Path(old.__file__).read_bytes())
-    expected = subprocess.check_output(["git", "-C", str(root), "show", f"{REV}:core/utils/message_widths.py"])
-    assert sha(expected) == module_sha
+    module_identity = original_source_identity(root, root, REV, "core/utils/message_widths.py", old)
+    print("original Kai source identity:", module_identity)
     file_system._picture_worker_resource_root = str(root)
     # Execute the actual original query_glyphs body, wrapping only the
     # original subprocess wrapper to retain the actual raw sentinel row.
@@ -135,7 +135,8 @@ def main():
                 })
     assert {name: sha((game / name).read_bytes()) for name in profile} == profile
     metadata.update(scope="Actual original Windows one-shot Kai protocol; compare directly with new Rust actual Player queries", player=str(current), player_identity=actual,
-                    old_module_sha256=module_sha, python=sys.version, original_resolved_path=str(game.resolve()))
+                    old_module_sha256=module_identity["checkout_sha256"], old_module_identity=module_identity,
+                    python=sys.version, original_resolved_path=str(game.resolve()))
     output.write_text(json.dumps(metadata, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print("original actual Kai cases", len(metadata["cases"]), "glyphs", sum(len(c["glyphs"]) for c in metadata["cases"]),
           "negative bearing tuples", sum(c["negative_bearings"] for c in metadata["cases"]), "empty whitespace tuples", sum(c["whitespace"] for c in metadata["cases"]),
