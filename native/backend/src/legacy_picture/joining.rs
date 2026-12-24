@@ -319,7 +319,7 @@ pub(crate) fn spacer(x: i32, width: i32, face: u8, size: usize, ch: char) -> Let
         v,
     )
 }
-fn _observed(x: i32, mask: &Matrix<bool>, v: Variant) -> Letter {
+pub(crate) fn _observed(x: i32, mask: &Matrix<bool>, v: Variant) -> Letter {
     let s = Shape {
         height: mask.height,
         columns: columns(mask),

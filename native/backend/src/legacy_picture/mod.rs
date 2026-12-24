@@ -1,8 +1,8 @@
 //! Direct transcription of the f788 picture-reading functions.
 //!
-//! Each stage has its own oracle comparison. This module is intentionally
-//! not called by production recognition or rendering before the original
-//! reading pipeline is reproduced. It does not read the old saved layout.
+//! Each stage has its own original oracle comparison. The production
+//! runtime uses the original reading/rendering order and independently
+//! certifies physical source/write authority. Old saved layouts are not input.
 pub(crate) mod bitmap;
 pub(crate) mod decode;
 pub(crate) mod font;
@@ -47,5 +47,5 @@ pub(crate) mod write_proof;
 pub(crate) mod write_gate;
 
 pub(crate) mod runtime;
-
 pub(crate) mod catalog_export;
+pub(crate) mod selection;
