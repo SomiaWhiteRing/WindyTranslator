@@ -274,6 +274,8 @@ fn measured_style(
 enum StyleEvidence {
     Rows(Vec<Option<PixelColor>>),
     Complete(InkStyle),
+    /// A measured pen requiring field-wide System-family evidence.
+    Unresolved,
 }
 fn style_evidence(
     samples: &[(usize, usize, PixelColor)],
@@ -341,6 +343,7 @@ fn merge_style(styles: &mut Vec<StyleEvidence>, new: StyleEvidence) -> Result<us
 }
 fn finish_style(s: StyleEvidence) -> Result<InkStyle> {
     match s {
+        StyleEvidence::Unresolved => bail!("字格含无法复现的前景颜色层"),
         StyleEvidence::Complete(v) => Ok(v),
         StyleEvidence::Rows(v) => {
             let c = (0..v.len())
@@ -361,12 +364,13 @@ fn finish_style(s: StyleEvidence) -> Result<InkStyle> {
 fn same_style(a: &InkStyle, b: &InkStyle) -> bool {
     a == b
 }
-fn style_for_glyph(
+type InkSamples = Vec<(usize, usize, PixelColor)>;
+
+fn samples_for_glyph(
     p: &ProvedLine,
     glyph: &Letter,
     colors: &HashMap<(usize, usize), PixelColor>,
-    tables: &SystemTables,
-) -> Result<StyleEvidence> {
+) -> Result<InkSamples> {
     let mut samples = vec![];
     let top = p.line.top.checked_add(glyph.dy).context("字形纵向坐标")?;
     ensure!(top == glyph.hit.top, "选择后的字形位置与原证不符");
@@ -387,7 +391,7 @@ fn style_for_glyph(
             samples.push((rx, ry, *color))
         }
     }
-    style_evidence(&samples, p.line.size, tables)
+    Ok(samples)
 }
 
 fn grid_samples(image: &ScanImage, w: &GridWitness) -> Result<Vec<(usize, usize, PixelColor)>> {
@@ -422,6 +426,239 @@ fn grid_column_style(image: &ScanImage, w: &GridWitness) -> Result<InkStyle> {
         "缺独立同列原前景色观察"
     );
     Ok(InkStyle::GridColumns(colors))
+}
+
+/// Compare observations at their actual physical font row, retaining the
+/// original palette-index identity. Partial profiles can extend one another
+/// only when they agree on at least one independently observed row.
+fn joined_rows(a: &StyleEvidence, b: &StyleEvidence) -> Option<StyleEvidence> {
+    match (a, b) {
+        (StyleEvidence::Rows(a), StyleEvidence::Rows(b)) if a.len() == b.len() => {
+            if !a.iter().zip(b).any(|(x, y)| x.is_some() && x == y)
+                || a.iter()
+                    .zip(b)
+                    .any(|(x, y)| x.is_some() && y.is_some() && x != y)
+            {
+                return None;
+            }
+            Some(StyleEvidence::Rows(
+                a.iter().zip(b).map(|(x, y)| x.or(*y)).collect(),
+            ))
+        }
+        (StyleEvidence::Complete(a), StyleEvidence::Complete(b)) if a == b => {
+            Some(StyleEvidence::Complete(a.clone()))
+        }
+        _ => None,
+    }
+}
+
+type StyleInputs = Vec<Vec<Option<(InkSamples, StyleEvidence)>>>;
+type StylePlan = (Vec<InkStyle>, Vec<Vec<Option<usize>>>);
+
+/// Select a System graphic/precision for the complete physical field, as in
+/// the original recognizer. Unlike its nearest-colour fallback, every
+/// accepted slot here matches all measured pen pixels exactly. A tie is not
+/// permission to select a different tile for an unobserved part of a glyph.
+fn field_system_styles(inputs: &StyleInputs, tables: &SystemTables) -> Vec<Vec<Option<InkStyle>>> {
+    let mut families = BTreeMap::<(String, bool), Vec<(&StyleSlot, &Vec<Rgba>)>>::new();
+    for slot in &tables.styles {
+        for (precision, tile) in [(false, &slot.samples), (true, &slot.rgb565)] {
+            if tile.len() == 256 && tile.iter().all(|p| p[3] == 255) {
+                families
+                    .entry((slot.source.clone(), precision))
+                    .or_default()
+                    .push((slot, tile));
+            }
+        }
+    }
+    let mut best = 0usize;
+    let mut result: Vec<Vec<Option<InkStyle>>> =
+        inputs.iter().map(|r| vec![None; r.len()]).collect();
+    let mut any = false;
+    for ((source, precision), slots) in families {
+        let mut covered = 0usize;
+        let mut rows = result.clone();
+        for (ri, row) in inputs.iter().enumerate() {
+            for (gi, cell) in row.iter().enumerate() {
+                rows[ri][gi] = None;
+                let Some((samples, _)) = cell else { continue };
+                let mut matching = slots.iter().filter(|(_, tile)| {
+                    samples
+                        .iter()
+                        .all(|&(x, y, p)| tile[(y + 2) % 16 * 16 + (x + 2) % 16] == p.rgba)
+                });
+                let Some((slot, tile)) = matching.next() else {
+                    continue;
+                };
+                covered += samples.len();
+                if matching.all(|(_, other)| *other == *tile) {
+                    rows[ri][gi] = Some(InkStyle::System {
+                        source: source.clone(),
+                        slot: slot.slot,
+                        rgb565: precision,
+                        colors: (*tile).clone(),
+                    });
+                }
+            }
+        }
+        if covered == 0 {
+            continue;
+        }
+        if !any || covered > best {
+            any = true;
+            best = covered;
+            result = rows;
+        } else if covered == best {
+            for (a, b) in result.iter_mut().flatten().zip(rows.into_iter().flatten()) {
+                // Identical actual tiles from independently named System
+                // graphics are equivalent, but a tied distinct tile is not.
+                if !matches!((&*a,b),(Some(InkStyle::System{colors:a,..}),Some(InkStyle::System{colors:b,..})) if *a == b)
+                {
+                    *a = None;
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Resolve previously ambiguous custom gradients by the actual neighbouring
+/// glyphs instead of the traversal order of unrelated styles in the field.
+/// Both directions must agree; a short glyph between two incompatible
+/// gradients is still unresolved. A uniquely measured System tile is stronger
+/// evidence than this custom-row model.
+fn contextual_style_plan(inputs: &StyleInputs, tables: &SystemTables) -> Result<StylePlan> {
+    let system = field_system_styles(inputs, tables);
+    let mut finished = vec![];
+    let mut ids = vec![];
+    for (ri, row) in inputs.iter().enumerate() {
+        let mut forward = vec![None; row.len()];
+        let mut backward = vec![None; row.len()];
+        for (positions, result) in [
+            ((0..row.len()).collect::<Vec<_>>(), &mut forward),
+            ((0..row.len()).rev().collect::<Vec<_>>(), &mut backward),
+        ] {
+            let mut previous = None;
+            for i in positions {
+                match &row[i] {
+                    Some((_, obs)) => {
+                        let combined = previous
+                            .as_ref()
+                            .and_then(|p| joined_rows(p, obs))
+                            .unwrap_or_else(|| obs.clone());
+                        result[i] = Some(combined.clone());
+                        previous = Some(combined);
+                    }
+                    None => previous = None,
+                }
+            }
+        }
+        let mut indices = vec![];
+        for (i, c) in row.iter().enumerate() {
+            let Some((_, obs)) = c else {
+                indices.push(None);
+                continue;
+            };
+            let style = if let Some(s) = &system[ri][i] {
+                s.clone()
+            } else {
+                let f = forward[i].as_ref().context("缺少前向源色")?;
+                let b = backward[i].as_ref().context("缺少后向源色")?;
+                // Two independently compatible profiles may expose different
+                // source rows. Do not resolve a shared middle glyph by nearest
+                // or first-listed gradient.
+                let both = joined_rows(f, b)
+                    .or_else(|| match (f, b, obs) {
+                        (StyleEvidence::Complete(a), StyleEvidence::Complete(b), _) if a == b => {
+                            Some(StyleEvidence::Complete(a.clone()))
+                        }
+                        _ => None,
+                    })
+                    .context("同一源字色可对应多个不相容渐变，需人工复核")?;
+                finish_style(both)?
+            };
+            let k = if let Some(k) = finished.iter().position(|s| *s == style) {
+                k
+            } else {
+                let k = finished.len();
+                finished.push(style);
+                k
+            };
+            indices.push(Some(k));
+        }
+        ids.push(indices);
+    }
+    Ok((finished, ids))
+}
+
+fn measured_style_plan(
+    image: &ScanImage,
+    p: &FieldProposal,
+    tables: &SystemTables,
+) -> Result<StylePlan> {
+    let mut inputs: StyleInputs = Vec::new();
+    for line in &p.lines {
+        paper::validate_line(image, line)?;
+        let primary = line
+            .layers
+            .iter()
+            .find(|x| matches!(x.kind, LayerKind::Primary | LayerKind::GridObserved))
+            .context("缺少主墨")?;
+        let colors = layer_colors(primary);
+        let mut row = vec![];
+        for letter in &line.line.letters {
+            let v = letter.variant.as_ref().context("未识别字形")?;
+            if v.ch == '￼' || letter.hit.shape.area == 0 || v.ch.is_whitespace() {
+                row.push(None);
+                continue;
+            }
+            if let Some(w) = &line.grid {
+                ensure!(
+                    line.line.letters.len() == 1
+                        && v.ch == w.ch
+                        && v.kind == VariantKind::GridObserved,
+                    "同色格原字与供体证据不符"
+                );
+                let samples = grid_samples(image, w)?;
+                let style = style_evidence(&samples, w.size, tables)
+                    .or_else(|_| grid_column_style(image, w).map(StyleEvidence::Complete))?;
+                row.push(Some((samples, style)));
+            } else {
+                let samples = samples_for_glyph(line, letter, &colors)?;
+                let style = style_evidence(&samples, line.line.size, tables)
+                    .unwrap_or(StyleEvidence::Unresolved);
+                row.push(Some((samples, style)));
+            }
+        }
+        inputs.push(row);
+    }
+    // Preserve the established unambiguous source-style assignment.
+    let mut proofs = vec![];
+    let mut ids = vec![];
+    for row in &inputs {
+        let mut i = vec![];
+        for cell in row {
+            let Some((_, obs)) = cell else {
+                i.push(None);
+                continue;
+            };
+            if matches!(obs, StyleEvidence::Unresolved) {
+                return contextual_style_plan(&inputs, tables);
+            }
+            match merge_style(&mut proofs, obs.clone()) {
+                Ok(k) => i.push(Some(k)),
+                Err(_) => return contextual_style_plan(&inputs, tables),
+            }
+        }
+        ids.push(i);
+    }
+    Ok((
+        proofs
+            .into_iter()
+            .map(finish_style)
+            .collect::<Result<Vec<_>>>()?,
+        ids,
+    ))
 }
 
 fn source_advances(glyphs: &[GlyphRecord]) -> Result<Vec<i16>> {
@@ -484,19 +721,13 @@ pub(crate) fn certify_with_peers(
         "未完整确认的文字字段"
     );
     let mut lines = vec![];
-    let mut style_proofs: Vec<StyleEvidence> = vec![];
+    let (styles, style_ids) = measured_style_plan(image, &p, tables)?;
     let mut inline_art: Vec<InlineArt> = vec![];
     let mut occupied = HashSet::new();
     for (line_index, line) in p.lines.iter().enumerate() {
         paper::validate_line(image, line)?;
         let text = line.line.confirmed_text().context("未确认字符")?;
         ensure!(!text.contains('\u{fffd}'), "未确定读法");
-        let primary = line
-            .layers
-            .iter()
-            .find(|x| matches!(x.kind, LayerKind::Primary | LayerKind::GridObserved))
-            .context("缺少主墨")?;
-        let colors = layer_colors(primary);
         let art_colors = line
             .layers
             .iter()
@@ -546,19 +777,7 @@ pub(crate) fn certify_with_peers(
             if letter.hit.shape.area == 0 || v.ch.is_whitespace() {
                 continue;
             }
-            let style = if let Some(w) = &line.grid {
-                ensure!(
-                    line.line.letters.len() == 1
-                        && v.ch == w.ch
-                        && v.kind == VariantKind::GridObserved,
-                    "同色格原字与供体证据不符"
-                );
-                style_evidence(&grid_samples(image, w)?, w.size, tables)
-                    .or_else(|_| grid_column_style(image, w).map(StyleEvidence::Complete))?
-            } else {
-                style_for_glyph(line, letter, &colors, tables)?
-            };
-            let k = merge_style(&mut style_proofs, style)?;
+            let k = style_ids[line_index][i].context("可见字格没有实测色段")?;
             if let Some(old) = runs.last_mut().filter(|old| old.style == k && old.end <= i) {
                 old.end = i + 1
             } else {
@@ -631,10 +850,6 @@ pub(crate) fn certify_with_peers(
     } else {
         Alignment::Left
     };
-    let styles = style_proofs
-        .into_iter()
-        .map(finish_style)
-        .collect::<Result<Vec<_>>>()?;
     let text = semantic_style_text(&lines, &styles);
     let mut continuation = vec![];
     if p.kind == FieldKind::Paragraph && lines.len() >= 2 {
@@ -2004,6 +2219,91 @@ mod tests {
         assert!(styled("甲\\C[2]乙", 2).is_err());
         assert!(styled("甲\\q", 2).is_err());
     }
+    fn row_input(values: &[Option<u8>]) -> Option<(InkSamples, StyleEvidence)> {
+        let rows = values
+            .iter()
+            .map(|c| {
+                c.map(|v| PixelColor {
+                    rgba: [v, v, v, 255],
+                    index: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        Some((
+            rows.iter()
+                .enumerate()
+                .filter_map(|(y, v)| v.map(|c| (0, y, c)))
+                .collect(),
+            StyleEvidence::Rows(rows),
+        ))
+    }
+    #[test]
+    fn ambiguous_sparse_glyph_needs_both_physical_contexts_or_exact_system_tile() {
+        // The same sparse middle stroke fits two measured row gradients in
+        // one field. Only the adjacent agreeing run can disambiguate.
+        let a = row_input(&[Some(70), Some(80), Some(90)]);
+        let b = row_input(&[Some(70), Some(110), Some(130)]);
+        let sparse = row_input(&[Some(70), None, None]);
+        let ok = vec![vec![
+            a.clone(),
+            b.clone(),
+            b.clone(),
+            sparse.clone(),
+            b.clone(),
+        ]];
+        let (styles, ids) = contextual_style_plan(&ok, &SystemTables::default()).unwrap();
+        assert_eq!(styles.len(), 2);
+        assert_eq!(ids[0], vec![Some(0), Some(1), Some(1), Some(1), Some(1)]);
+        let ambiguous = vec![vec![
+            a,
+            b,
+            sparse,
+            row_input(&[Some(70), Some(80), Some(90)]),
+        ]];
+        assert!(contextual_style_plan(&ambiguous, &SystemTables::default()).is_err());
+    }
+    #[test]
+    fn system_choice_is_field_wide_exact_and_rejects_distinct_tied_hidden_tiles() {
+        let c = |v| [v, v, v, 255];
+        let indexless = |v| PixelColor {
+            rgba: c(v),
+            index: None,
+        };
+        let mut tile_a = vec![c(40); 256];
+        tile_a[34] = c(70);
+        tile_a[35] = c(80);
+        let mut tile_b = tile_a.clone();
+        tile_b[90] = c(100);
+        // One family explains both observations; the second only explains one.
+        let mut disqualified = tile_b.clone();
+        disqualified[35] = c(99);
+        let slot = |name: &str, s: u8, t: Vec<Rgba>| StyleSlot {
+            source: name.into(),
+            slot: s,
+            samples: t.clone(),
+            rgb565: t,
+            shadow: None,
+        };
+        let inputs = vec![vec![Some((
+            vec![(0, 0, indexless(70)), (1, 0, indexless(80))],
+            StyleEvidence::Unresolved,
+        ))]];
+        let tables = SystemTables {
+            windows: vec![],
+            styles: vec![
+                slot("one", 0, tile_a.clone()),
+                slot("other", 0, disqualified),
+            ],
+        };
+        let (styles, _) = contextual_style_plan(&inputs, &tables).unwrap();
+        assert!(matches!(&styles[0],InkStyle::System{colors,..} if *colors==tile_a));
+        let tables = SystemTables {
+            windows: vec![],
+            styles: vec![slot("one", 0, tile_a), slot("other", 0, tile_b)],
+        };
+        assert!(contextual_style_plan(&inputs, &tables).is_err());
+    }
+
     #[test]
     fn wrap_uses_visible_measured_extent() {
         let glyph = TargetGlyph {
