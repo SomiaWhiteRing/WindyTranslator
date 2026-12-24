@@ -93,6 +93,7 @@ jobs:
           python scripts/native_build_environment.py
           if ($LASTEXITCODE -ne 0) { throw 'Locked native header setup failed.' }
       - name: Compile locked direct reader
+        id: compile-reader
         shell: pwsh
         run: |
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib
@@ -156,6 +157,7 @@ jobs:
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib actual_windows_original_kai_six_tuple_parity -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Actual real Kai target tuples differ.' }
       - name: Original manual selection and independent real-source replay
+        if: ${{ !cancelled() && steps.compile-reader.outcome == 'success' }}
         shell: pwsh
         run: |
           $root = (Resolve-Path original-reader).Path
@@ -168,11 +170,14 @@ jobs:
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib manual_replay_actual_source_stable_ordinals_roles_and_source_proof -- --ignored --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Independent manual native source verification failed.' }
       - name: Actual Windows file-share exclusion, without changing production verification
+        if: ${{ !cancelled() && steps.compile-reader.outcome == 'success' }}
         shell: pwsh
         run: |
           cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib windows_file_share_lease_actual_writer_exclusion -- --nocapture
           if ($LASTEXITCODE -ne 0) { throw 'Actual Windows file-share exclusion was not proved.' }
       - name: Build genuine desktop package for silent synthetic acceptance
+        if: ${{ !cancelled() && steps.compile-reader.outcome == 'success' }}
+        id: build-actual-package
         shell: pwsh
         run: |
           python scripts/compile_desktop.py
@@ -182,6 +187,7 @@ jobs:
           python scripts/build_picture_test_package.py "$env:RUNNER_TEMP/legacy-picture-test.zip"
           if ($LASTEXITCODE -ne 0) { throw 'Isolated actual package assembly failed.' }
       - name: Actual complete packaged original export, translate release, writeback and restore
+        if: ${{ !cancelled() && steps.build-actual-package.outcome == 'success' }}
         shell: pwsh
         run: |
           python scripts/test_picture_migration_package.py "$env:RUNNER_TEMP/legacy-picture-test.zip" --expect-commit $env:GITHUB_SHA --output "$env:RUNNER_TEMP/legacy-picture-acceptance.json"
