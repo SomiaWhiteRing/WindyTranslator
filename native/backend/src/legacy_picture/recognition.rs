@@ -987,6 +987,8 @@ pub(crate) fn prove_line(
         }
         let mut plate =
             background::prove_background(pixels, bounds, &mask, palette, outline, tables);
+        #[cfg(test)]
+        super::stage_oracle::plate(bounds, &mask, outline, plate.as_ref());
         let pen = selected(&tile, &mask, true);
         if plate.is_none() && outline == 0 && cells.is_empty() && !pen.is_empty() && all_equal(&pen)
         {
@@ -1011,6 +1013,8 @@ pub(crate) fn prove_line(
                 {
                     mask = all_pen;
                     plate = background::prove_background(pixels, bounds, &mask, palette, 0, tables);
+                    #[cfg(test)]
+                    super::stage_oracle::plate(bounds, &mask, 0, plate.as_ref());
                 }
             }
         }
@@ -2085,7 +2089,12 @@ pub(crate) fn fields(
     }
     let lines: Vec<_> = candidates
         .iter()
-        .flat_map(|l| joining::field_lines(l, pixels))
+        .flat_map(|l| {
+            let result = joining::field_lines(l, pixels);
+            #[cfg(test)]
+            super::stage_oracle::field_line(l, &result);
+            result
+        })
         .collect();
     let all = prove_rows(
         &lines,
@@ -2097,6 +2106,8 @@ pub(crate) fn fields(
         pending,
         index,
     )?;
+    #[cfg(test)]
+    super::stage_oracle::proved(&all);
     let vertical = if sheet {
         IndexMap::new()
     } else {
@@ -2307,11 +2318,18 @@ pub(crate) fn recognize(
     review: Option<&mut Vec<serde_json::Value>>,
     index: &LegacyFontIndex,
 ) -> anyhow::Result<Option<(u8, Vec<serde_json::Value>)>> {
-    let Some(r) = super::bitmap::raster(image, !sheet)? else {
+    let raster = super::bitmap::raster(image, !sheet)?;
+    #[cfg(test)]
+    super::stage_oracle::raster(raster.as_ref());
+    let Some(r) = raster else {
         return Ok(None);
     };
     let hits = super::locator::locate(&r.pixels, &r.palette, index)?;
+    #[cfg(test)]
+    super::stage_oracle::located(&hits);
     let candidates = joining::candidates(&hits, &r.pixels, index);
+    #[cfg(test)]
+    super::stage_oracle::candidates(&candidates);
     let share = pending.is_some()
         && candidates.len() == 1
         && image.mode == Mode::P
@@ -2329,6 +2347,8 @@ pub(crate) fn recognize(
         image.mode,
         index,
     )?;
+    #[cfg(test)]
+    super::stage_oracle::fields(&regions);
     let s = r.scale as i32;
     if regions
         .iter()

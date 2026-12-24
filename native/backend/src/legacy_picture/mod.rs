@@ -19,3 +19,6 @@ pub(crate) mod system_tables;
 
 pub(crate) mod recognition;
 pub(crate) mod region;
+
+#[cfg(test)]
+pub(crate) mod stage_oracle;
