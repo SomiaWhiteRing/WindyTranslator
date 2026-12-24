@@ -1992,8 +1992,8 @@ fn bracket(ch: char) -> Option<char> {
 }
 /// Source controls are separate rectangles, not translatable suffixes.
 /// Syntax only proposes a boundary. Require actual glyphs on both sides
-/// without shared strokes and either an independent aligned control row
-/// or a visibly different original accent for the controls.
+/// without shared strokes and an independent aligned control row
+/// with uninterrupted local paper between the two aligned control rows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Widget {
     Rate,
@@ -2123,22 +2123,75 @@ fn control(l: &Line) -> Option<Control> {
     }
     Some(spec)
 }
-fn original_hues(im: &ScanImage, g: &Letter) -> BTreeSet<u64> {
-    let mut v = BTreeSet::new();
-    for (dx, &col) in g.hit.shape.columns.iter().enumerate() {
-        for dy in 0..usize::from(g.hit.shape.height) {
-            if col & (1 << dy) != 0 {
-                let y = g.hit.top + dy as i32;
-                if y >= 0 && im.pixel(g.hit.left + dx, y as usize).is_some() {
-                    v.insert(index_or_rgba(im, g.hit.left + dx, y as usize));
+/// Observe the common paper of candidate controls independently of the
+/// text/marker colours. Do not project across a border or use a matching
+/// format on another screen region as evidence for a control.
+fn control_surface(im: &ScanImage, l: &Line) -> Option<(Rect, super::types::PixelColor)> {
+    let n = usize::from(l.size);
+    let y = usize::try_from(l.top).ok()?;
+    let x = usize::try_from(l.letters.first()?.origin()).ok()?;
+    let end = usize::try_from(l.letters.last()?.end()).ok()?;
+    let r = Rect::new(x, y, end, y.checked_add(n)?);
+    if !r.within(im.width, im.height) {
+        return None;
+    }
+    let mut occupied = vec![false; r.area()?];
+    for g in &l.letters {
+        for (dx, &col) in g.hit.shape.columns.iter().enumerate() {
+            for dy in 0..usize::from(g.hit.shape.height) {
+                if col & (1 << dy) == 0 {
+                    continue;
+                }
+                let u = g.hit.left + dx;
+                let v = usize::try_from(g.hit.top + dy as i32).ok()?;
+                if !r.contains(u, v) {
+                    return None;
+                }
+                for (xx, yy) in [(u, v), (u + 1, v + 1)] {
+                    if r.contains(xx, yy) {
+                        occupied[(yy - y) * r.width() + xx - x] = true;
+                    }
                 }
             }
         }
     }
-    v
+    let mut paper = None;
+    for (i, excluded) in occupied.into_iter().enumerate() {
+        if !excluded {
+            let c = im.pixel(x + i % r.width(), y + i / r.width())?;
+            if c.rgba[3] != 255 || paper.is_some_and(|p| p != c) {
+                return None;
+            }
+            paper = Some(c);
+        }
+    }
+    Some((r, paper?))
+}
+fn neighboring_controls(
+    im: &ScanImage,
+    a: (Rect, super::types::PixelColor),
+    b: (Rect, super::types::PixelColor),
+) -> bool {
+    let ((a, c), (b, d)) = if a.0.top <= b.0.top { (a, b) } else { (b, a) };
+    if c != d
+        || a.height() != b.height()
+        || b.top <= a.top
+        || b.top < a.bottom
+        || b.top - a.top > 2 * a.height()
+    {
+        return false;
+    }
+    let x = a.left.min(b.left).saturating_sub(1);
+    let end = (a.right.max(b.right) + 1).min(im.width);
+    (a.bottom..b.top).all(|v| (x..end).all(|u| im.pixel(u, v) == Some(c)))
 }
 fn control_slots(im: &ScanImage, ls: Vec<Line>) -> Vec<Line> {
     let specs = ls.iter().map(control).collect::<Vec<_>>();
+    let papers = specs
+        .iter()
+        .zip(&ls)
+        .map(|(s, l)| s.as_ref().and_then(|_| control_surface(im, l)))
+        .collect::<Vec<_>>();
     let mut out = vec![];
     for (i, line) in ls.iter().enumerate() {
         let Some(s) = &specs[i] else {
@@ -2149,6 +2202,7 @@ fn control_slots(im: &ScanImage, ls: Vec<Line>) -> Vec<Line> {
             i != j
                 && ls[j].top != line.top
                 && ls[j].size == line.size
+                && ls[j].text() != line.text()
                 && v.as_ref().is_some_and(|o| {
                     s.kind == o.kind
                         && s.anchors.len() == o.anchors.len()
@@ -2157,16 +2211,13 @@ fn control_slots(im: &ScanImage, ls: Vec<Line>) -> Vec<Line> {
                             .zip(&o.anchors)
                             .all(|(a, b)| a.abs_diff(*b) <= 1)
                 })
+                && papers[i]
+                    .zip(papers[j])
+                    .is_some_and(|(a, b)| neighboring_controls(im, a, b))
         });
-        let mut mark = BTreeSet::new();
-        let mut type_ = BTreeSet::new();
-        for &(a, b, protected) in &s.spans {
-            for g in &line.letters[a..b] {
-                let q = if protected { &mut mark } else { &mut type_ };
-                q.extend(original_hues(im, g));
-            }
-        }
-        if !sibling && (mark.is_empty() || type_.is_empty() || !mark.is_disjoint(&type_)) {
+        // Accent colour alone is commonplace in prose. A single coloured
+        // line has no independently measured control-row ownership here.
+        if !sibling {
             out.push(line.clone());
             continue;
         }

@@ -2281,6 +2281,41 @@ mod pipeline_regressions {
         assert!(!literal
             .iter()
             .any(|q| q.text == "天候：" || q.status == FieldStatus::Protected));
+        let mut separated = labels.clone();
+        for x in 0..separated.width {
+            let i = 15 * separated.width + x;
+            separated.rgba[i] = separated.palette[2];
+            separated.indices.as_mut().unwrap()[i] = 2;
+        }
+        let guarded = scan(&separated, &cat);
+        assert!(
+            !guarded
+                .iter()
+                .any(|q| q.text == "天候：" || q.status == FieldStatus::Protected),
+            "{:?}",
+            guarded.iter().map(|q| &q.text).collect::<Vec<_>>()
+        );
+        let far = scan(
+            &photo(&cat, &[(8, 4, "天候：★★★"), (8, 46, "速度：★★")], 98, 62),
+            &cat,
+        );
+        assert!(!far
+            .iter()
+            .any(|q| q.text == "天候：" || q.status == FieldStatus::Protected));
+        let mut accented = photo(&cat, &[(8, 4, "天候：★★★")], 98, 20);
+        for y in 4..12 {
+            for x in 32..56 {
+                let i = y * accented.width + x;
+                if accented.indices.as_ref().unwrap()[i] == 1 {
+                    accented.indices.as_mut().unwrap()[i] = 2;
+                    accented.rgba[i] = accented.palette[2];
+                }
+            }
+        }
+        let single = scan(&accented, &cat);
+        assert!(!single
+            .iter()
+            .any(|q| q.text == "天候：" || q.status == FieldStatus::Protected));
         let units = scan(
             &photo(&cat, &[(8, 4, "重：15MP"), (8, 20, "量：57HP")], 100, 38),
             &cat,
