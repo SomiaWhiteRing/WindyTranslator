@@ -64,6 +64,11 @@ jobs:
           if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) { throw "Actual Japanese font sources missing; no font substitution permitted." }
           cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib
           if ($LASTEXITCODE -ne 0) { throw "Native picture regressions failed." }
+          # Preserve the actual loaded-provider counts and physical advance
+          # differences. A green captured test alone cannot prove which
+          # source punctuation readings really have identical geometry.
+          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib actual_windows_literal_punctuation_alias_diagnostics -- --nocapture
+          if ($LASTEXITCODE -ne 0) { throw "Actual punctuation geometry diagnostics failed." }
           python -m pip install "Pillow==10.4.0"
           if ($LASTEXITCODE -ne 0) { throw "Pillow oracle dependency failed." }
           cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib real_pillow_cell_oracle -- --ignored --nocapture
