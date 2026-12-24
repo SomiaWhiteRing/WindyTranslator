@@ -2643,7 +2643,7 @@ pub(super) fn numeric_run(line: &Line) -> bool {
 /// Build ordered, still unproved line candidates inside exactly one ScanImage.
 /// T is currently only used by the bounded-gap repair pass; a generic
 /// argument lets a synthetic inventory exercise the same geometry path.
-pub(super) fn join(
+pub(crate) fn join(
     im: &ScanImage,
     hits: &[GlyphHit],
     catalog: &super::glyph::GlyphCatalog,
