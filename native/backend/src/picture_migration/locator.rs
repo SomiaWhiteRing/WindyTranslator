@@ -688,4 +688,176 @@ mod tests {
         a.scan(&[33], |x, n| out.push((x, n)));
         assert!(out.is_empty());
     }
+    #[test]
+    fn band_seam_preserves_each_complete_cell_and_deduplicates() {
+        // Width makes the legacy band step 64. The two glyphs are on
+        // opposite sides of the boundary and are tested as separate slots.
+        let bits = [0, 31, 18, 60, 18, 0, 0, 0];
+        let cat = GlyphCatalog::from_cells(vec![glyph('あ', &bits)], vec![]);
+        let mut a = paint(8256, 80, 63, &[(10, &bits)]);
+        let b = paint(8256, 80, 64, &[(50, &bits)]);
+        for (to, from) in a
+            .indices
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .zip(b.indices.unwrap())
+        {
+            *to = (*to).max(from);
+        }
+        a.rgba = a
+            .indices
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|&i| a.palette[i as usize])
+            .collect();
+        let found = locate(&a, &cat).unwrap();
+        for (top, left) in [(63, 11), (64, 51)] {
+            assert_eq!(
+                found
+                    .iter()
+                    .filter(|h| h.top == top && h.left == left && h.shape.columns == bits[1..5])
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn varying_pen_colors_and_actual_offset_cast_still_find_source_cell() {
+        let bits = [0, 31, 18, 60, 18, 0, 0, 0];
+        let cat = GlyphCatalog::from_cells(vec![glyph('あ', &bits)], vec![]);
+        let (w, h) = (30, 16);
+        let mut idx = vec![0u8; w * h];
+        for (x, &c) in bits.iter().enumerate() {
+            for y in 0..8 {
+                if c >> y & 1 != 0 {
+                    idx[(3 + y + 1) * w + 4 + x + 1] = 3;
+                }
+            }
+        }
+        for (x, &c) in bits.iter().enumerate() {
+            for y in 0..8 {
+                if c >> y & 1 != 0 {
+                    idx[(3 + y) * w + 4 + x] = 1 + (y % 2) as u8;
+                }
+            }
+        }
+        let palette = vec![
+            [23, 43, 75, 255],
+            [160, 100, 100, 255],
+            [110, 160, 160, 255],
+            [33, 33, 33, 255],
+        ];
+        let rgba = idx.iter().map(|&i| palette[i as usize]).collect();
+        let im = ScanImage::new(
+            w,
+            h,
+            rgba,
+            Some(idx),
+            palette,
+            true,
+            FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+        )
+        .unwrap();
+        let found = locate(&im, &cat).unwrap();
+        assert!(found
+            .iter()
+            .any(|h| h.top == 3 && h.left == 5 && h.shape.columns == bits[1..5]));
+    }
+
+    /// Independent, same-index input oracle produced by f788.locate on legal
+    /// synthetic fixtures (never system fonts nor original game archives).
+    #[test]
+    #[ignore = "requires externally generated fixed old locator oracle JSON"]
+    fn frozen_legacy_locator_oracle() {
+        type Record = (i32, u8, i32, usize, usize, u8, Vec<u16>);
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            path: String,
+            width: usize,
+            height: usize,
+            palette: Vec<[u8; 4]>,
+            pixels: String,
+            hits: Vec<Record>,
+        }
+        let file =
+            std::env::var_os("WINDY_PICTURE_LOCATOR_ORACLE").expect("set private oracle JSON path");
+        let fixtures: Vec<Fixture> = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
+        let catalog = GlyphCatalog::build(&modules).unwrap();
+        assert!(!fixtures.is_empty());
+        // The oracle is specifically the historical Misaki-only run. Windows
+        // system faces add independent candidates; compare on the same faces.
+        let old_catalog = GlyphCatalog::from_cells(
+            catalog.cells.into_iter().filter(|c| c.face == 0).collect(),
+            vec![],
+        );
+        let mut errors = Vec::new();
+        for f in fixtures {
+            assert_eq!(f.pixels.len(), f.width * f.height * 2);
+            let indices: Vec<u8> = (0..f.pixels.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&f.pixels[i..i + 2], 16).unwrap())
+                .collect();
+            let rgba = indices.iter().map(|&i| f.palette[i as usize]).collect();
+            let im = ScanImage::new(
+                f.width,
+                f.height,
+                rgba,
+                Some(indices),
+                f.palette,
+                true,
+                FrameTransform {
+                    origin_x: 0,
+                    origin_y: 0,
+                    scale: 1,
+                },
+            )
+            .unwrap();
+            let old: BTreeSet<Record> = f.hits.into_iter().collect();
+            let new: BTreeSet<Record> = locate(&im, &old_catalog)
+                .unwrap()
+                .into_iter()
+                .map(|h| {
+                    (
+                        h.baseline,
+                        h.line_size,
+                        h.top,
+                        h.left,
+                        h.right,
+                        h.shape.height,
+                        h.shape.columns.clone(),
+                    )
+                })
+                .collect();
+            let missing = old.difference(&new).count();
+            let added = new.difference(&old).count();
+            println!(
+                "locator parity {} old={} new={} old-only={} new-only={}",
+                f.path,
+                old.len(),
+                new.len(),
+                missing,
+                added
+            );
+            if missing != 0 || added != 0 {
+                errors.push(format!(
+                    "{}: old-only {},new-only {}",
+                    f.path, missing, added
+                ));
+                println!(
+                    "first differing physical candidate OLD {:?} NEW {:?}",
+                    old.difference(&new).next(),
+                    new.difference(&old).next()
+                );
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("; "));
+    }
 }

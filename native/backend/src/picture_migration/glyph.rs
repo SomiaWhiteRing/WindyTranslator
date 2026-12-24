@@ -182,7 +182,7 @@ fn python_round_26_6(x: i64) -> i64 {
 
 /// Reproduce old getmask2(mode="1") anchored at the ascender, followed by
 /// placement into the fixed advance cell with the old one-pixel top offset.
-/// getlength() uses DEFAULT (not MONO) and Python integer rounding.
+/// getlength() uses unhinted advance (default RAQM layout), not the MONO mask advance, and Python integer rounding.
 fn freetype_cell(face: &Face, height: usize, ch: char) -> Result<Option<Vec<u16>>> {
     if face.get_char_index(ch as usize).is_none() {
         // Do not index the font's .notdef rectangle as a real source character.
@@ -190,14 +190,26 @@ fn freetype_cell(face: &Face, height: usize, ch: char) -> Result<Option<Vec<u16>
     }
     face.load_char(ch as usize, LoadFlag::DEFAULT)
         .map_err(|e| anyhow!("font advance: {e:?}"))?;
-    let advance = python_round_26_6(face.glyph().metrics().horiAdvance as i64);
+    // The modern Pillow default is RAQM/HarfBuzz. For a single printable
+    // codepoint without shaping context its advance is the unhinted 26.6
+    // advance; BASIC instead uses the grid-hinted slot advance. A raw
+    // FreeType bitmap-only strike can lack a linear outline metric, in
+    // which case the actual bitmap advance is the only valid measurement.
+    let default_slot = face.glyph();
+    let linear = default_slot.linear_hori_advance() as i64;
+    let advance_26_6 = if linear > 0 {
+        (linear + 512) >> 10 // FreeType 16.16 to HarfBuzz's 26.6 grid.
+    } else {
+        default_slot.metrics().horiAdvance as i64
+    };
+    let advance = python_round_26_6(advance_26_6);
     if !(1..=32).contains(&advance) {
         return Ok(None);
     }
     face.load_char(ch as usize, LoadFlag::TARGET_MONO)
         .map_err(|e| anyhow!("font glyph: {e:?}"))?;
     let slot = face.glyph();
-    let mono_advance = ft_pixel(slot.metrics().horiAdvance as i64);
+    let mono_advance = ft_pixel(advance_26_6);
     let bbox = slot
         .get_glyph()
         .map_err(|e| anyhow!("font bounds: {e:?}"))?
@@ -281,6 +293,27 @@ fn normalized_face(s: &str) -> String {
         .collect()
 }
 
+fn freetype_version(library: &Library) -> String {
+    let mut major = 0;
+    let mut minor = 0;
+    let mut patch = 0;
+    // The upstream binding does not expose FreeType’s public version query.
+    unsafe extern "C" {
+        #[link_name = "FT_Library_Version"]
+        fn ft_library_version(
+            library: freetype::ffi::FT_Library,
+            major: *mut i32,
+            minor: *mut i32,
+            patch: *mut i32,
+        );
+    }
+    // SAFETY: the library remains live and the three C int out parameters are valid.
+    unsafe {
+        ft_library_version(library.raw(), &mut major, &mut minor, &mut patch);
+    }
+    format!("{major}.{minor}.{patch}")
+}
+
 fn read_windows_faces(cells: &mut Vec<GlyphCell>, sources: &mut Vec<FontSource>) -> Result<()> {
     let specs = [
         (
@@ -303,24 +336,10 @@ fn read_windows_faces(cells: &mut Vec<GlyphCell>, sources: &mut Vec<FontSource>)
         std::path::PathBuf::new()
     };
     let library = Library::init().map_err(|e| anyhow!("initialize FreeType: {e:?}"))?;
-    let mut major = 0;
-    let mut minor = 0;
-    let mut patch = 0;
-    // The upstream binding does not expose FreeType’s public version query.
-    unsafe extern "C" {
-        #[link_name = "FT_Library_Version"]
-        fn ft_library_version(
-            library: freetype::ffi::FT_Library,
-            major: *mut i32,
-            minor: *mut i32,
-            patch: *mut i32,
-        );
-    }
-    // SAFETY: the library remains live and the three C int out parameters are valid.
-    unsafe {
-        ft_library_version(library.raw(), &mut major, &mut minor, &mut patch);
-    }
-    let provider = format!("FreeType {major}.{minor}.{patch} (Pillow-compatible single-cell mode)");
+    let provider = format!(
+        "FreeType {} (Pillow/RAQM source single-cell mode)",
+        freetype_version(&library)
+    );
     let chars = chars_cp932();
     for (i, (basename, face_index, height, expected, localized)) in specs.into_iter().enumerate() {
         let id = (i + 1) as u8;
@@ -877,6 +896,29 @@ impl GlyphCatalog {
         }
     }
 
+    /// Bitmap-only runtime-bank oracle. Exact original cells only; neither
+    /// compressed nor derived/cropped/overprinted candidates can authorize a
+    /// role. Different character/face identities may share this silhouette.
+    pub(crate) fn cell_silhouettes(&self) -> BTreeSet<(usize, usize, Vec<bool>)> {
+        self.cells
+            .iter()
+            .filter_map(|cell| {
+                let (left, right) = tight(&cell.columns)?;
+                let cols = &cell.columns[left..right];
+                let union = cols.iter().fold(0u16, |a, c| a | c);
+                let top = union.trailing_zeros() as usize;
+                let bottom = (16 - union.leading_zeros()) as usize;
+                if top >= bottom || bottom > cell.height {
+                    return None;
+                }
+                let pixels = (top..bottom)
+                    .flat_map(|y| cols.iter().map(move |c| c >> y & 1 != 0))
+                    .collect();
+                Some((right - left, bottom - top, pixels))
+            })
+            .collect()
+    }
+
     pub(crate) fn exact_shapes(&self, height: u8, columns: &[u16]) -> Vec<Arc<Shape>> {
         self.exact(height, columns).into_iter().collect()
     }
@@ -1153,8 +1195,8 @@ print(json.dumps({'pillow':PIL.__version__, 'ft':features.version('freetype2'), 
                     differences.push(*ch as u32);
                 }
             }
-            println!("Pillow oracle {:?} TTC {} @{}px Pillow={} FreeType={} layout={} equal={}/{} differences(first 32 Unicode scalars)={:x?}",
-                face.family_name(),idx,h,decoded["pillow"],decoded["ft"],decoded["layout"],exact,wanted.len(),differences.iter().take(32).collect::<Vec<_>>());
+            println!("Pillow oracle {:?} TTC {} @{}px font SHA256={:x} Pillow={} FreeType={} RustFreeType={} layout={} equal={}/{} repertoire={} missing-original-glyphs={} differences(first 32 Unicode scalars)={:x?}",
+                face.family_name(),idx,h,Sha256::digest(fs::read(&path).unwrap()),decoded["pillow"],decoded["ft"],freetype_version(&library),decoded["layout"],exact,wanted.len(),chars.len(),chars.len()-wanted.len(),differences.iter().take(32).collect::<Vec<_>>());
             if !differences.is_empty() {
                 errors.push(format!(
                     "font {}px TTC {} differences {}/{}",
@@ -1261,5 +1303,19 @@ print(json.dumps({'pillow':PIL.__version__, 'ft':features.version('freetype2'), 
             digest,
             "271671644bed6eb6d3164f64880053c342413b47af06cf1ab154a5dc96e7e517"
         );
+    }
+    #[test]
+    fn runtime_bank_silhouettes_are_raw_tight_cells_only() {
+        let cat = GlyphCatalog::from_cells(vec![cell('あ', &[0, 4, 12, 12, 8, 16, 0, 0])], vec![]);
+        let got = cat.cell_silhouettes();
+        assert_eq!(got.len(), 1);
+        assert!(got.contains(&(
+            5,
+            3,
+            vec![
+                true, true, true, false, false, false, true, true, true, false, false, false,
+                false, false, true
+            ]
+        )));
     }
 }
