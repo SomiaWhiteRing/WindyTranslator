@@ -1,0 +1,99 @@
+name: Original f788 reader parity (development branch only)
+
+on:
+  push:
+    branches: [legacy-f788-direct-port]
+    paths:
+      - '.github/workflows/legacy-f788-parity.yml'
+      - 'native/backend/src/legacy_picture/**'
+      - 'native/backend/tests/**'
+      - 'native/backend/Cargo.toml'
+      - 'native/desktop/Cargo.lock'
+      - 'scripts/test_legacy_picture*_oracle.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: legacy-f788-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  original-reader:
+    if: github.ref == 'refs/heads/legacy-f788-direct-port'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /RELEASE.md
+            /native/
+            /scripts/test_legacy_picture*_oracle.py
+            /modules/PictureFonts/
+      - uses: actions/checkout@v4
+        with:
+          ref: f788f226632c3a51559a296a7ea30961b134e8eb
+          path: original-reader
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /core/
+            /modules/PictureFonts/
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.6'
+      - name: Verify exact historical Windows font providers
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) {
+            $cap = Get-WindowsCapability -Online | Where-Object Name -like 'Language.Fonts.Jpan*'
+            if (!$cap) { throw 'Japanese Windows font capability is unavailable.' }
+            $cap | Where-Object State -ne Installed | Add-WindowsCapability -Online
+          }
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) { throw 'Exact Windows fonts missing; no substitute.' }
+          python -m pip install 'numpy==1.26.4' 'Pillow==10.4.0' 'pyahocorasick==2.3.1'
+          if ($LASTEXITCODE -ne 0) { throw 'Historical Python oracle dependencies unavailable.' }
+          python -c "from PIL import features; import numpy; print('Pillow FreeType:',features.version_module('freetype2'),'RAQM:',features.check_feature('raqm'),'NumPy:',numpy.__version__); assert features.version_module('freetype2')=='2.13.2' and not features.check_feature('raqm')"
+          if ($LASTEXITCODE -ne 0) { throw 'Historical default BASIC profile differs; never substitute a modern profile.' }
+      - name: Compile locked direct reader
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Exact Rust toolchain unavailable.' }
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib
+          if ($LASTEXITCODE -ne 0) { throw 'Native direct reader tests failed.' }
+      - name: Original full font and actual glyph locator stages
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          python scripts/test_legacy_picture_oracle.py --legacy-root $root --output-dir $out --locator-fonts all
+          if ($LASTEXITCODE -ne 0) { throw 'Original font/locator oracle failed.' }
+          $env:WINDY_LEGACY_FONT_ORACLE = Join-Path $out 'font.json'
+          $env:WINDY_LEGACY_LOCATOR_ORACLE = Join-Path $out 'locator.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_windows_complete_font_inventory_oracle -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Full historical font inventory differs.' }
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib f788_actual_planes_baselines_and_rows -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Original plane/baseline/locator stage differs.' }
+      - name: Original style and region stages with synthetic indexed sources
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path original-reader).Path
+          $out = Join-Path $env:RUNNER_TEMP 'legacy-f788-oracles'
+          python scripts/test_legacy_picture_style_oracle.py --legacy-root $root --output (Join-Path $out 'styles.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Original Python style oracle failed.' }
+          python scripts/test_legacy_picture_region_oracle.py --legacy-root $root --output (Join-Path $out 'regions.json') --font-mode all
+          if ($LASTEXITCODE -ne 0) { throw 'Original region oracle failed.' }
+          $env:WINDY_LEGACY_REGION_ORACLE = Join-Path $out 'regions.json'
+          cargo +1.92.0 test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib original_f788_region_fields_and_sources -- --ignored --nocapture
+          if ($LASTEXITCODE -ne 0) { throw 'Original region field or source plane differs.' }
+      # Deliberately no package, publish, deployment, or system-font upload.
