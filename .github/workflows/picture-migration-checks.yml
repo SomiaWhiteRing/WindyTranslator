@@ -53,6 +53,9 @@ jobs:
           path: ${{ runner.temp }}/isolated-picture-test
           if-no-files-found: error
       - name: Validate native recognition and exact historical Windows glyphs
+        # An unavailable font capability or stuck verification must fail,
+        # never hold the acceptance job indefinitely.
+        timeout-minutes: 20
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "$PWD/build/windy-desktop"
