@@ -1500,7 +1500,10 @@ pub(super) fn fields(
         for &i in &members {
             let p = &rows[i];
             for role in roles.iter().chain(&p.protected) {
-                if protects(role.kind) && role.rect.is_none_or(|r| r.intersect(rect).is_some()) {
+                if protects(role.kind)
+                    && (p.protected.contains(role)
+                        || role.rect.is_none_or(|r| r.intersect(rect).is_some()))
+                {
                     if !protected.contains(role) {
                         protected.push(role.clone());
                     }
@@ -2153,10 +2156,7 @@ mod pipeline_regressions {
             for yy in p.rect.top..p.rect.bottom {
                 for xx in p.rect.left..p.rect.right {
                     let in_slot = xs.iter().any(|&x| x <= xx && xx < x + 8);
-                    assert_eq!(
-                        art.mask.get(xx, yy),
-                        in_slot && ix[yy * im.width + xx] != 0
-                    );
+                    assert_eq!(art.mask.get(xx, yy), in_slot && ix[yy * im.width + xx] != 0);
                 }
             }
         }
@@ -2176,6 +2176,73 @@ mod pipeline_regressions {
             .map(|g| (g.origin(), g.end()))
             .collect::<Vec<_>>();
         assert_eq!(xs, vec![(12, 22), (55, 65)]);
+    }
+    #[test]
+    fn close_cursors_need_their_whole_physical_silhouette_not_just_a_gutter() {
+        let cat = inventory("森の街木");
+        let y = 6;
+        let paint = |im: &mut ScanImage, x: usize, yy: usize, k: u8| {
+            let i = yy * im.width + x;
+            im.indices.as_mut().unwrap()[i] = k;
+            im.rgba[i] = im.palette[usize::from(k)];
+        };
+        let mut good = photo(&cat, &[(26, y, "森の街")], 76, 22);
+        // A solid same-ink menu arrow: the body of the shaft is narrower
+        // than its distinct head, with two true blank columns before the word.
+        for dy in 0usize..7 {
+            for dx in 0usize..7 {
+                let d = dy.abs_diff(3);
+                if (dx < 3 && d <= 1) || (dx >= 3 && d + dx - 3 < 4) {
+                    paint(&mut good, 17 + dx, y + dy, 1);
+                }
+            }
+        }
+        let mut damaged = good.clone();
+        paint(&mut damaged, 17 + 5, y + 3, 0);
+        let mut foreign = photo(&cat, &[(26, y, "森の街")], 76, 22);
+        // Not a backdrop prefix: a damaged genuine font cell at the same slot.
+        let prior = cat.cells.iter().find(|g| g.ch == '木').unwrap();
+        for (dx, &col) in prior.columns.iter().enumerate() {
+            for dy in 0..8 {
+                if col & (1 << dy) != 0 && (dx, dy) != (3, 3) {
+                    paint(&mut foreign, 17 + dx, y + dy, 1);
+                }
+            }
+        }
+        for (im, clean) in [(good, true), (damaged, false), (foreign, false)] {
+            let hits = locator::locate(&im, &cat).unwrap();
+            let lines = joining::join(&im, &hits, &cat).unwrap();
+            let candidate = lines.iter().find(|l| l.text() == "森の街").unwrap();
+            let mut proof = paper::prove_line(&im, candidate, &SystemTables::default(), "synth");
+            assert!(proof.issue.is_none(), "{:?}", proof.issue);
+            assert!(!super::complete_side(&im, &proof, &[], true));
+            let guards = joining::edge_guards(&im, &proof, &cat);
+            assert_eq!(guards.len(), usize::from(clean));
+            if !clean {
+                continue;
+            }
+            let role = guards.first().unwrap();
+            assert_eq!(role.kind, RoleKind::Decoration);
+            let mask = role.mask.as_ref().unwrap();
+            for yy in 0..im.height {
+                for xx in 0..26 {
+                    assert_eq!(
+                        mask.get(xx, yy),
+                        im.indices.as_ref().unwrap()[im.width * yy + xx] != 0
+                    );
+                }
+            }
+            proof.protected.extend(guards.clone());
+            let fields = super::fields(&im, vec![proof], &[]).unwrap();
+            assert_eq!(
+                fields[0].status,
+                FieldStatus::Confirmed,
+                "{:?}",
+                fields[0].issues
+            );
+            assert_eq!(fields[0].text, "森の街");
+            assert!(fields[0].protected.contains(role));
+        }
     }
     #[test]
     fn real_misaki_spacing_prices_and_independent_labels_scan_without_hand_supplied_lines() {

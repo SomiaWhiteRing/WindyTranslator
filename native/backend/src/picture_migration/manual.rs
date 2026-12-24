@@ -706,7 +706,11 @@ pub(crate) fn select(
     }
     let proof: Vec<_> = lines
         .iter()
-        .map(|l| paper::prove_line(image, l, tables, &source.fingerprint))
+        .map(|l| {
+            let mut p = paper::prove_line(image, l, tables, &source.fingerprint);
+            p.protected.extend(joining::edge_guards(image, &p, catalog));
+            p
+        })
         .collect();
     let natural = fields::fields(image, proof, roles)?;
     if text.is_empty() {
@@ -766,7 +770,8 @@ pub(crate) fn select(
             Ok(l) => l,
             Err(_) => supplied_fixed_row(image, &g, desired, catalog)?,
         };
-        let p = paper::prove_line(image, &line, tables, &source.fingerprint);
+        let mut p = paper::prove_line(image, &line, tables, &source.fingerprint);
+        p.protected.extend(joining::edge_guards(image, &p, catalog));
         ensure!(
             p.issue.is_none(),
             "原图无法完整重建字形、颜色或底面：{}",

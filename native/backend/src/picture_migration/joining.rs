@@ -1631,6 +1631,188 @@ fn repeated_art(im: &ScanImage, mut ls: Vec<Line>, cat: &super::glyph::GlyphCata
     }
     out
 }
+/// A close neighbour is *not* automatically part of this caption: retain
+/// only the actual pixels of an independently identifiable graphic, never
+/// clear the rectangle between it and the text. A partial ordinary glyph
+/// in exactly the same position must remain a completeness failure.
+pub(crate) fn edge_guards(
+    im: &ScanImage,
+    p: &super::types::ProvedLine,
+    cat: &super::glyph::GlyphCatalog,
+) -> Vec<super::types::RoleEvidence> {
+    use super::types::{LayerKind, PaperKind, PixelMask, RoleEvidence, RoleKind};
+    let verified = || -> Option<RoleEvidence> {
+        let paper = p.paper.as_ref()?;
+        let bg = *paper.pixels.first()?;
+        if p.issue.is_some()
+            || paper.kind != PaperKind::Solid
+            || !p.line.unread.is_empty()
+            || p.line.letters.iter().any(|g| g.unresolved)
+            || !paper.pixels.iter().all(|c| *c == bg)
+            || p.layers
+                .iter()
+                .any(|l| !matches!(l.kind, LayerKind::Primary | LayerKind::Shadow))
+        {
+            return None;
+        }
+        let source_pen = p.layers.iter().find(|l| l.kind == LayerKind::Primary)?;
+        let shade = if let Some(l) = p.layers.iter().find(|l| l.kind == LayerKind::Shadow) {
+            let val = *l.colors.first()?;
+            if !l.colors.iter().all(|c| *c == val) {
+                return None;
+            }
+            Some(val)
+        } else {
+            None
+        };
+        let y = usize::try_from(p.line.top).ok()?;
+        let n = usize::from(p.line.size);
+        let x = usize::try_from(p.line.letters.first()?.origin())
+            .ok()?
+            .min(p.rect.left);
+        if x < n || y + n > im.height || n < 5 {
+            return None;
+        }
+        let t = x.saturating_sub(n * 3 / 2);
+        // A rail must physically extend above/below the letter. A vertical
+        // stroke that merely fills its font tile cannot bound this group.
+        let rail = (t..x).rev().find(|&u| {
+            let c = im.pixel(u, y);
+            c != Some(bg)
+                && (y.saturating_sub(1)..(y + n + 1).min(im.height)).all(|v| im.pixel(u, v) == c)
+        });
+        let a = rail.map_or(t, |u| u + 1);
+        if a >= x {
+            return None;
+        }
+        let mut marks = BTreeSet::new();
+        for v in y..y + n {
+            for u in a..x {
+                if im.pixel(u, v)? != bg {
+                    marks.insert((u, v));
+                }
+            }
+        }
+        let l = marks.iter().map(|q| q.0).min()?;
+        let r = marks.iter().map(|q| q.0).max()? + 1;
+        let top = marks.iter().map(|q| q.1).min()?;
+        let bottom = marks.iter().map(|q| q.1).max()? + 1;
+        // Complete gutter one or more pixels on both sides, with actual
+        // neighbouring mark close enough to have raised a boundary issue.
+        if l <= a
+            || r >= x
+            || x - r >= n / 2
+            || r - l > n
+            || (l..r).any(|u| {
+                y.checked_sub(1)
+                    .is_some_and(|yy| im.pixel(u, yy) != Some(bg))
+                    || (y + n < im.height && im.pixel(u, y + n) != Some(bg))
+            })
+        {
+            return None;
+        }
+        let mut cols = vec![0u16; r - l];
+        let mut hues = BTreeSet::new();
+        for &(u, v) in &marks {
+            let c = im.pixel(u, v)?;
+            if Some(c) != shade {
+                cols[u - l] |= 1 << (v - y);
+                hues.insert(index_or_rgba(im, u, v));
+            }
+        }
+        if cols.iter().all(|&v| v == 0) {
+            return None;
+        }
+        let begin = cols.iter().position(|&v| v != 0)?;
+        let end = cols.iter().rposition(|&v| v != 0)? + 1;
+        let body = &cols[begin..end];
+        // A canonical glyph/symbol with plausible source bearings is not a
+        // drawing merely because it has bilateral strokes.
+        if !cat.exact_shapes(p.line.size, body).is_empty()
+            || (1..=p.line.size)
+                .any(|advance| cat.measured_cell(p.line.size, body, advance).is_some())
+        {
+            return None;
+        }
+        let w = r - l;
+        let h = bottom - top;
+        if shade.is_none() {
+            let head = h / 2 + 1;
+            if hues.len() != 1
+                || h % 2 != 1
+                || head < 3
+                || head > w
+                || (w == head && rail.is_none())
+            {
+                return None;
+            }
+            let shaft = w - head;
+            let reach = (0..h).filter(|&dy| marks.contains(&(l, top + dy))).count();
+            if shaft > 0 && (reach == 0 || reach % 2 != 1 || reach >= h) {
+                return None;
+            }
+            for dy in 0..h {
+                for dx in 0..w {
+                    let d = dy.abs_diff(h / 2);
+                    let on = if dx < shaft {
+                        d <= reach / 2
+                    } else {
+                        d + dx - shaft < head
+                    };
+                    if on != marks.contains(&(l + dx, top + dy)) {
+                        return None;
+                    }
+                }
+            }
+        } else {
+            // Independent multi-colour drawing: every original cast point
+            // and only those points have the measured shadow of the source
+            // row. Two colours absent from the caption rule out ordinary
+            // same-ink artwork and simple glyph-shaped faults here.
+            let pen: BTreeSet<_> = p
+                .line
+                .letters
+                .iter()
+                .filter(|g| g.hit.shape.area > 0)
+                .flat_map(|g| {
+                    g.hit
+                        .shape
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .flat_map(move |(dx, &c)| {
+                            (0..usize::from(g.hit.shape.height))
+                                .filter(move |&dy| c & (1 << dy) != 0)
+                                .map(move |dy| (g.hit.left + dx, g.hit.top + dy as i32))
+                        })
+                })
+                .filter_map(|(u, v)| Some(index_or_rgba(im, u, usize::try_from(v).ok()?)))
+                .collect();
+            if source_pen.colors.is_empty() || hues.difference(&pen).count() < 2 {
+                return None;
+            }
+            let body_at = |u: usize, v: usize| {
+                l <= u && u < r && y <= v && v < y + n && cols[u - l] & (1 << (v - y)) != 0
+            };
+            for v in y..(y + n + 1).min(im.height) {
+                for u in l..=(r.min(im.width - 1)) {
+                    let cast = u > 0 && v > 0 && body_at(u - 1, v - 1) && !body_at(u, v);
+                    if (im.pixel(u, v) == shade) != cast {
+                        return None;
+                    }
+                }
+            }
+        }
+        let rect = Rect::new(l, top, r, bottom);
+        let mut mask = PixelMask::zeros(rect).ok()?;
+        for (u, v) in marks {
+            mask.bits[(v - top) * w + u - l] = 1;
+        }
+        Some(RoleEvidence{kind:RoleKind::Decoration,rect:Some(rect),mask:Some(mask),
+            detail:"adjacent independent source graphic: complete silhouette, colour, gutter and original pixels".into()})
+    };
+    verified().into_iter().collect()
+}
 fn bracket(ch: char) -> Option<char> {
     Some(match ch {
         '[' => ']',
