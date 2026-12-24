@@ -7,6 +7,7 @@ pub(crate) mod bitmap;
 pub(crate) mod decode;
 pub(crate) mod font;
 pub(crate) mod locator;
+pub(crate) mod style;
 pub(crate) mod types;
 
 pub(crate) mod background;
