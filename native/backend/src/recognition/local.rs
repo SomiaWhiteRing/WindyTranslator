@@ -84,16 +84,39 @@ impl Line {
     }
 }
 pub(super) fn valid_japanese(text: &str) -> bool {
-    let jp = text
-        .chars()
-        .filter(|c| matches!(*c,'ぁ'..='ゖ'|'ァ'..='ヺ'|'一'..='鿿'|'ｦ'..='ﾝ'))
-        .count();
-    let alnum = text
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, 'Ａ'..='Ｚ'|'ａ'..='ｚ'|'０'..='９'))
-        .count();
-    jp >= 2 || jp >= 1 && alnum >= 1
+    let jp = |c: char| matches!(c,'ぁ'..='ゖ'|'ァ'..='ヺ'|'一'..='鿿'|'ｦ'..='ﾝ');
+    let latin =
+        |c: char| c.is_ascii_alphanumeric() || matches!(c,'Ａ'..='Ｚ'|'ａ'..='ｚ'|'０'..='９');
+    let digit = |c: char| c.is_ascii_digit() || matches!(c, '０'..='９');
+    let link = |c: char| matches!(c, '-' | '－' | '−');
+    let chars: Vec<_> = text.chars().collect();
+    let n = chars.iter().filter(|v| jp(**v)).count();
+    let a = chars.iter().filter(|v| latin(**v)).count();
+    if !(n >= 2 || n >= 1 && a >= 1) {
+        return false;
+    }
+    for (i, &c) in chars.iter().enumerate() {
+        if link(c)
+            && (i == 0
+                || i + 1 >= chars.len()
+                || !(jp(chars[i - 1]) || latin(chars[i - 1]))
+                || !(jp(chars[i + 1]) || latin(chars[i + 1])))
+        {
+            return false;
+        }
+    }
+    // A one-character code followed by an alphanumeric identifier is not a
+    // Japanese sentence to send for translation (e.g. fixture labels or IDs).
+    if n == 1
+        && chars.iter().any(|v| link(*v))
+        && chars.iter().any(|v| digit(*v))
+        && chars.iter().all(|v| jp(*v) || latin(*v) || link(*v))
+    {
+        return false;
+    }
+    true
 }
+
 fn ink_points(r: &Line) -> Vec<(i32, i32)> {
     let w = (r.area[2] - r.area[0]) as usize;
     (0..(r.area[3] - r.area[1]) as usize)
@@ -565,8 +588,12 @@ fn papers(source: &[u32], w: usize, y: usize, size: usize) -> Vec<(Paper, usize,
             anchors.entry(p).or_default().extend(l..x - 1);
         }
     }
-    let mut spans = vec![];
-    for (p, starts) in anchors {
+    fn append_spans(
+        p: Paper,
+        starts: &[usize],
+        spans: &mut Vec<(usize, Paper, usize, usize)>,
+        size: usize,
+    ) {
         let mut a = 0;
         while a < starts.len() {
             let mut b = a + 1;
@@ -588,6 +615,50 @@ fn papers(source: &[u32], w: usize, y: usize, size: usize) -> Vec<(Paper, usize,
             a = if b - a > 1 { b - 1 } else { b };
         }
     }
+    let mut top_domains = vec![[0usize; 2]; w];
+    let mut l = 0;
+    while l < w {
+        let mut r = l + 1;
+        while r < w && source[y * w + r] == source[y * w + l] {
+            r += 1;
+        }
+        top_domains[l..r].fill([l, r]);
+        l = r;
+    }
+    let mut spans = vec![];
+    for (p, starts) in anchors {
+        append_spans(p, &starts, &mut spans, size);
+        // Crossing an unrelated physical top stripe can bias the shadow
+        // colour vote. Independently examine each same-paper domain using
+        // raw top-row walls, not proposed characters or image/file names.
+        let mut domains = BTreeMap::<[usize; 2], Vec<usize>>::new();
+        for x in starts {
+            let domain = top_domains[x];
+            if domain[1] - domain[0] >= size + 2 * MARGIN {
+                domains.entry(domain).or_default().push(x);
+            }
+        }
+        if domains.len() > 1 {
+            let ordered: Vec<_> = domains.iter().collect();
+            for (i, (domain, local)) in ordered.iter().enumerate() {
+                let [l, r] = **domain;
+                let neighbour = [
+                    i.checked_sub(1).map(|j| (ordered[j].0[1], l)),
+                    ordered.get(i + 1).map(|j| (r, j.0[0])),
+                ];
+                // Only neighbouring top domains matter; distant unrelated
+                // spans may not make a field independent by themselves.
+                let separated = neighbour.into_iter().flatten().any(|(a, b)| {
+                    (a..b).any(|x| (0..size).all(|j| source[(y + j) * w + x] != p[j]))
+                });
+                if separated {
+                    append_spans(p, local, &mut spans, size);
+                }
+            }
+        }
+    }
+    spans.sort_unstable();
+    spans.dedup();
     spans.sort_unstable_by_key(|t| (std::cmp::Reverse(t.0), t.2, t.3, t.1));
     // Budget competing paper hypotheses at each column, never cap disjoint
     // windows just because another part of a wide image contains text.
@@ -890,5 +961,398 @@ mod tests {
         let (img, fonts) = fixture(true, true, true);
         let rows = super::scan(&img, "test.png", &fonts, &[]).unwrap();
         assert!(rows.is_empty());
+    }
+}
+
+// Independent constructed controls: physical paper domains, absolute ink and
+// source reconstruction, and complete semantic runs with sparse connectors.
+#[cfg(test)]
+mod d_physical_domains {
+    use super::*;
+
+    const H: usize = 42;
+    const W: usize = 224;
+    const Y: usize = 13;
+    const SIZE: usize = 12;
+    const SHADOW: u8 = 8;
+
+    fn glyphs() -> [Vec<u16>; 4] {
+        [
+            vec![
+                0b0011011100,
+                0b0110110110,
+                0b0010111000,
+                0b0011111100,
+                0b0101011100,
+                0,
+            ],
+            vec![
+                0b0101011100,
+                0b0011101100,
+                0b0001111100,
+                0b0110101100,
+                0b0010110100,
+                0,
+            ],
+            vec![
+                0b0010101110,
+                0b0110100110,
+                0b0100011010,
+                0b0111110100,
+                0b0000111000,
+                0,
+            ],
+            vec![
+                0b0111011000,
+                0b0010110100,
+                0b0101111100,
+                0b0010110010,
+                0b0111101010,
+                0,
+            ],
+        ]
+    }
+
+    fn make_rgb(px: &[u8]) -> Raster {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let mut encoder = png::Encoder::new(f.reopen().unwrap(), W as u32, H as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let raw: Vec<_> = px.iter().flat_map(|&v| [v, v, v]).collect();
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&raw)
+            .unwrap();
+        Raster::read(f.path()).unwrap()
+    }
+
+    fn paper(y: usize) -> u8 {
+        1 + ((y / 2) % 6) as u8
+    }
+    fn panel(px: &mut [u8], l: usize, r: usize) {
+        for y in 4..38 {
+            for x in l..r {
+                px[y * W + x] = paper(y);
+            }
+        }
+    }
+    fn paint(px: &mut [u8], x0: usize, masks: &[Vec<u16>], shadow: bool) {
+        let cols: Vec<_> = masks.iter().flatten().copied().collect();
+        if shadow {
+            for (x, &m) in cols.iter().enumerate() {
+                for y in 0..SIZE {
+                    if m & (1 << y) != 0 {
+                        px[(Y + y + 1) * W + x0 + x + 1] = SHADOW;
+                    }
+                }
+            }
+        }
+        for (x, &m) in cols.iter().enumerate() {
+            for y in 0..SIZE {
+                if m & (1 << y) != 0 {
+                    px[(Y + y) * W + x0 + x] = 40 + y as u8;
+                }
+            }
+        }
+    }
+    fn bank() -> (Fonts, [Vec<u16>; 4]) {
+        let gs = glyphs();
+        let mut table = Fonts::new();
+        for (ch, mask) in ['通', '常', '行', '動'].into_iter().zip(&gs) {
+            insert(&mut table, SIZE, ch, mask.clone());
+        }
+        (table, gs)
+    }
+
+    /// Each field has exactly the same independently repeatable row paper
+    /// and per-row ink style. The foreign 48-pixel domain between them has two
+    /// high-frequency colors, so selecting global top2 shadow hypotheses
+    /// incorrectly omits the common genuine shadow color.
+    fn separated(contaminated: bool) -> (Raster, Fonts) {
+        let (fonts, gs) = bank();
+        let mut px = vec![0u8; W * H];
+        panel(&mut px, 12, 88);
+        panel(&mut px, 136, 212);
+        for y in 4..38 {
+            for x in 88..136 {
+                px[y * W + x] = if x < 112 { 70 } else { 71 };
+            }
+        }
+        paint(&mut px, 35, &gs[0..2], true);
+        paint(&mut px, 159, &gs[2..4], true);
+        if contaminated {
+            // One source-paper point inside the first field that is neither
+            // original glyph nor its (+1,+1) shadow.
+            let (x, y) = (Y + 3..Y + 10)
+                .flat_map(|y| (35..47).map(move |x| (x, y)))
+                .find(|&(x, y)| px[y * W + x] == paper(y))
+                .unwrap();
+            // Deliberately keep the top-row physical-domain evidence intact.
+            px[y * W + x] = 99;
+        }
+        (make_rgb(&px), fonts)
+    }
+
+    fn boxes(rows: &[Value]) -> Vec<(String, [i32; 4])> {
+        rows.iter()
+            .map(|r| {
+                (
+                    r["text"].as_str().unwrap().to_owned(),
+                    serde_json::from_value(r["limits"].clone()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn decode(v: &Value) -> Vec<u8> {
+        use std::io::Read;
+        let s = v.as_str().unwrap();
+        let packed: Vec<_> = (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect();
+        let mut bytes = vec![];
+        flate2::read::ZlibDecoder::new(packed.as_slice())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        bytes
+    }
+    fn assert_source_reconstruction(img: &Raster, r: &Value, expected_cols: &[u16]) {
+        let bounds: [i32; 4] = serde_json::from_value(r["limits"].clone()).unwrap();
+        let [l, t, rr, b] = bounds;
+        let (w, h) = ((rr - l) as usize, (b - t) as usize);
+        let p = decode(&r["source_background"]);
+        let mask = decode(&r["ink"]);
+        let ink = decode(&r["ink_palette"]);
+        let palette = r["local_colors"].as_array().unwrap();
+        let shadow = r["shadow"].as_u64().map(|v| v as u8);
+        let bit = |k: usize| mask[k / 8] & (128 >> (k % 8)) != 0;
+        assert_eq!(p.len(), w * h);
+        let mut n = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let k = y * w + x;
+                let expected = expected_cols
+                    .get(x)
+                    .is_some_and(|m| y < SIZE && m & (1 << y) != 0);
+                assert_eq!(
+                    bit(k),
+                    expected,
+                    "absolute original ink mismatch at {},{}",
+                    l + x as i32,
+                    t + y as i32
+                );
+                let v = if bit(k) {
+                    let c = ink[n];
+                    n += 1;
+                    c
+                } else if let Some(c) = shadow.filter(|_| x > 0 && y > 0 && bit(k - w - 1)) {
+                    c
+                } else {
+                    p[k]
+                };
+                assert_eq!(
+                    img.image
+                        .get_pixel(l as u32 + x as u32, t as u32 + y as u32)
+                        .0,
+                    (palette[v as usize].as_u64().unwrap() as u32).to_le_bytes(),
+                    "source exact reconstruction differed at {},{}",
+                    l + x as i32,
+                    t + y as i32
+                );
+            }
+        }
+        assert_eq!(n, ink.len());
+    }
+
+    fn assert_shadow_fields(img: &Raster, rows: &[Value], expected: &[(&str, [i32; 4])]) {
+        let actual = boxes(rows);
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "unexpected candidate count: {actual:?}"
+        );
+        for (i, ((text, box_xyxy), (expected_text, base))) in
+            actual.iter().zip(expected).enumerate()
+        {
+            assert_eq!(text, expected_text);
+            let [l, t, r, b] = *box_xyxy;
+            assert_eq!([l, t], [base[0], base[1]]);
+            assert!((base[2]..=base[2] + 1).contains(&r));
+            assert!((base[3]..=base[3] + 1).contains(&b));
+            // These synthetic glyphs never cast ink into an extra right or
+            // bottom row. Reserving that single row for translated glyphs is
+            // allowed only if every added source pixel is exact original paper.
+            for y in t..b {
+                for x in l..r {
+                    if x >= base[2] || y >= base[3] {
+                        assert_eq!(
+                            img.image.get_pixel(x as u32, y as u32).0,
+                            [paper(y as usize), paper(y as usize), paper(y as usize), 255]
+                        );
+                    }
+                }
+            }
+            let g = glyphs();
+            let cols: Vec<_> = match expected_text {
+                &"通常" => g[..2].iter().flatten().copied().collect(),
+                &"行動" => g[2..].iter().flatten().copied().collect(),
+                &"通常行動" => g.iter().flatten().copied().collect(),
+                _ => unreachable!(),
+            };
+            assert_source_reconstruction(img, &rows[i], &cols);
+            let shadow = rows[i]["shadow"].as_u64().unwrap() as usize;
+            let palette = rows[i]["local_colors"].as_array().unwrap();
+            assert_eq!(
+                (palette[shadow].as_u64().unwrap() as u32).to_le_bytes(),
+                [SHADOW, SHADOW, SHADOW, 255]
+            );
+        }
+    }
+
+    #[test]
+    fn separated_same_paper_two_hidden_shadow_ranks() {
+        let (img, fonts) = separated(false);
+        let pixels = img.recognition_colors();
+        let frequencies = |l: usize, r: usize| {
+            let mut counts = HashMap::new();
+            for x in l..r {
+                for j in 0..SIZE {
+                    let value = pixels[(Y + j) * W + x].to_le_bytes()[0];
+                    if value != paper(Y + j) {
+                        *counts.entry(value).or_insert(0usize) += 1;
+                    }
+                }
+            }
+            let mut ordered = counts
+                .into_iter()
+                .map(|(v, n)| (std::cmp::Reverse(n), v))
+                .collect::<Vec<_>>();
+            ordered.sort_unstable();
+            ordered
+        };
+        let global = frequencies(12, 212);
+        let left = frequencies(12, 88);
+        let right = frequencies(136, 212);
+        println!(
+            "frequency ranks global={:?} left={:?} right={:?}",
+            &global[..3],
+            left[0],
+            right[0]
+        );
+        assert_eq!([global[0].1, global[1].1, global[2].1], [70, 71, SHADOW]);
+        assert_eq!(left[0].1, SHADOW);
+        assert_eq!(right[0].1, SHADOW);
+        let rows = super::scan(&img, "synthetic", &fonts, &[]).unwrap();
+        println!("independent same-paper fields {:?}", boxes(&rows));
+        assert_shadow_fields(
+            &img,
+            &rows,
+            &[
+                ("通常", [35, Y as i32, 47, Y as i32 + 12]),
+                ("行動", [159, Y as i32, 171, Y as i32 + 12]),
+            ],
+        );
+    }
+    #[test]
+    fn separated_same_paper_one_contaminated_field_rejected() {
+        let (img, fonts) = separated(true);
+        let rows = super::scan(&img, "synthetic", &fonts, &[]).unwrap();
+        println!("one-point contaminated {:?}", boxes(&rows));
+        assert_shadow_fields(
+            &img,
+            &rows,
+            &[("行動", [159, Y as i32, 171, Y as i32 + 12])],
+        );
+    }
+    #[test]
+    fn uninterrupted_paper_full_word_not_split() {
+        let (fonts, gs) = bank();
+        let mut px = vec![0u8; W * H];
+        panel(&mut px, 12, 212);
+        // No physical divider; a single continuous four-character word.
+        paint(&mut px, 89, &gs, true);
+        let img = make_rgb(&px);
+        let rows = super::scan(&img, "synthetic", &fonts, &[]).unwrap();
+        println!("one uninterrupted field {:?}", boxes(&rows));
+        assert_shadow_fields(
+            &img,
+            &rows,
+            &[("通常行動", [89, Y as i32, 113, Y as i32 + 12])],
+        );
+    }
+
+    fn hyphens(text: &str, unknown_suffix: bool) -> (Raster, Fonts) {
+        let gs = glyphs();
+        let hyphen = vec![0b0001000000, 0b0001000000, 0b0001000000, 0];
+        let mut lookup = HashMap::new();
+        for (c, m) in [
+            ('モ', gs[0].clone()),
+            ('通', gs[0].clone()),
+            ('常', gs[1].clone()),
+            ('行', gs[2].clone()),
+            ('動', gs[3].clone()),
+            ('-', hyphen),
+            ('3', gs[1].clone()),
+            ('9', gs[2].clone()),
+            ('b', gs[3].clone()),
+        ] {
+            lookup.insert(c, m);
+        }
+        let mut fonts = Fonts::new();
+        for c in text.chars().collect::<std::collections::BTreeSet<_>>() {
+            insert(&mut fonts, SIZE, c, lookup[&c].clone());
+        }
+        let mut px = vec![0u8; W * H];
+        panel(&mut px, 12, 212);
+        let ms: Vec<_> = text.chars().map(|c| lookup[&c].clone()).collect();
+        let len: usize = ms.iter().map(|m| m.len()).sum();
+        paint(&mut px, 76, &ms, false);
+        if unknown_suffix {
+            let x = 76 + len + 4;
+            for j in 2..SIZE - 1 {
+                px[(Y + j) * W + x] = 40 + j as u8;
+            }
+            px[(Y + 4) * W + x + 1] = 44;
+        }
+        (make_rgb(&px), fonts)
+    }
+    #[test]
+    fn sparse_hyphen_inside_complete_japanese_alnum_run() {
+        let (img, fonts) = hyphens("通常-行動", false);
+        let rows = super::scan(&img, "synthetic", &fonts, &[]).unwrap();
+        println!("sparse hyphen connector {:?}", boxes(&rows));
+        assert_eq!(
+            boxes(&rows),
+            vec![("通常-行動".into(), [76, Y as i32, 104, Y as i32 + 12])]
+        );
+        let g = glyphs();
+        let cols: Vec<_> = g[0]
+            .iter()
+            .chain(&g[1])
+            .chain([0b0001000000, 0b0001000000, 0b0001000000, 0].iter())
+            .chain(&g[2])
+            .chain(&g[3])
+            .copied()
+            .collect();
+        assert_source_reconstruction(&img, &rows[0], &cols);
+    }
+    #[test]
+    fn sparse_hyphen_no_semantic_seed_or_unknown_suffix() {
+        for (text, adjacent) in [
+            ("-", false),
+            ("モ-", false),
+            ("モ-39b", false),
+            ("通常-行動", true),
+        ] {
+            let (img, fonts) = hyphens(text, adjacent);
+            let rows = super::scan(&img, "synthetic", &fonts, &[]).unwrap();
+            println!(
+                "sparse negative {text} unknown={adjacent} {:?}",
+                boxes(&rows)
+            );
+            assert!(rows.is_empty());
+        }
     }
 }

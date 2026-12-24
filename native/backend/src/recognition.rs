@@ -34,6 +34,9 @@ fn insert(table: &mut Fonts, height: usize, ch: char, cols: Vec<u16>) {
             | '.'
             | '!'
             | '?'
+            | '-'
+            | '－'
+            | '−'
     );
     if cols.len() < 3
         || ink == 0
