@@ -191,7 +191,7 @@ jobs:
           rev = git('rev-parse', 'HEAD').decode().strip()
           assert rev == os.environ['GITHUB_SHA'], (rev, os.environ['GITHUB_SHA'])
           tree = git('rev-parse', 'HEAD^{tree}').decode().strip()
-          wanted = ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','native/desktop','native/backend','native/project_index','.cargo/config','.cargo/config.toml','rust-toolchain','rust-toolchain.toml']
+          wanted = ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','scripts/native_build_environment.py','native/desktop','native/backend','native/project_index','.cargo/config','.cargo/config.toml','rust-toolchain','rust-toolchain.toml']
           expected = {}
           for record in git('ls-tree','-r','-z',rev,'--',*wanted).split(b'\0'):
               if not record:
@@ -204,7 +204,7 @@ jobs:
               assert not p.is_absolute() and '..' not in p.parts and '\\' not in name and ':' not in name, name
               assert p.suffix.lower() not in {'.exe','.dll','.mp3','.ogg','.wav','.flac','.mid','.midi','.aac','.m4a','.opus','.wma','.mp4','.avi','.mkv','.webm'}, name
               expected[name] = sha
-          for required in ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','native/desktop/Cargo.toml','native/desktop/Cargo.lock','native/desktop/build.rs','native/backend/Cargo.toml','native/backend/defaults.json','native/project_index/Cargo.toml']:
+          for required in ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','scripts/native_build_environment.py','native/desktop/Cargo.toml','native/desktop/Cargo.lock','native/desktop/build.rs','native/backend/Cargo.toml','native/backend/defaults.json','native/project_index/Cargo.toml']:
               assert required in expected, required
           paths = [p for p in wanted if any(n == p or n.startswith(p+'/') for n in expected)]
           assert not archive.exists() and not stage.exists()
