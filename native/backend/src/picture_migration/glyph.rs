@@ -730,10 +730,10 @@ impl GlyphCatalog {
                     append_unique(&mut fallback, (h, mask), adjusted);
                 }
             }
-            if (is_japanese(ch) || ('Ａ'..='Ｚ').contains(&ch))
+            if (is_japanese(ch) || ('Ａ'..='Ｚ').contains(&ch) || ch == 'ー')
                 && matches!(face, 2 | 4)
                 && cell.len() == h
-                && cols.len() >= 5
+                && cols.iter().filter(|v| **v != 0).count() >= 5
             {
                 let layer = imprint(cell, h);
                 let mut crop = layer.clone();

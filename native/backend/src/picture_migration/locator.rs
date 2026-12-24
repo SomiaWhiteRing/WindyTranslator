@@ -5,7 +5,7 @@
 //! and all alternatives reach joining; no OCR/word/filename hints are used.
 
 use super::glyph::GlyphCatalog;
-use super::types::{GlyphHit, GlyphShape, PlaneKind, ScanImage};
+use super::types::{FrameTransform, GlyphHit, GlyphShape, PlaneKind, Rect, Rgba, ScanImage};
 use anyhow::{ensure, Context, Result};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
@@ -201,7 +201,13 @@ fn selection(
     }
 }
 
-fn planes(pixels: &[u8], width: usize, height: usize, palette: &[[u8; 4]]) -> Vec<Plane> {
+fn planes(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    palette: &[[u8; 4]],
+    visible_only: bool,
+) -> Vec<Plane> {
     let mut counts = vec![0usize; palette.len()];
     for &p in pixels {
         counts[p as usize] += 1;
@@ -221,7 +227,12 @@ fn planes(pixels: &[u8], width: usize, height: usize, palette: &[[u8; 4]]) -> Ve
         .collect();
     let mut out = Vec::new();
     let mut seen = HashMap::new();
-    let mut add = |s: Vec<bool>, kind: PlaneKind| {
+    let mut add = |mut s: Vec<bool>, kind: PlaneKind| {
+        if visible_only {
+            for (selected, color) in s.iter_mut().zip(palette) {
+                *selected &= color[3] != 0;
+            }
+        }
         selection(&used, &counts, pixels.len(), s, kind, &mut out, &mut seen)
     };
 
@@ -458,7 +469,11 @@ fn add_hit(
     }
 }
 
-pub(crate) fn locate(image: &ScanImage, catalog: &GlyphCatalog) -> Result<Vec<GlyphHit>> {
+fn locate_indexed(
+    image: &ScanImage,
+    catalog: &GlyphCatalog,
+    visible_only: bool,
+) -> Result<Vec<GlyphHit>> {
     let (width, height) = (image.width, image.height);
     if width < 4 || height < 6 {
         return Ok(vec![]);
@@ -489,7 +504,7 @@ pub(crate) fn locate(image: &ScanImage, catalog: &GlyphCatalog) -> Result<Vec<Gl
         if bh < 6 {
             continue;
         }
-        for plane in planes(band, width, bh, &image.palette) {
+        for plane in planes(band, width, bh, &image.palette, visible_only) {
             let packed = packed_eight(band, width, bh, &plane.selected)?;
             let mut raised = BTreeSet::new();
             for (y, size) in baselines(index, &packed, width, bh) {
@@ -551,6 +566,10 @@ pub(crate) fn locate(image: &ScanImage, catalog: &GlyphCatalog) -> Result<Vec<Gl
             }
         }
     }
+    Ok(finish(hits))
+}
+
+fn finish(hits: HashMap<HitKey, GlyphHit>) -> Vec<GlyphHit> {
     let mut result: Vec<GlyphHit> = hits.into_values().collect();
     for hit in &mut result {
         hit.planes.sort_unstable();
@@ -575,13 +594,221 @@ pub(crate) fn locate(image: &ScanImage, catalog: &GlyphCatalog) -> Result<Vec<Gl
                 &b.shape.columns,
             ))
     });
-    Ok(result)
+    result
+}
+
+/// Exact RGBA local palette for a search region. This is not the source file's
+/// palette. It is never persisted or used to authorize rendering/writes.
+fn local_palette(image: &ScanImage, r: Rect) -> Option<Vec<Rgba>> {
+    let mut counts: HashMap<Rgba, usize> = HashMap::new();
+    for y in r.top..r.bottom {
+        for &p in &image.rgba[y * image.width + r.left..y * image.width + r.right] {
+            *counts.entry(p).or_default() += 1;
+        }
+    }
+    // A wholly transparent rectangle or pure one-off sample noise has no
+    // recurring visible plane from which the old glyph proof can start. A
+    // regional search must have some independent repeated pixel evidence;
+    // use the same minimum eight pixels as legacy plane discovery.
+    if !counts.keys().any(|p| p[3] != 0) || r.area().unwrap_or(0).saturating_sub(counts.len()) < 8 {
+        return Some(vec![]);
+    }
+    if counts.len() > 256 {
+        return None;
+    }
+    let mut palette: Vec<Rgba> = counts.into_keys().collect();
+    palette.sort_unstable();
+    Some(palette)
+}
+
+fn region_image(image: &ScanImage, r: Rect, palette: Vec<Rgba>) -> Result<ScanImage> {
+    let lookup: HashMap<Rgba, u8> = palette
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| (p, i as u8))
+        .collect();
+    let mut rgba = Vec::with_capacity(r.area().context("local region overflow")?);
+    let mut indices = Vec::with_capacity(rgba.capacity());
+    for y in r.top..r.bottom {
+        for &p in &image.rgba[y * image.width + r.left..y * image.width + r.right] {
+            rgba.push(p);
+            indices.push(*lookup.get(&p).context("local color identity changed")?);
+        }
+    }
+    let scale = image.transform.scale;
+    let ox = r
+        .left
+        .checked_mul(scale)
+        .and_then(|v| image.transform.origin_x.checked_add(v))
+        .context("local frame transform x overflow")?;
+    let oy = r
+        .top
+        .checked_mul(scale)
+        .and_then(|v| image.transform.origin_y.checked_add(v))
+        .context("local frame transform y overflow")?;
+    ScanImage::new(
+        r.width(),
+        r.height(),
+        rgba,
+        Some(indices),
+        palette,
+        false,
+        FrameTransform {
+            origin_x: ox,
+            origin_y: oy,
+            scale,
+        },
+    )
+}
+
+fn split_region(r: Rect, cell_width: usize, cell_height: usize) -> Option<(Rect, Rect)> {
+    // Split the more elongated dimension. Every span up to one complete
+    // supported glyph is contained in at least one child (halo=span−1).
+    // No split may create an identical parent; recursion always terminates.
+    let (w, h) = (r.width(), r.height());
+    let can_x = w > cell_width;
+    let can_y = h > cell_height;
+    if !can_x && !can_y {
+        return None;
+    }
+    if can_x && (!can_y || w.saturating_mul(cell_height) >= h.saturating_mul(cell_width)) {
+        let overlap = (cell_width - 1).min(w - 2);
+        let mid = r.left + w / 2;
+        let a = Rect::new(r.left, r.top, mid + overlap - overlap / 2, r.bottom);
+        let b = Rect::new(mid - overlap / 2, r.top, r.right, r.bottom);
+        if a.width() >= w || b.width() >= w {
+            None
+        } else {
+            Some((a, b))
+        }
+    } else {
+        let overlap = (cell_height - 1).min(h - 2);
+        let mid = r.top + h / 2;
+        let a = Rect::new(r.left, r.top, r.right, mid + overlap - overlap / 2);
+        let b = Rect::new(r.left, mid - overlap / 2, r.right, r.bottom);
+        if a.height() >= h || b.height() >= h {
+            None
+        } else {
+            Some((a, b))
+        }
+    }
+}
+
+fn locate_truecolor(image: &ScanImage, catalog: &GlyphCatalog) -> Result<Vec<GlyphHit>> {
+    let width = image.width;
+    let height = image.height;
+    ensure!(
+        width.checked_mul(height) == Some(image.rgba.len()),
+        "invalid truecolor frame dimensions"
+    );
+    let max_width = catalog
+        .shapes
+        .values()
+        .flatten()
+        .map(|s| s.width())
+        .max()
+        .unwrap_or(0);
+    let max_height = catalog
+        .shapes
+        .keys()
+        .copied()
+        .max()
+        .map(usize::from)
+        .unwrap_or(0);
+    if max_width == 0 || max_height == 0 {
+        return Ok(vec![]);
+    }
+    let max_width = max_width.max(4);
+    let max_height = max_height.max(6);
+    // Bound working histograms even on large panoramas. Each stripe retains
+    // a full-glyph halo; narrower high-colour regions are bisected only when
+    // necessary and never use approximate colour clustering or quantization.
+    let step = (512 * 1024 / width).max(max_height * 2);
+    let mut regions = Vec::new();
+    for y in (0..height).step_by(step) {
+        let bottom = y
+            .saturating_add(step)
+            .saturating_add(max_height - 1)
+            .min(height);
+        regions.push(Rect::new(0, y, width, bottom));
+    }
+    let mut seen = BTreeSet::new();
+    let mut hits = HashMap::new();
+    while let Some(r) = regions.pop() {
+        if r.width() < 4 || r.height() < 6 || !seen.insert(r) {
+            continue;
+        }
+        let Some(palette) = local_palette(image, r) else {
+            if let Some((a, b)) = split_region(r, max_width, max_height) {
+                regions.push(a);
+                regions.push(b);
+            }
+            continue;
+        };
+        if palette.len() < 2 {
+            continue;
+        }
+        let tile = region_image(image, r, palette)?;
+        for h in locate_indexed(&tile, catalog, true)? {
+            // Padding outside the actual frame is valid blank slot evidence.
+            // Padding invented by an INTERNAL tile edge is not source evidence.
+            let bottom = i64::from(h.top) + i64::from(h.shape.height);
+            if h.top < 0 && r.top != 0 || bottom > r.height() as i64 && r.bottom != height {
+                continue;
+            }
+            if h.shape.width() < 3
+                && (h.left == 0 && r.left != 0 || h.right == r.width() && r.right != width)
+            {
+                continue;
+            }
+            let top = h.top + r.top as i32;
+            let baseline = h.baseline + r.top as i32;
+            let left = h.left + r.left;
+            let right = h.right + r.left;
+            // A local colour number is diagnostic only, not a native source
+            // index. Keep its exact-colour-plane origin, not the temporary byte.
+            let planes = h
+                .planes
+                .into_iter()
+                .map(|p| match p {
+                    PlaneKind::Index(_) => PlaneKind::Edge,
+                    _ => p,
+                })
+                .collect::<Vec<_>>();
+            add_hit(
+                &mut hits,
+                &h.shape,
+                top,
+                baseline,
+                h.line_size,
+                left,
+                right,
+                &planes,
+                height,
+            );
+        }
+    }
+    Ok(finish(hits))
+}
+
+pub(crate) fn locate(image: &ScanImage, catalog: &GlyphCatalog) -> Result<Vec<GlyphHit>> {
+    ensure!(
+        image.width <= i32::MAX as usize && image.height <= i32::MAX as usize,
+        "frame too large"
+    );
+    if image.width < 4 || image.height < 6 {
+        return Ok(vec![]);
+    }
+    if image.indices.is_some() {
+        locate_indexed(image, catalog, false)
+    } else {
+        locate_truecolor(image, catalog)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::glyph::GlyphCell;
-    use super::super::types::FrameTransform;
     use super::*;
 
     fn glyph(ch: char, cols: &[u16]) -> GlyphCell {
@@ -859,5 +1086,154 @@ mod tests {
             }
         }
         assert!(errors.is_empty(), "{}", errors.join("; "));
+    }
+    #[test]
+    fn local_truecolor_exact_rgba_recovers_source_glyph_without_palette_quantization() {
+        let bits = [0, 31, 18, 60, 18, 0, 0, 0];
+        let cat = GlyphCatalog::from_cells(vec![glyph('あ', &bits)], vec![]);
+        let (w, h) = (94usize, 38usize);
+        // Globally high-cardinality RGBA (all unique), but an independently
+        // flat, small opaque window with an exact source bitmap and a cast.
+        let mut raw: Vec<Rgba> = (0..w * h)
+            .map(|i| {
+                [
+                    (i & 255) as u8,
+                    ((i >> 8) & 255) as u8,
+                    101,
+                    if i % 4 == 0 { 123 } else { 255 },
+                ]
+            })
+            .collect();
+        for y in 7..29 {
+            for x in 13..80 {
+                raw[y * w + x] = [220, 212, 214, 255];
+            }
+        }
+        for (x, &c) in bits.iter().enumerate() {
+            for y in 0..8 {
+                if c >> y & 1 != 0 {
+                    raw[(15 + y + 1) * w + 37 + x + 1] = [80, 80, 89, 255];
+                }
+            }
+        }
+        for (x, &c) in bits.iter().enumerate() {
+            for y in 0..8 {
+                if c >> y & 1 != 0 {
+                    raw[(15 + y) * w + 37 + x] = [17, 14, 22, 255];
+                }
+            }
+        }
+        assert!(raw.iter().collect::<BTreeSet<_>>().len() > 256);
+        let before = raw.clone();
+        let im = ScanImage::new(
+            w,
+            h,
+            raw,
+            None,
+            vec![],
+            false,
+            FrameTransform {
+                origin_x: 17,
+                origin_y: 22,
+                scale: 2,
+            },
+        )
+        .unwrap();
+        let found = locate(&im, &cat).unwrap();
+        let hit = found
+            .iter()
+            .find(|g| g.top == 15 && g.left == 38 && g.shape.columns == bits[1..5])
+            .expect("known exact source glyph");
+        assert_eq!(
+            im.transform.original_rect(hit.rect()).unwrap().left,
+            17 + 38 * 2
+        );
+        assert!(hit.planes.iter().all(|k| !matches!(k, PlaneKind::Index(_))));
+        assert!(im.indices.is_none());
+        assert_eq!(im.rgba, before);
+    }
+
+    #[test]
+    fn arbitrary_unique_rgba_and_hidden_ink_do_not_seed_a_local_glyph() {
+        let bits = [0, 31, 18, 60, 18, 0, 0, 0];
+        let cat = GlyphCatalog::from_cells(vec![glyph('あ', &bits)], vec![]);
+        let (w, h) = (64usize, 32usize);
+        let mut unique: Vec<Rgba> = (0..w * h)
+            .map(|i| [(i & 255) as u8, ((i >> 8) & 255) as u8, 101, 255])
+            .collect();
+        let transform = FrameTransform {
+            origin_x: 0,
+            origin_y: 0,
+            scale: 1,
+        };
+        // A hidden, visually absent exact source-like shape may have RGB
+        // values in the file. It cannot supply opaque ink evidence.
+        for (x, &c) in bits.iter().enumerate() {
+            for y in 0..8 {
+                if c >> y & 1 != 0 {
+                    unique[(12 + y) * w + 25 + x] = [0, 0, 0, 0];
+                }
+            }
+        }
+        let hidden = ScanImage::new(w, h, unique, None, vec![], false, transform).unwrap();
+        let hs = locate(&hidden, &cat).unwrap();
+        assert!(!hs
+            .iter()
+            .any(|g| g.top == 12 && g.left == 26 && g.shape.columns == bits[1..5]));
+        let pure: Vec<Rgba> = (0..w * h)
+            .map(|i| [(i & 255) as u8, ((i >> 8) & 255) as u8, 101, 255])
+            .collect();
+        let im = ScanImage::new(w, h, pure, None, vec![], false, transform).unwrap();
+        assert!(locate(&im, &cat).unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires an independent high-colour fixture; no original game data"]
+    fn independent_truecolor_locator_fixture() {
+        let path = std::env::var_os("WINDY_PICTURE_TRUECOLOR_FIXTURE").expect("fixture PNG");
+        let expected =
+            std::env::var("WINDY_PICTURE_TRUECOLOR_TEXT").expect("independent exact control text");
+        let x = std::env::var("WINDY_PICTURE_TRUECOLOR_CELL_X")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let y = std::env::var("WINDY_PICTURE_TRUECOLOR_CELL_Y")
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        let im = image::open(path).unwrap().into_rgba8();
+        let (w, h) = (im.width() as usize, im.height() as usize);
+        let raw = im.pixels().map(|p| p.0).collect::<Vec<_>>();
+        assert!(raw.iter().collect::<BTreeSet<_>>().len() > 256);
+        let image = ScanImage::new(
+            w,
+            h,
+            raw,
+            None,
+            vec![],
+            false,
+            FrameTransform {
+                origin_x: 0,
+                origin_y: 0,
+                scale: 1,
+            },
+        )
+        .unwrap();
+        let modules = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules");
+        let catalog = GlyphCatalog::build(&modules).unwrap();
+        let found = locate(&image, &catalog).unwrap();
+        for (n, c) in expected.chars().enumerate() {
+            let origin = x + n * 8;
+            assert!(
+                found.iter().any(|h| h.top == y
+                    && h.line_size == 8
+                    && h.shape.variants.iter().any(|v| v.ch == c
+                        && v.face == 0
+                        && h.left as i32 - i32::from(v.bearing) == origin as i32)),
+                "no complete matching physical glyph at x {origin}, codepoint U+{:04X}",
+                c as u32
+            );
+        }
+        println!("exact local RGBA independent fixture found {} raw candidates and all {} controlled physical cells",found.len(),expected.chars().count());
     }
 }
