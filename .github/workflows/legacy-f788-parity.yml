@@ -26,6 +26,7 @@ jobs:
     timeout-minutes: 35
     env:
       PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
       PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
@@ -45,6 +46,8 @@ jobs:
           persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
+            /.gitattributes
+            /.gitignore
             /core/
             /modules/PictureFonts/
       - uses: actions/setup-python@v5
