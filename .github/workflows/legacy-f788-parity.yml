@@ -206,9 +206,15 @@ jobs:
               expected[name] = sha
           for required in ['RELEASE.md','assets/icon.ico','scripts/compile_desktop.py','scripts/native_build_environment.py','native/desktop/Cargo.toml','native/desktop/Cargo.lock','native/desktop/build.rs','native/backend/Cargo.toml','native/backend/defaults.json','native/project_index/Cargo.toml']:
               assert required in expected, required
-          paths = [p for p in wanted if any(n == p or n.startswith(p+'/') for n in expected)]
           assert not archive.exists() and not stage.exists()
-          subprocess.run(['git','-C',str(root),'archive','--format=zip','--output='+str(archive),rev,'--',*paths],check=True)
+          # git archive can apply the Windows checkout text filter. Read each
+          # already allowlisted immutable raw blob, not the working tree or
+          # filtered archive representation; verify again when extracting.
+          with zipfile.ZipFile(archive, 'x', compression=zipfile.ZIP_DEFLATED) as z:
+              for name, oid in sorted(expected.items()):
+                  b = git('cat-file', 'blob', oid)
+                  assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest() == oid, name
+                  z.writestr(name, b)
           stage.mkdir()
           with zipfile.ZipFile(archive) as z:
               files = [entry for entry in z.infolist() if not entry.is_dir()]
