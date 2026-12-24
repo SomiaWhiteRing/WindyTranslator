@@ -86,7 +86,16 @@ def main():
    painter._place();steps.append(snap('place'))
    desired,shadow_end=painter._wrap();steps.append(snap('wrap'));steps[-1]['desired']=desired;steps[-1]['shadow_end']=shadow_end
    if not painter.same_letters and not surface.can_fit and (len(painter.rows)>painter.line_count or(painter.line_count==1 and desired>painter.w)):
-    old_size=(painter.w,painter.h);painter._fit_lines(bg,desired);steps.append(snap('fit_lines'))
+    old_size=(painter.w,painter.h)
+    old_wrap=old._RegionPainter._wrap
+    def observed_wrap(instance):
+     result=old_wrap(instance)
+     step=snap('nested_wrap');step['desired'],step['shadow_end']=result;steps.append(step)
+     return result
+    old._RegionPainter._wrap=observed_wrap
+    try:painter._fit_lines(bg,desired)
+    finally:old._RegionPainter._wrap=old_wrap
+    steps.append(snap('fit_lines'))
     if (painter.w,painter.h)!=old_size:painter._expanded_bounds();steps.append(snap('expanded'))
    painter._align(desired,shadow_end);steps.append(snap('align'))
    painter._fit_strokes(bg);steps.append(snap('fit_strokes'))

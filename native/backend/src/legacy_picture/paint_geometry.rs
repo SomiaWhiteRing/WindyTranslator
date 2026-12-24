@@ -604,7 +604,15 @@ impl Geometry {
                                     .collect()
                             })
                             .collect::<Result<Vec<_>>>()?;
-                        self.wrap(surface, r, same, lines, glyphs, over)?;
+                        let _extent = self.wrap(surface, r, same, lines, glyphs, over)?;
+                        #[cfg(test)]
+                        original_oracle::observe(
+                            "nested_wrap",
+                            self,
+                            surface,
+                            lines,
+                            Some(_extent),
+                        );
                         if self.rows.len() <= count {
                             if count > self.line_count {
                                 self.h += (count - self.line_count) as i32 * self.pitch;
@@ -1002,8 +1010,9 @@ mod original_oracle {
                 transparency: trans.clone(),
                 source_mode: Mode::P,
             };
-            let mut siblings = vec![r];
-            siblings.extend(array(&i["siblings"]).unwrap());
+            let mut siblings: Vec<_> = array(&i["siblings"]).unwrap().iter().collect();
+            let ordinal = i["region_ordinal"].as_u64().unwrap_or(0) as usize;
+            siblings.insert(ordinal, r);
             let coverage: Option<Matrix<u8>> = opt_mat(&i["coverage"]);
             let mut surface =
                 IndexedCanvas::new(&indexed, &bitmap, &siblings, false, coverage.clone()).unwrap();
@@ -1011,6 +1020,9 @@ mod original_oracle {
             // assertion: independent canvas tests exercise production can_fit.
             surface.can_fit = i["can_fit"].as_bool().unwrap();
             surface.painted = coverage;
+            if let Some(canvas) = i.get("initial_canvas") {
+                surface.canvas = mat(canvas);
+            }
             let original: StyledLines =
                 serde_json::from_value(i["original_lines"].clone()).unwrap();
             let mut target: StyledLines =
@@ -1067,7 +1079,7 @@ mod original_oracle {
                     "desired",
                     "shadow_end",
                 ] {
-                    if old_step[k] != new_step[k] {
+                    if old_step.get(k).is_some() && old_step[k] != new_step[k] {
                         diff.push(json!({"stage":old_step["stage"],"field":k}));
                     }
                 }
@@ -1119,10 +1131,10 @@ mod original_oracle {
                     json!({"field":"target_lines","old":final_["target_lines"],"new":target}),
                 );
             }
-            if mv(&surface.canvas) != final_["canvas"] {
+            if final_.get("canvas").is_some() && mv(&surface.canvas) != final_["canvas"] {
                 diff.push(json!({"field":"canvas","old_size":[final_["canvas"][0].as_array().unwrap().len(),final_["canvas"].as_array().unwrap().len()],"new_size":[surface.canvas.width,surface.canvas.height]}));
             }
-            if json!(surface.expanded) != final_["expanded"] {
+            if final_.get("expanded").is_some() && json!(surface.expanded) != final_["expanded"] {
                 diff.push(
                     json!({"field":"expanded","old":final_["expanded"],"new":surface.expanded}),
                 );
