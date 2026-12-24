@@ -4,7 +4,7 @@
 //! pixel domain before encoding any plan.
 use super::{
     bitmap, decode,
-    indexed_canvas::{IndexedCanvas, IndexedPlan},
+    indexed_canvas::{ArtPoint, IndexedCanvas, IndexedPlan},
     layout::{self, StyledLines},
     paint_error::{PaintError, PaletteCapacityError},
     paint_geometry::Geometry,
@@ -48,7 +48,28 @@ pub(crate) enum RenderPlan {
     Direct {
         pixels: Matrix<Rgba>,
         expanded: IndexMap<String, Bounds>,
+        art_checks: Vec<ArtPoint<Rgba>>,
     },
+}
+impl RenderPlan {
+    /// Separate source-art integrity gate, never a change to the old plan.
+    /// Compare all measured nonpaper sprite points at the original painter's
+    /// destination coordinates, including raw native palette identities.
+    pub(crate) fn verify_original_art(&self) -> Result<()> {
+        fn check<T: PartialEq>(pixels: &Matrix<T>, points: &[ArtPoint<T>]) -> Result<()> {
+            for p in points {
+                ensure!(p.x>=0&&p.y>=0&&(p.x as usize)<pixels.width&&(p.y as usize)<pixels.height&&pixels[(p.y as usize,p.x as usize)]==p.value,"Original inline artwork pattern was not preserved by the legacy numeric painter");
+            }
+            Ok(())
+        }
+        match self {
+            Self::Unchanged => Ok(()),
+            Self::Indexed(p) => check(&p.pixels, &p.art_checks),
+            Self::Direct {
+                pixels, art_checks, ..
+            } => check(pixels, art_checks),
+        }
+    }
 }
 struct PreparedText {
     original: StyledLines,
@@ -441,36 +462,62 @@ fn render_asset_inner(
     } else {
         Ok(RenderPlan::Direct {
             pixels: indexed_rgba(&plan, &indexed.transparency, original.mode),
+            art_checks: direct_art_checks(&plan, &indexed.transparency, original.mode),
             expanded: plan.expanded,
         })
     }
 }
 // PIL's old indexed->RGB/RGBA/L preview. It is a plan only; independent
 // native encoding re-applies real format restrictions from original source.
-fn indexed_rgba(plan: &IndexedPlan, transparency: &Transparency, mode: Mode) -> Matrix<Rgba> {
-    let mut p = Matrix::filled(plan.pixels.width, plan.pixels.height, [0; 4]);
-    for (y, x) in plan.pixels.coords() {
-        let ix = plan.pixels[(y, x)] as usize;
-        let c = plan.colors[ix];
-        let a = match transparency {
-            Transparency::Index(v) if *v as usize == ix => 0,
-            Transparency::Bytes(v) => v.get(ix).copied().unwrap_or(255),
-            _ => 255,
-        };
-        p[(y, x)] = match mode {
-            Mode::Rgb => [c[0], c[1], c[2], 255],
-            Mode::L => {
-                let l = ((u32::from(c[0]) * 19595
-                    + u32::from(c[1]) * 38470
-                    + u32::from(c[2]) * 7471
-                    + 32768)
-                    >> 16) as u8;
-                [l, l, l, 255]
-            }
-            _ => [c[0], c[1], c[2], a],
-        };
+fn indexed_color(colors: &[Rgb], ix: usize, transparency: &Transparency, mode: Mode) -> Rgba {
+    let c = colors[ix];
+    let a = match transparency {
+        Transparency::Index(v) if *v as usize == ix => 0,
+        Transparency::Bytes(v) => v.get(ix).copied().unwrap_or(255),
+        _ => 255,
+    };
+    match mode {
+        Mode::Rgb => [c[0], c[1], c[2], 255],
+        Mode::L => {
+            let l = ((u32::from(c[0]) * 19595
+                + u32::from(c[1]) * 38470
+                + u32::from(c[2]) * 7471
+                + 32768)
+                >> 16) as u8;
+            [l, l, l, 255]
+        }
+        _ => [c[0], c[1], c[2], a],
     }
-    p
+}
+fn indexed_rgba(plan: &IndexedPlan, transparency: &Transparency, mode: Mode) -> Matrix<Rgba> {
+    Matrix {
+        width: plan.pixels.width,
+        height: plan.pixels.height,
+        data: plan
+            .pixels
+            .data
+            .iter()
+            .map(|&v| indexed_color(&plan.colors, v as usize, transparency, mode))
+            .collect(),
+    }
+}
+fn direct_art_checks(
+    plan: &IndexedPlan,
+    transparency: &Transparency,
+    mode: Mode,
+) -> Vec<ArtPoint<Rgba>> {
+    plan.art_checks
+        .iter()
+        .map(|p| ArtPoint {
+            x: p.x,
+            y: p.y,
+            value: indexed_color(&plan.colors, p.value as usize, transparency, mode),
+            owner: p.owner.clone(),
+            number: p.number,
+            source_x: p.source_x,
+            source_y: p.source_y,
+        })
+        .collect()
 }
 
 // Original render.py:_render_local_palettes. The source crop and region
@@ -499,6 +546,7 @@ fn render_local_palettes(
     let original_size = (original.rgba.width, original.rgba.height);
     let mut composed = original.rgba.clone();
     let mut expanded = IndexMap::new();
+    let mut art_checks = vec![];
     let mut coverage = (!sheet).then(|| Matrix::filled(original_size.0, original_size.1, 0u8));
     let raster = (!placements.is_empty() && !sheet).then(|| Matrix {
         width: original_size.0,
@@ -676,15 +724,31 @@ fn render_local_palettes(
             }
             r => r?,
         };
-        let (patch, local_expanded) = match plan {
-            RenderPlan::Unchanged => (source.rgba.clone(), IndexMap::new()),
-            RenderPlan::Direct { pixels, expanded } => (pixels, expanded),
+        let (patch, local_expanded, local_art) = match plan {
+            RenderPlan::Unchanged => (source.rgba.clone(), IndexMap::new(), vec![]),
+            RenderPlan::Direct {
+                pixels,
+                expanded,
+                art_checks,
+            } => (pixels, expanded, art_checks),
             RenderPlan::Indexed(p) => (
                 indexed_rgba(&p, &source.transparency, source.mode),
-                p.expanded,
+                p.expanded.clone(),
+                direct_art_checks(&p, &source.transparency, source.mode),
             ),
         };
         let b = phys(box0)?;
+        for p in local_art {
+            art_checks.push(ArtPoint {
+                x: p.x + b[0] as i32,
+                y: p.y + b[1] as i32,
+                value: p.value,
+                owner: p.owner,
+                number: p.number,
+                source_x: p.source_x,
+                source_y: p.source_y,
+            });
+        }
         ensure!(
             patch.width == b[2] - b[0] && patch.height == b[3] - b[1],
             "Original local source/patch shape differs"
@@ -739,6 +803,7 @@ fn render_local_palettes(
     Ok(RenderPlan::Direct {
         pixels: composed,
         expanded,
+        art_checks,
     })
 }
 
@@ -970,7 +1035,9 @@ mod oracle_tests {
                                 None
                             }
                         }
-                        RenderPlan::Direct { pixels, expanded } => {
+                        RenderPlan::Direct {
+                            pixels, expanded, ..
+                        } => {
                             if pixels != exp.rgba {
                                 Some(format!(
                                     "RGBA differs {}",

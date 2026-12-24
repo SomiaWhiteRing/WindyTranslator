@@ -5,7 +5,7 @@ use super::paint_error::{PaintError, PaletteCapacityError};
 use super::{
     background::rims,
     bitmap::cast_shadow,
-    indexed_canvas::IndexedCanvas,
+    indexed_canvas::{ArtPoint, IndexedCanvas},
     layout::{self, StyledLines},
     render_helpers::{glyph_bounds, glyph_key, AlignedRow},
     style::glyph_pixels,
@@ -125,6 +125,21 @@ struct Painter<'a> {
     check_overlap: bool,
     first_contact: Option<(usize, usize, char, i32, i32)>,
     source: Option<SourceInk>,
+}
+// NumPy permits a negative row/column index in the original sprite path.
+// Preserve that old numeric result without a Rust usize wrap/panic. A
+// separate source proof must still reject any unpreserved art pattern.
+fn numpy_index(i: i32, len: usize) -> Result<usize> {
+    let v = if i < 0 {
+        len as i64 + i64::from(i)
+    } else {
+        i64::from(i)
+    };
+    ensure!(
+        v >= 0 && v < len as i64,
+        "Original sprite index out of bounds"
+    );
+    Ok(v as usize)
 }
 fn whitespace(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
@@ -492,18 +507,70 @@ impl<'a> Painter<'a> {
         if self.touched.is_some() {
             self.mark_strokes(&target, li + 1, letter, ch);
         }
+        // Independent audit of the actual original inline payload. Do not
+        // correct the old numeric painter's signed sprite sample below:
+        // its output is compared unchanged, then unsafe lost art is refused.
+        if let Some(raw) = sprite {
+            let glyph = self
+                .glyphs
+                .get(&glyph_key(self.region, ch))
+                .context("Original inline glyph payload absent")?;
+            ensure!(
+                glyph.width == raw.width && glyph.height == raw.height,
+                "Original inline shape differs"
+            );
+            for (i, &bit) in glyph.bits.iter().enumerate() {
+                if bit != b'1' {
+                    continue;
+                }
+                let raw_y = i / glyph.width;
+                let raw_x = i % glyph.width;
+                let yy = if self.l.same_letters {
+                    raw_y as i32
+                } else {
+                    raw_y as i32
+                        + glyph.dy
+                        + if self.region.get("font_size").is_some() {
+                            0
+                        } else {
+                            2
+                        }
+                };
+                let xx = if self.l.same_letters {
+                    raw_x as i32
+                } else {
+                    raw_x as i32 + glyph.dx
+                };
+                let py = if full_sprite {
+                    yy
+                } else {
+                    baseline + yy - self.l.clip_top
+                };
+                let px = pos + xx;
+                self.surface.art_checks.push(ArtPoint {
+                    x: self.l.x + px,
+                    y: self.l.y + py,
+                    value: raw[(raw_y, raw_x)],
+                    owner: self.region["picture_id"].as_str().unwrap_or("").to_string(),
+                    number: ch as usize - 0xe000 + 1,
+                    source_x: raw_x,
+                    source_y: raw_y,
+                });
+            }
+        }
         if is_sprite || (self.l.same_letters && arg == self.original[li][letter].1) {
             let colors: Vec<_> = pts
                 .iter()
-                .map(|&(yy, xx)| {
+                .map(|&(yy, xx)| -> Result<u8> {
                     if self.l.same_letters {
-                        self.source.as_ref().unwrap().colors
-                            [(li * 16 + yy as usize, source_pos + xx as usize)]
+                        Ok(self.source.as_ref().unwrap().colors
+                            [(li * 16 + yy as usize, source_pos + xx as usize)])
                     } else {
-                        sprite.unwrap()[(yy as usize, xx as usize)]
+                        let m = sprite.unwrap();
+                        Ok(m[(numpy_index(yy, m.height)?, numpy_index(xx, m.width)?)])
                     }
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             for (p, v) in target.into_iter().zip(colors) {
                 self.put(p, v)?;
             }
@@ -721,4 +788,124 @@ pub(crate) fn paint_strokes<'a>(
         painter.paint_row(visual, li, start, stop, pos)?;
     }
     painter.finish()
+}
+
+#[cfg(test)]
+mod numpy_index_tests {
+    use super::*;
+    #[test]
+    fn original_negative_sprite_subscript_is_not_unsigned_overflow() {
+        assert_eq!(numpy_index(-2, 16).unwrap(), 14);
+        assert_eq!(numpy_index(-1, 16).unwrap(), 15);
+        assert_eq!(numpy_index(0, 16).unwrap(), 0);
+        assert!(numpy_index(-17, 16).is_err());
+        assert!(numpy_index(16, 16).is_err());
+    }
+}
+
+#[cfg(test)]
+mod original_inline_art_boundary_tests {
+    use super::*;
+    use crate::legacy_picture::{bitmap, renderer::RenderPlan};
+    #[test]
+    fn actual_old_non12_sprite_sampling_is_preserved_but_refused_by_independent_art_gate() {
+        for font_size in [8usize, 10, 12] {
+            let mut native = Matrix::filled(12, 32, 0u8);
+            let art = [
+                ((0, 0), 11u8),
+                ((1, 1), 21),
+                ((2, 2), 31),
+                ((font_size - 1, 1), 71),
+            ];
+            for &(p, index) in &art {
+                native[p] = index;
+            }
+            let palette = (0..=255u8).map(|v| [v, v, v]).collect::<Vec<_>>();
+            let orig = DecodedBitmap {
+                mode: Mode::P,
+                rgba: Matrix {
+                    width: 12,
+                    height: 32,
+                    data: native.data.iter().map(|&v| [v, v, v, 255]).collect(),
+                },
+                indices: Some(native.clone()),
+                palette,
+                transparency: Transparency::None,
+            };
+            let indexed = bitmap::indexed(&orig).unwrap().unwrap();
+            let mut region = serde_json::json!({"file":"original-art-test.png","x":0,"y":0,"width":12,"height":32,"scale":1,"text":"⟦1⟧\n","inline_art":[[0,3,0]],"advances":[[12],[]],"background":super::super::region::pack_pixels(&[0u8;12*32]),"shadow":null,"source_default_style":"#FFFFFF","atlas":null});
+            if font_size != 12 {
+                region["font_size"] = font_size.into();
+            }
+            let siblings = [&region];
+            let mut surface = IndexedCanvas::new(&indexed, &orig, &siblings, false, None).unwrap();
+            let (glyphs, sprites) = crate::legacy_picture::render_helpers::source_inline_glyphs(
+                &region,
+                &surface.original_cells,
+                &GlyphTable::new(),
+            )
+            .unwrap();
+            // The original _restore_background erased the proven original
+            // slot; target sprite now starts on the second visual row.
+            surface.canvas = Matrix::filled(12, 32, 0);
+            let original = vec![vec![('\u{e000}', "#FFFFFF".into())], vec![]];
+            let target = vec![vec![], vec![('\u{e000}', "#FFFFFF".into())]];
+            let widths = vec![vec![], vec![3]];
+            let rows = [(0, 0, 0, 0), (1, 0, 1, 3)];
+            let l = StrokeLayout {
+                x: 0,
+                y: 0,
+                w: 12,
+                h: 32,
+                clip_top: 0,
+                pitch: 16,
+                line_count: 2,
+                source_line_count: 2,
+                source_width: 12,
+                source_baselines: None,
+                widths: &widths,
+                rows: &rows,
+                same_letters: false,
+                right_aligned: false,
+                visible_width: false,
+                baseline_shift: 0,
+                rim: 0,
+                outline_count: 0,
+                shadow_space: None,
+                shadow_mask: None,
+                allowed_pixels: None,
+                override_placement: false,
+            };
+            paint_strokes(
+                &mut surface,
+                &region,
+                &original,
+                &target,
+                &glyphs,
+                &sprites,
+                &[],
+                &siblings,
+                &l,
+                &mut ColorPlan::default(),
+            )
+            .unwrap();
+            let plan = surface.finish(&siblings).unwrap();
+            let delta = if font_size == 12 { 0 } else { -2 };
+            assert_eq!(plan.art_checks.len(), 4);
+            for &((y, x), expected) in &art {
+                let dest = ((16 + y as i32 + delta) as usize, 3 + x);
+                assert_eq!(
+                    plan.pixels[dest],
+                    if font_size == 12 { expected } else { 0 },
+                    "actual f788 _paint_glyph synthetic native palette result"
+                );
+            }
+            let gate = RenderPlan::Indexed(plan).verify_original_art();
+            assert_eq!(
+                gate.is_ok(),
+                font_size == 12,
+                "unchanged old numeric behavior is not permission to lose the original icon"
+            );
+        }
+    }
 }

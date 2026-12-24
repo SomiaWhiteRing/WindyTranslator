@@ -8,10 +8,22 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArtPoint<T> {
+    pub x: i32,
+    pub y: i32,
+    pub value: T,
+    pub owner: String,
+    pub number: usize,
+    pub source_x: usize,
+    pub source_y: usize,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IndexedPlan {
     pub pixels: Matrix<u8>,
     pub colors: Vec<Rgb>,
     pub expanded: IndexMap<String, Bounds>,
+    /// Audit sidecar: original measured sprite colors at the old plan positions.
+    pub art_checks: Vec<ArtPoint<u8>>,
 }
 #[derive(Debug)]
 pub(crate) struct IndexedCanvas {
@@ -27,6 +39,7 @@ pub(crate) struct IndexedCanvas {
     pub can_fit: bool,
     pub painted: Option<Matrix<u8>>,
     pub expanded: IndexMap<String, Bounds>,
+    pub art_checks: Vec<ArtPoint<u8>>, // logical old renderer positions
     ink_indices: Option<BTreeSet<u8>>,
 }
 impl IndexedCanvas {
@@ -109,6 +122,7 @@ impl IndexedCanvas {
             painted,
             expanded: IndexMap::new(),
             ink_indices: None,
+            art_checks: vec![],
         })
     }
     // render.py:721. Lowest genuinely unused index, preserving Python's
@@ -224,10 +238,29 @@ impl IndexedCanvas {
             }
             out
         };
+        let mut art_checks = vec![];
+        for a in self.art_checks {
+            for dy in 0..self.scale {
+                for dx in 0..self.scale {
+                    let x = a.x * self.scale as i32 + dx as i32;
+                    let y = a.y * self.scale as i32 + dy as i32;
+                    art_checks.push(ArtPoint {
+                        x,
+                        y,
+                        value: a.value,
+                        owner: a.owner.clone(),
+                        number: a.number,
+                        source_x: a.source_x * self.scale + dx,
+                        source_y: a.source_y * self.scale + dy,
+                    });
+                }
+            }
+        }
         Ok(IndexedPlan {
             pixels,
             colors: self.colors,
             expanded: self.expanded,
+            art_checks,
         })
     }
 }

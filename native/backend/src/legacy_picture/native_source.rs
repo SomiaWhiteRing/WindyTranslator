@@ -683,6 +683,122 @@ impl SourceRaster {
         );
         Ok(out)
     }
+    /// Same exact old palette plan for a separately verified resizable strip.
+    /// Neither end cap nor any used/reserved palette identity may change.
+    pub(crate) fn encode_indexed_resize_plan(
+        &self,
+        new_width: usize,
+        indices: &[u8],
+        colors: &[[u8; 3]],
+        reconstructed_source: &[PixelColor],
+        endcaps: [usize; 2],
+    ) -> Result<Vec<u8>> {
+        self.verify_integrity()?;
+        let old = self
+            .indices
+            .as_ref()
+            .context("Exact legacy strip requires native indices")?;
+        let scale = if self.exact_two() { 2 } else { 1 };
+        let [left, right] = endcaps;
+        let sum = left
+            .checked_add(right)
+            .context("Legacy strip cap overflow")?;
+        ensure!(
+            new_width != self.width
+                && new_width <= 320 * scale
+                && new_width % scale == 0
+                && left > 0
+                && right > 0
+                && left % scale == 0
+                && right % scale == 0
+                && sum < self.width
+                && sum < new_width,
+            "Unproven original strip geometry"
+        );
+        ensure!(
+            indices.len() == checked_pixels(new_width, self.height)?
+                && reconstructed_source.len() == old.len(),
+            "Original strip whole source/target plane differs"
+        );
+        for (i, p) in reconstructed_source.iter().enumerate() {
+            ensure!(
+                self.pixel(i % self.width, i / self.width) == Some(*p),
+                "Original strip whole source identity differs"
+            );
+        }
+        ensure!(
+            colors.len() >= self.palette.len() && colors.len() <= self.index_capacity(),
+            "Old strip palette exceeds original native capacity"
+        );
+        let used = old
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut palette = vec![];
+        for (i, &c) in colors.iter().enumerate() {
+            let o = self.palette.get(i);
+            let a = o.map_or(255, |p| p[3]);
+            let color = [c[0], c[1], c[2], a];
+            if let Some(&v) = o {
+                if i == 0 || a != 255 || used.contains(&(i as u8)) {
+                    ensure!(
+                        color == v,
+                        "Legacy strip changes used/reserved palette identity"
+                    );
+                }
+            }
+            ensure!(
+                self.overlay_color_allowed(color),
+                "Original strip palette format cannot represent old color"
+            );
+            palette.push(color);
+        }
+        let rgba = palette_pixels(indices, &palette)?;
+        for y in 0..self.height {
+            for x in 0..left {
+                ensure!(
+                    indices[y * new_width + x] == old[y * self.width + x]
+                        && rgba[y * new_width + x] == self.rgba[y * self.width + x],
+                    "Legacy strip changes original left cap"
+                );
+            }
+            for x in 0..right {
+                let i = (y + 1) * new_width - 1 - x;
+                let j = (y + 1) * self.width - 1 - x;
+                ensure!(
+                    indices[i] == old[j] && rgba[i] == self.rgba[j],
+                    "Legacy strip changes original right cap"
+                );
+            }
+        }
+        if scale == 2 {
+            for y in (0..self.height).step_by(2) {
+                for x in (0..new_width).step_by(2) {
+                    let i = y * new_width + x;
+                    let v = indices[i];
+                    ensure!(
+                        indices[i + 1] == v
+                            && indices[i + new_width] == v
+                            && indices[i + new_width + 1] == v,
+                        "Legacy strip breaks exact native 2x2 source scale"
+                    );
+                }
+            }
+        }
+        let out = self.encode_arrays(new_width, &rgba, Some(indices), &palette)?;
+        let check = Self::from_bytes(out.clone())?;
+        ensure!(
+            check.format() == self.format()
+                && check.width == new_width
+                && check.height == self.height
+                && check.indices.as_deref() == Some(indices)
+                && check.rgba == rgba
+                && check.palette == palette,
+            "Original strip exact native roundtrip failed"
+        );
+        Ok(out)
+    }
+
     fn resolve_index(
         &self,
         palette: &mut Vec<Rgba>,

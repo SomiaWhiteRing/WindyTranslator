@@ -640,7 +640,7 @@ pub(crate) fn verify_field_native(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use base64::Engine;
     use serde_json::json;
@@ -649,7 +649,7 @@ mod tests {
             .decode(v["data"].as_str().unwrap())
             .unwrap()
     }
-    fn encode_source(v: &Value) -> Result<SourceRaster> {
+    pub(crate) fn encode_source(v: &Value) -> Result<SourceRaster> {
         let (w, h) = (usize_v(&v["width"])?, usize_v(&v["height"])?);
         let mut bytes = vec![];
         {
