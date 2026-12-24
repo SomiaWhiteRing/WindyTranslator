@@ -146,9 +146,11 @@ fn local_scan_and_writer_independent_fixtures() {
         if r["exact_local"] == true {
             let mut canvas = Raster::read(&path).unwrap();
             let outside = json!({"bounds":[a[0]-1,a[1],a[2],a[3]],"align":"left"});
-            assert!(canvas
-                .draw(r, "項目", &outside, &mut glyphs, false, false)
-                .is_err());
+            assert!(
+                canvas
+                    .draw(r, "項目", &outside, &mut glyphs, false, false)
+                    .is_err()
+            );
             assert_eq!(
                 difference(&canvas.image, &source.image, None),
                 0,
@@ -162,9 +164,11 @@ fn local_scan_and_writer_independent_fixtures() {
                 .unwrap();
             paper[i] = unpack(&wrong["ink_palette"]).unwrap()[0];
             wrong["source_background"] = recognition::packed(&paper).unwrap().into();
-            assert!(canvas
-                .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, false)
-                .is_err());
+            assert!(
+                canvas
+                    .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, false)
+                    .is_err()
+            );
             assert_eq!(
                 difference(&canvas.image, &source.image, None),
                 0,
@@ -173,9 +177,11 @@ fn local_scan_and_writer_independent_fixtures() {
             let mut wrong = r.clone();
             let color = unpack(&wrong["source_background"]).unwrap()[0];
             wrong["source_ink_rows"] = json!(vec![color; num(&wrong["font_size"]) as usize]);
-            assert!(canvas
-                .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, false)
-                .is_err());
+            assert!(
+                canvas
+                    .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, false)
+                    .is_err()
+            );
             assert_eq!(
                 difference(&canvas.image, &source.image, None),
                 0,
@@ -183,9 +189,11 @@ fn local_scan_and_writer_independent_fixtures() {
             );
             let mut wrong = r.clone();
             wrong["kind"] = "banner".into();
-            assert!(canvas
-                .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, true)
-                .is_err());
+            assert!(
+                canvas
+                    .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, true)
+                    .is_err()
+            );
             assert_eq!(
                 difference(&canvas.image, &source.image, None),
                 0,
@@ -308,9 +316,11 @@ fn independently_proven_windows_and_neighbour_components() {
                 let mut wrong = r.clone();
                 wrong["source_window"] = json!([0, source.image.width()]);
                 let mut untouched = Raster::read(&f).unwrap();
-                assert!(untouched
-                    .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, false)
-                    .is_err());
+                assert!(
+                    untouched
+                        .draw(&wrong, "項目", &Value::Null, &mut glyphs, false, false)
+                        .is_err()
+                );
                 assert_eq!(
                     difference(&untouched.image, &source.image, None),
                     0,
@@ -377,6 +387,293 @@ fn no_partial_rewrite_of_contiguous_mixed_style_fields() {
             difference(&canvas.image, &original.image, None),
             0,
             "{name}: exact same paint"
+        );
+    }
+}
+
+#[test]
+fn complete_periodic_text_and_physical_wall_fixtures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let modules = root.join("../../modules");
+    for group in [
+        "picture-periodic",
+        "picture-graybars",
+        "picture-same-ink-wall",
+    ] {
+        let dir = root.join("tests/fixtures").join(group);
+        let cases: Vec<Value> =
+            serde_json::from_slice(&fs::read(dir.join("expectations.json")).unwrap()).unwrap();
+        for spec in cases {
+            let name = spec["file"].as_str().unwrap();
+            let path = dir.join(name);
+            let source = Raster::read(&path).unwrap();
+            let found = recognition::recognize(&source, name, &modules).unwrap();
+            if spec["expected"] == "forbid_partial" {
+                assert!(found.is_empty(), "{group}/{name}: {found:?}");
+                continue;
+            }
+            let expected = if let Some(fields) = spec["expected_fields"].as_array() {
+                fields
+                    .iter()
+                    .map(|f| {
+                        (
+                            f["text"].as_str().unwrap(),
+                            serde_json::from_value::<[i32; 4]>(f["box"].clone()).unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                vec![(
+                    spec["word"].as_str().unwrap(),
+                    serde_json::from_value::<[i32; 4]>(spec["bbox_xyxy"].clone()).unwrap(),
+                )]
+            };
+            assert_eq!(found.len(), expected.len(), "{group}/{name}: {found:?}");
+            let ground = Raster::read(&dir.join(spec["background"].as_str().unwrap())).unwrap();
+            let mut clean = Raster::read(&path).unwrap();
+            let mut same = Raster::read(&path).unwrap();
+            let mut glyphs = misaki(&modules);
+            for (r, (word, expected_box)) in found.iter().zip(expected) {
+                assert_eq!(r["text"], word, "{group}/{name}");
+                let area: [i32; 4] = serde_json::from_value(r["limits"].clone()).unwrap();
+                // A shadow may add only the independently verified plain
+                // row/column. Known ink is compared via complete replay.
+                assert!(
+                    area[0] == expected_box[0]
+                        && area[1] == expected_box[1]
+                        && (expected_box[2]..=expected_box[2] + 1).contains(&area[2])
+                        && (expected_box[3]..=expected_box[3] + 1).contains(&area[3]),
+                    "{group}/{name}: {area:?} expected {expected_box:?}"
+                );
+                assert_eq!(r["exact_local"], true, "{group}/{name}");
+                if group == "picture-periodic" {
+                    assert_eq!(r["source_period"]["period"], spec["period"], "{name}");
+                }
+                clean
+                    .draw(r, "", &Value::Null, &mut glyphs, true, false)
+                    .unwrap();
+                same.draw(r, word, &Value::Null, &mut glyphs, false, false)
+                    .unwrap();
+                let mut changed = Raster::read(&path).unwrap();
+                changed
+                    .draw(r, "項目", &Value::Null, &mut glyphs, false, false)
+                    .unwrap();
+                assert_eq!(
+                    difference(&changed.image, &source.image, Some(area)),
+                    0,
+                    "{group}/{name}: outside"
+                );
+                let f = tempfile::NamedTempFile::new().unwrap();
+                fs::write(f.path(), changed.encode().unwrap()).unwrap();
+                let reopened = Raster::read(f.path()).unwrap();
+                assert_eq!(
+                    difference(&changed.image, &reopened.image, None),
+                    0,
+                    "{group}/{name}: encode"
+                );
+            }
+            assert_eq!(
+                difference(&clean.image, &ground.image, None),
+                0,
+                "{group}/{name}: exact clean"
+            );
+            assert_eq!(
+                difference(&same.image, &source.image, None),
+                0,
+                "{group}/{name}: exact source redraw"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod c_period_specific_writer_guards {
+    use super::*;
+    use crate::recognition;
+    use serde_json::{Value, json};
+    use std::{fs, path::PathBuf};
+    fn result(a: &Raster, orig: &RgbaImage, r: Result<()>) -> Value {
+        json!({"accepted":r.is_ok(),"error":r.err().map(|e|e.to_string()),"pixels_or_dimensions_changed":a.image!=*orig})
+    }
+    #[test]
+    fn c_period_specific_writer_guards() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let d = root.join("tests/fixtures/picture-periodic");
+        let m = root.join("../../modules");
+        let files: Vec<Value> =
+            serde_json::from_slice(&fs::read(d.join("expectations.json")).unwrap()).unwrap();
+        let mut report = vec![];
+        for f in files {
+            let path = d.join(f["file"].as_str().unwrap());
+            let img = Raster::read(&path).unwrap();
+            let orig = img.image.clone();
+            for q in recognition::recognize(&img, "input", &m).unwrap() {
+                if q["exact_local"] != true || q.get("source_period").is_none() {
+                    continue;
+                }
+                let [x, y, w, h] = ["x", "y", "width", "height"].map(|k| num(&q[k]));
+                let p = q["source_period"]["period"].as_u64().unwrap() as usize;
+                let mut g = Glyphs {
+                    player: PathBuf::new(),
+                    game: PathBuf::new(),
+                    encoding: "932".into(),
+                    lang: "ja".into(),
+                    stream: None,
+                    items: HashMap::new(),
+                };
+                let mut tests = json!({});
+                // A rotated profile is the same periodic texture with incorrect ORIGINAL absolute x phase.
+                let mut a = Raster::read(&path).unwrap();
+                let mut b = q.clone();
+                let mut paper = unpack(&b["source_background"]).unwrap();
+                for row in paper.chunks_exact_mut(w as usize) {
+                    let first: Vec<u8> = row[..p].to_vec();
+                    for (i, v) in row.iter_mut().enumerate() {
+                        *v = first[(i + 1) % p];
+                    }
+                }
+                b["source_background"] = recognition::packed(&paper).unwrap().into();
+                let r = a.draw(&b, "", &Value::Null, &mut g, true, false);
+                tests["phase_rotated"] = result(&a, &orig, r);
+                let mut a = Raster::read(&path).unwrap();
+                let mut b = q.clone();
+                b["source_period"]["period"] = (if p == 2 { 4 } else { 2 }).into();
+                let r = a.draw(&b, "", &Value::Null, &mut g, true, false);
+                tests["wrong_minimal_period"] = result(&a, &orig, r);
+                // Make the source domain exclude all externally observed source cycles.
+                let mut a = Raster::read(&path).unwrap();
+                let mut b = q.clone();
+                b["source_period"]["domain"] = json!([x, x + w]);
+                let r = a.draw(&b, "", &Value::Null, &mut g, true, false);
+                tests["no_independent_exterior"] = result(&a, &orig, r);
+                let mut a = Raster::read(&path).unwrap();
+                let mut b = q.clone();
+                b.as_object_mut().unwrap().remove("source_period");
+                let r = a.draw(&b, "", &Value::Null, &mut g, true, false);
+                tests["force_flat_background"] = result(&a, &orig, r);
+                // Change a raw exterior witness, not the actual text or hidden metadata.
+                let mut a = Raster::read(&path).unwrap();
+                if x > 0 {
+                    let evidence = q["source_period"]["evidence"].as_str().unwrap();
+                    let xx = if evidence == "bilateral" {
+                        x - 1
+                    } else {
+                        q["source_period"]["domain"][0].as_i64().unwrap() as i32
+                    };
+                    let yy = y + (h - 1) / 2;
+                    if a.direct_color() {
+                        a.image
+                            .put_pixel(xx as u32, yy as u32, image::Rgba([250, 17, 149, 255]));
+                    } else {
+                        let at = a.indices[yy as usize * a.image.width() as usize + xx as usize];
+                        let replacement = (0..a.palette.len())
+                            .find(|&ix| {
+                                a.palette[ix][3] == 255 && a.palette[ix] != a.palette[at as usize]
+                            })
+                            .unwrap() as u8;
+                        a.paint(xx, yy, replacement).unwrap();
+                    }
+                    let stale = a.image.clone();
+                    let r = a.draw(&q, "", &Value::Null, &mut g, true, false);
+                    tests["external_source_witness_pixel_changed"] = result(&a, &stale, r);
+                }
+                // Alter a covered source background entry to another existing phase
+                // with no visible source-pixel change; the row phase itself must veto it.
+                let mut a = Raster::read(&path).unwrap();
+                let mut b = q.clone();
+                let mut paper = unpack(&b["source_background"]).unwrap();
+                let mask = unpack(&b["ink"]).unwrap();
+                if let Some((j, replacement)) = (0..paper.len()).find_map(|j| {
+                    if mask[j / 8] & (128 >> (j % 8)) == 0 {
+                        return None;
+                    }
+                    let off = (j / (w as usize)) * (w as usize);
+                    let r = (0..p).map(|i| paper[off + i]).find(|&u| u != paper[j])?;
+                    Some((j, r))
+                }) {
+                    paper[j] = replacement;
+                    b["source_background"] = recognition::packed(&paper).unwrap().into();
+                    let r = a.draw(&b, "", &Value::Null, &mut g, true, false);
+                    tests["hidden_single_phase_changed"] = result(&a, &orig, r);
+                }
+                if img.direct_color() {
+                    let (_, exact) = img.local_colors([x, y, x + w, y + h]).unwrap();
+                    let colors: Vec<u32> =
+                        serde_json::from_value(q["local_colors"].clone()).unwrap();
+                    if colors.len() > exact.len() {
+                        let extra = exact.len();
+                        for (name, palette) in [
+                            ("added_hidden_phase_wrong_color", {
+                                let mut v = colors.clone();
+                                v[extra] = u32::from_le_bytes([250, 17, 149, 255]);
+                                v
+                            }),
+                            ("added_unused_opaque_color", {
+                                let mut v = colors.clone();
+                                v.push(u32::from_le_bytes([247, 13, 121, 255]));
+                                v
+                            }),
+                            ("added_hidden_phase_duplicate", {
+                                let mut v = colors.clone();
+                                v[extra] = v[0];
+                                v
+                            }),
+                            ("added_hidden_phase_transparent", {
+                                let mut v = colors.clone();
+                                v[extra] &= 0x00ff_ffff;
+                                v
+                            }),
+                            ("original_visible_palette_prefix_reordered", {
+                                let mut v = colors.clone();
+                                v.swap(0, 1);
+                                v
+                            }),
+                        ] {
+                            let mut a = Raster::read(&path).unwrap();
+                            let mut b = q.clone();
+                            b["local_colors"] = json!(palette);
+                            let r = a.draw(&b, "", &Value::Null, &mut g, true, false);
+                            tests[name] = result(&a, &orig, r);
+                        }
+                        if colors.len() > extra + 1 {
+                            let mut a = Raster::read(&path).unwrap();
+                            let mut b = q.clone();
+                            let mut v = colors.clone();
+                            v.swap(extra, extra + 1);
+                            b["local_colors"] = json!(v);
+                            let mut paper = unpack(&b["source_background"]).unwrap();
+                            // Retain the same colour per pixel but reorder two hidden indices: canonical order must reject.
+                            for p in &mut paper {
+                                if *p as usize == extra {
+                                    *p = (extra + 1) as u8
+                                } else if *p as usize == extra + 1 {
+                                    *p = extra as u8
+                                }
+                            }
+                            b["source_background"] = recognition::packed(&paper).unwrap().into();
+                            let r = a.draw(&b, "", &Value::Null, &mut g, true, false);
+                            tests["hidden_added_order_changed_same_colors"] = result(&a, &orig, r);
+                        }
+                    }
+                }
+                for (name, result) in tests.as_object().unwrap() {
+                    assert_eq!(result["accepted"], false, "{name} {}: {result}", f["file"]);
+                    assert_eq!(
+                        result["pixels_or_dimensions_changed"], false,
+                        "{name} {}: {result}",
+                        f["file"]
+                    );
+                }
+                report.push(tests);
+            }
+        }
+        assert_eq!(report.len(), 13);
+        assert_eq!(
+            report
+                .iter()
+                .map(|v| v.as_object().unwrap().len())
+                .sum::<usize>(),
+            84
         );
     }
 }
