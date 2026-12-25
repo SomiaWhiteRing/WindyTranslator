@@ -11,7 +11,7 @@ MONO_PATH, MONO_CFG_DIR, MONO_GAC_PREFIX and MONO_IOMAP=all. --keep preserves
 the generated artifacts. No WINE prefix, external network, or game music.
 """
 from pathlib import Path
-import argparse, contextlib, functools, hashlib, json, os, shutil, sys, subprocess, tempfile, time, threading, zipfile
+import argparse, contextlib, functools, hashlib, json, os, shutil, sys, subprocess, tempfile, time, threading, zipfile, uuid
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from test_picture_migration_package import Backend, ber, lcf_blob as blob, lcf_chunk as chunk, show_picture, png8, Package
 from test_legacy_picture_kai_oracle import fixture as tree_fixture
@@ -368,26 +368,89 @@ def proof15_reextract(d,a):
 
     print("15 same-path UTF8→CP932→GBK actual data detection, notes, independent INI and subsequent export passed",flush=True)
 
+def make_native_launch_probe(p,a,request,role):
+    # Keep the bundled recorder's existing Python delegate for actual
+    # --detect-encoding/Kai queries. Only the no-argument launch uses a
+    # native receipt. On Linux preserve the shebang as a delegate too;
+    # both hosts therefore exercise the very same native launch helper.
+    if os.name!="nt" and p.is_file():
+        write(p.with_suffix(".parity.py"),p.read_bytes())
+        p.unlink()
+    if not p.is_file():shutil.copy2(a.backend.resolve(),p)
+    write(p.with_suffix(".launch.json"),{"request":str(request),"role":role})
+
+def launch_diagnostics(b,case,nonce,code,wanted):
+    log=case/"calls.jsonl"
+    return {"encoding":code,"expected_role":wanted,"nonce":nonce,
+        "detector_and_calls":notes(log)[-12:],"backend_log":list(b.log),
+        "stderr":list(b.stderr),
+        "receipts":[(p.name,p.read_text("utf-8",errors="replace")) for p in case.glob(nonce+".*.json")]}
+
 def proof17_reextract_launch(d,a):
     case=d/"launch-reextract";app,g,w=fixture(case,a,src="932")
-    exe=g/"RPG_RT.exe";record=case/"launched"
-    make_exe(exe,f"from pathlib import Path\nimport os\nPath({str(record)!r}).write_text('RPG_RT|'+os.getcwd())")
+    request=case/"launch-request.json"
+    local=g/"RPG_RT.exe"
+    bundled=app/"modules/EasyRPG/Player.exe"
+    make_native_launch_probe(local,a,request,"RPG_RT")
+    make_native_launch_probe(bundled,a,request,"bundled")
+    key=os.path.normcase(str(g.resolve()))
     with backend(app) as b:
         path(b,g)
-        for enc,wanted in [("utf8","bundled"),("cp932","RPG_RT")]:
+        for enc,wanted,expected_prog in [("utf8","bundled",bundled),("cp932","RPG_RT",local)]:
             game_data(g,code=enc)
-            if record.exists():record.unlink()
+            source_hash=ident(g/"RPG_RT.ldb")
+            nonce=uuid.uuid4().hex
+            write(request,{"nonce":nonce})
+            assert not list(case.glob(nonce+".*.json"))
+            # The history remains 932 before both launches. The actual
+            # LCF data changes independently and determines the player.
+            saved=obj(w/"project.json")["game_paths"][key]["source_encoding"]
+            assert saved=="932",saved
+            print("17r launch request:",json.dumps({"encoding":enc,"historical_profile":saved,"wanted":wanted,
+                  "expected_exe":str(expected_prog),"cwd":str(g),"ldb_sha256":source_hash,"nonce":nonce}),flush=True)
+            start_calls=len(notes(case/"calls.jsonl"))
             task(b,"start_game")
-            for _ in range(200):
-                if record.exists():break
-                time.sleep(.01)
-            got=body(record).split("|",1)
-            assert got==[wanted,str(g)],(enc,got,wanted)
-        record.unlink()
+            calls=notes(case/"calls.jsonl")[start_calls:]
+            detect=[r for r in calls if r[0]=="kai" and r[2]==["--detect-encoding"]]
+            assert len(detect)==1 and Path(detect[0][1]).samefile(g),launch_diagnostics(b,case,nonce,enc,wanted)
+            if getattr(a,"shipped",None):
+                actual=[r for r in calls if r[0]=="actual-detector"]
+                assert len(actual)==1 and actual[0][2]==0 and actual[0][3].strip().casefold()==DETECT_NAME[enc],launch_diagnostics(b,case,nonce,enc,wanted)
+                print("17r actual detector:",json.dumps(actual),flush=True)
+            # Await an atomic complete receipt for this nonce; no reused
+            # marker, no interpreting successful dispatch as successful
+            # launch, and a specific diagnostic if the process never
+            # starts, starts in the wrong place or fails after starting.
+            deadline=time.monotonic()+15
+            while time.monotonic()<deadline:
+                completed=list(case.glob(nonce+".*.complete.json"))
+                if completed:break
+                time.sleep(.03)
+            else:raise AssertionError(("17r native launch receipt timeout",launch_diagnostics(b,case,nonce,enc,wanted)))
+            started=list(case.glob(nonce+".*.started.json"))
+            assert len(completed)==len(started)==1,launch_diagnostics(b,case,nonce,enc,wanted)
+            entry,end=obj(started[0]),obj(completed[0])
+            assert entry["phase"]=="started" and end["phase"]=="complete" and end["pid"]>0
+            for field in ["nonce","pid","role","exe","cwd","argv"]:
+                assert entry[field]==end[field],(field,entry,end)
+            assert end["nonce"]==nonce and end["role"]==wanted and end["argv"]==[]
+            assert Path(end["exe"]).samefile(expected_prog) and Path(end["cwd"]).samefile(g),(end,expected_prog,g)
+            assert end["ldb_sha256"]==source_hash and ident(g/"RPG_RT.ldb")==source_hash
+            print("17r actual native process receipt:",json.dumps(end,ensure_ascii=False),flush=True)
+        # A failed detector does not start either program. Keep earlier
+        # successful receipts and use a distinct nonce for the rejection.
+        nonce=uuid.uuid4().hex;write(request,{"nonce":nonce})
         write(case/"fail-detector","1")
-        task(b,"start_game",ok=False)
-        assert not record.exists()
-
+        fail_calls=len(notes(case/"calls.jsonl"))
+        ev=task(b,"start_game",ok=False)
+        assert any(e.get("event")=="failed" and "EasyRPG 编码检测失败" in e.get("text","") for e in ev),ev
+        attempts=[r for r in notes(case/"calls.jsonl")[fail_calls:] if r[0]=="kai" and r[2]==["--detect-encoding"]]
+        assert len(attempts)==1 and Path(attempts[0][1]).samefile(g),attempts
+        deadline=time.monotonic()+2
+        while time.monotonic()<deadline:
+            assert not list(case.glob(nonce+".*.json")),launch_diagnostics(b,case,nonce,"failure","none")
+            time.sleep(.03)
+        print("17r failed detector: no native receipt",flush=True)
     print("17 actual same-path changed source selects UTF8 safe Player then native RPG_RT, not saved historical code",flush=True)
 
 def proof17_launch(d,a):

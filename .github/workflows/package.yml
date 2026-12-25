@@ -125,6 +125,14 @@ jobs:
             throw "Expected build identity for website update checks."
           }
 
+      - name: Verify packaged RM launch after same-path encoding changes
+        shell: pwsh
+        run: |
+          cargo build --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --example rm_parity_backend
+          if ($LASTEXITCODE -ne 0) { throw "RM regression backend build failed." }
+          python -B scripts/test_rust26_rm.py --backend "$env:CARGO_TARGET_DIR/release/examples/rm_parity_backend.exe" --package "dist/$env:APP_NAME" --expect-commit "$env:GITHUB_SHA" --cases 17r
+          if ($LASTEXITCODE -ne 0) { throw "Packaged RM same-path launch regression failed." }
+
       - name: Provision original Windows Japanese font providers
         timeout-minutes: 20
         shell: pwsh
