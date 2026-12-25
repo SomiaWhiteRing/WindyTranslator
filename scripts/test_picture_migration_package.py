@@ -844,6 +844,66 @@ def check_negative_imports(game,work,backend,targets,owners,before,fixture,value
     backend.request("action",name="import")
     require(image_hashes(game)==before,"normal restore after negative control did not retain originals")
 
+
+def check_readonly_rescan(game, work, backend, name, inventory_path):
+    """Real published manual record, disposable mixed-view input, real locked Kai/stdio."""
+    layout = game / "StringScripts/PictureText/layout.json"
+    manual = inventory_path.parent / "manual_actions_v3.json"
+    original_inventory = inventory_path.read_bytes()
+    def evidence():
+        files = [layout, manual]
+        files.extend(p for p in [inventory_path.parent/"source_receipts_v3.json",
+                                 inventory_path.parent/"decisions_v3.json"] if p.is_file())
+        for folder in [game/"StringScripts", game/"StringScripts_Origin", work/"untranslated",
+                       work/"translated", inventory_path.parent/"original"]:
+            if folder.is_dir():
+                files.extend(p for p in folder.rglob("*") if p.is_file())
+        return ({str(p): sha(p.read_bytes()) for p in files}, image_hashes(game))
+    def last(events):
+        return next(e for e in reversed(events) if e.get("event") == "photo_review")
+    observed = evidence()
+    try:
+        # A fresh scan cannot produce a formal manual owner and a new clue on
+        # one asset. Model a stale/mixed *view* only; keep the actual original
+        # bitmap, layout, saved manual actions and physical write proofs intact.
+        mixed = read_json(inventory_path)
+        entry = mixed[name]
+        entry["candidates"] = list(entry.get("candidates") or []) + [{
+            "origin":"supplemental-isolated-palette", "scope":"isolated-color-span",
+            "text":"只读边界对照", "box":[0,0,8,8], "write_authorized":False,
+            "blocking":False, "complete_field":False}]
+        write_json(inventory_path, mixed)
+        # No pending editor change: this only asks the application to refresh.
+        backend.request("picture", action="save")
+        view = last(backend.request("picture", action="choose", name=name))
+        clue = next(i for i,row in enumerate(view["rows"]) if "只读边界对照" in row[0])
+        formal = next(i for i,row in enumerate(view["rows"]) if row[0].startswith("（"))
+        for mix in [False, True]:
+            view = last(backend.request("picture", action="source_select", index=clue))
+            if mix:
+                view = last(backend.request("picture", action="source_select", index=formal, add=True))
+            require(not view["region_commands"] and not view["dirty"],"selected clue left region toolbar enabled")
+            backend.request("picture", action="rescan", expect_ok=False)
+            view = last(backend.request("picture", action="view", mode=0))
+            require(not view["dirty"] and not view["region_commands"],"rejected clue rescan staged an edit")
+            backend.request("picture", action="save")
+            require(evidence() == observed, "clue rescan damaged pre-existing manual correction or original")
+    finally:
+        inventory_path.write_bytes(original_inventory)
+        backend.request("picture", action="save")
+    # Normal unselected rescan remains available and clears the genuine stored
+    # add only in the preview. Undo before saving must restore the old owner.
+    backend.request("picture", action="choose", name=name)
+    backend.request("picture", action="source_box", box=[24,4,40,20])
+    view = last(backend.request("picture", action="cancel"))
+    require(view["region_commands"] and not any(row[1] for row in view["rows"]), "unselected ordinary rescan was disabled")
+    staged = last(backend.request("picture", action="rescan"))
+    require(staged["dirty"], "ordinary rescan did not stage original recognition")
+    undone = last(backend.request("picture", action="undo"))
+    require(not undone["dirty"] and bool(undone["rows"]), "ordinary rescan could not be undone")
+    require(evidence() == observed and inventory_path.read_bytes() == original_inventory,
+            "uncommitted ordinary rescan changed published evidence")
+
 def check_manual_selection(game,work,backend,original_targets,inventory_path,before,fixture,receipt):
     """Real stdio review UI selection, not an injected region or hand-built owner."""
     scripts=game/"StringScripts"/"PictureText";layout_path=scripts/"layout.json";origin=game/"StringScripts_Origin";name="manual.png"
@@ -867,6 +927,8 @@ def check_manual_selection(game,work,backend,original_targets,inventory_path,bef
         replay=read_json(inventory_path.parent/"manual_actions_v3.json")[name]
         require(replay["source"]==source_fingerprint((game/"Picture"/name).read_bytes()) and re.fullmatch(r"[0-9a-f]{64}",replay["base_read_sha256"]) and len(replay["actions"])==1 and replay["actions"][0]["op"]=="add" and replay["actions"][0]["box_px"]==[4,4,20,20],"saved manual source action is not the actual UI box replay")
         require(image_hashes(game)==before,"saving manual selection modified original pictures")
+        check_readonly_rescan(game,work,backend,name,inventory_path)
+        receipt["readonly_rescan"]={"actual_saved_manual":True,"clue_only_and_mixed_rejected":True,"ordinary_unselected_staged_and_undone":True}
         # UI protection must actually forbid a later new field on those very
         # same physically observed source pixels, not just paint a rectangle.
         protected_name="manual_protected.png"

@@ -640,16 +640,16 @@ impl Editor {
                 actions.push(json!(["remove", "移除", true]));
             }
         }
-        if !self.edits.is_empty() {
+        if !readonly && !self.edits.is_empty() {
             actions.push(json!(["undo", "撤销", true]));
         }
-        if self.selection.is_some() {
+        if !readonly && self.selection.is_some() {
             actions.push(json!(["protect", "保护", true]));
         }
-        if !self.ids.is_empty() {
+        if !readonly && !self.ids.is_empty() {
             actions.push(json!(["translate", "译文校对", true]));
         }
-        out.push(json!({"event":"photo_review","name":n,"filename":format!("{}（{}）",actual(p,n),label(a.state(n))),"rows":rows,"boxes":boxes,"text":self.text,"actions":actions,"mode":self.mode,"editable":!readonly && (self.selection.is_some() || self.selected.len()==1),"detail":detail,"hidden":self.hidden.contains(n),"dirty":!self.edits.is_empty(),"notice":self.notice}));
+        out.push(json!({"event":"photo_review","name":n,"filename":format!("{}（{}）",actual(p,n),label(a.state(n))),"rows":rows,"boxes":boxes,"text":self.text,"actions":actions,"mode":self.mode,"region_commands":!readonly && !n.is_empty(),"editable":!readonly && (self.selection.is_some() || self.selected.len()==1),"detail":detail,"hidden":self.hidden.contains(n),"dirty":!self.edits.is_empty(),"notice":self.notice}));
     }
     fn render(&mut self, p: &Project, out: &Events, reset: bool) {
         if self.name.is_empty() {
@@ -776,9 +776,9 @@ impl Editor {
         self.page != 0 && (!self.edits.is_empty() || self.text != self.original_text)
     }
     fn update_regions(&mut self, p: &Project, out: &Events, op: &str, cursor: usize) -> Result<()> {
-        if matches!(op, "add" | "correct" | "split" | "merge" | "remove") {
-            ensure!(!self.has_readonly_selection(), "补读线索只读，不能作为校正选区");
-        }
+        // All region mutators share this boundary, including toolbar rescan.
+        // A rescan otherwise clears previously saved manual correction actions.
+        ensure!(!self.has_readonly_selection(), "补读线索只读，不能作为校正选区");
         let initial = correction::original(p, &self.name);
         if op == "undo" {
             self.edits.pop();
@@ -1003,6 +1003,7 @@ impl Editor {
                 self.render(p, out, false);
             }
             "save" if self.page != 0 => {
+                ensure!(!self.has_readonly_selection() || !self.correcting(), "补读线索只读，不能提交当前校正");
                 if self.text != self.original_text {
                     self.update_regions(
                         p,
@@ -1135,7 +1136,10 @@ impl Editor {
                 save(&file, &rows)?;
                 out.log(&file.display().to_string());
             }
-            "undo" if self.text != self.original_text => self.review(p, out),
+            "undo" if self.text != self.original_text => {
+                ensure!(!self.has_readonly_selection(), "补读线索只读，不能作为校正选区");
+                self.review(p, out);
+            }
             "correct" | "add" | "remove" | "split" | "merge" | "undo" | "reset" | "rescan" => {
                 self.update_regions(p, out, op, num(&m["cursor"]) as usize)?;
             }

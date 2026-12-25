@@ -24,6 +24,9 @@ on:
       - 'native/backend/src/photos.rs'
       - 'native/backend/src/photos/**'
       - 'native/backend/src/project.rs'
+      - 'native/desktop/src/review.rs'
+      - 'native/desktop/ui/windy.slint'
+      - 'scripts/test_picture_migration_package.py'
   workflow_dispatch:
 
 permissions:

@@ -56,10 +56,11 @@ pub(crate) fn verify(
         let state = latest("photo_review");
         assert_eq!(state["text"], "文字確認");
         assert_eq!(state["editable"], false);
+        assert_eq!(state["region_commands"], false);
         assert!(s(&state["rows"][0][0]).contains(expected));
         assert!(s(&state["rows"][0][0]).contains("只读"));
         assert!(!list(&state["actions"]).iter().any(|r| r[2] == true));
-        for op in ["source_text","add","merge","split","remove","correct"] {
+        for op in ["source_text","add","merge","split","remove","correct","rescan","reset","undo"] {
             let error = editor.dispatch(&mut project, &json!({"action":op,"value":"試験"}), &out)
                 .err().expect("supplement accepted as a correction");
             assert!(error.to_string().contains("只读"), "{op}: {error}");
@@ -76,6 +77,7 @@ pub(crate) fn verify(
         let reset = latest("photo_review");
         assert_eq!(reset["text"], "");
         assert_eq!(reset["editable"], true);
+        assert_eq!(reset["region_commands"], true);
         assert!(list(&reset["actions"]).iter().any(|r| r[0]=="add" && r[2]==true));
     }
     editor.dispatch(&mut project, &json!({"action":"choose","name":"double.png"}), &out)?;
@@ -83,9 +85,25 @@ pub(crate) fn verify(
     editor.dispatch(&mut project, &json!({"action":"source_select","index":1,"add":true}), &out)?;
     let both = latest("photo_review");
     assert_eq!(both["editable"], false);
+    assert_eq!(both["region_commands"], false);
     assert_eq!(list(&both["rows"]).iter().filter(|r|r[1]==true).count(), 2);
     assert!(!list(&both["actions"]).iter().any(|r|r[2]==true));
-    assert!(editor.dispatch(&mut project,&json!({"action":"merge"}),&out).is_err());
+    for op in ["merge", "rescan"] {
+        let why = editor.dispatch(&mut project,&json!({"action":op}),&out).err().unwrap();
+        assert!(why.to_string().contains("只读"));
+    }
+    // A fresh catalog excludes legacy owners and clues on the same image.
+    // Defensively exercise a stale mixed review by appending an ordinary row
+    // to the actual open view without modifying the actual source or catalog.
+    let id = catalog.assets_by_resource["old.png"][0].clone();
+    let clue_text = editor.fields[0].text.clone();
+    editor.fields.push(ReviewField::formal(&id, &catalog.layout["assets"][&id]));
+    editor.dispatch(&mut project, &json!({"action":"source_select","index":2,"add":true}), &out)?;
+    assert_eq!(latest("photo_review")["region_commands"], false);
+    let locked = editor.dispatch(&mut project, &json!({"action":"rescan"}), &out).err().unwrap();
+    assert!(locked.to_string().contains("只读"));
+    assert!(editor.edits.is_empty());
+    assert_eq!(editor.fields[0].text, clue_text);
     // Existing f788 candidates and formal rows keep their prior controls.
     editor.dispatch(&mut project, &json!({"action":"choose","name":"reserved.png"}), &out)?;
     let candidate = latest("photo_review");
@@ -94,6 +112,7 @@ pub(crate) fn verify(
     editor.dispatch(&mut project, &json!({"action":"choose","name":"old.png"}), &out)?;
     let formal = latest("photo_review");
     assert_eq!(formal["editable"], true);
+    assert_eq!(formal["region_commands"], true);
     assert!(list(&formal["actions"]).iter().any(|r| r[0]=="correct" && r[2]==true));
 
     // Import has no work items, files, or backup rights for either hint.
