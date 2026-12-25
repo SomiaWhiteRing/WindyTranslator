@@ -40,6 +40,10 @@ jobs:
       - name: Validate release metadata
         run: python scripts/release.py validate
 
+      - name: Configure locked native dependency headers
+        shell: pwsh
+        run: python scripts/native_build_environment.py
+
       - name: Run native Rust migration regressions
         shell: pwsh
         run: |
