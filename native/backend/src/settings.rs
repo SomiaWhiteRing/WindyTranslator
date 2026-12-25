@@ -531,8 +531,21 @@ impl Session {
             }
             "preferences" => {
                 self.cfg["updates"]["check_on_startup"] = m["auto"].clone();
-                self.cfg["report_error_logs"] = m["report"].clone();
-                self.save_config()?;
+                let enabled = m["report"] == true;
+                if !enabled {
+                    let cleared = self.reports.set_enabled(false);
+                    self.cfg["report_error_logs"] = false.into();
+                    self.save_config()?;
+                    cleared?;
+                } else {
+                    self.cfg["report_error_logs"] = true.into();
+                    self.save_config()?;
+                    if let Err(e) = self.reports.set_enabled(true) {
+                        self.cfg["report_error_logs"] = false.into();
+                        self.save_config()?;
+                        return Err(e);
+                    }
+                }
                 return Ok(());
             }
             _ => {}

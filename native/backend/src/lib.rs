@@ -17,6 +17,7 @@ mod photos;
 mod picture_upgrade;
 pub mod project;
 mod raster;
+mod reports;
 pub mod scripts;
 mod settings;
 pub mod storage;
@@ -96,6 +97,7 @@ pub struct Session {
     modules: PathBuf,
     cfg: Value,
     out: Events,
+    reports: reports::Reporter,
     paths: Option<Paths>,
     project: Option<Project>,
     pairs: pairs::Editor,
@@ -612,11 +614,13 @@ pub fn run(
             (defaults(), false)
         }
     };
+    let reports = reports::Reporter::for_app(&root, &cfg, valid);
     let mut app = Session {
         root,
         modules,
         cfg,
         out,
+        reports,
         paths: None,
         project: None,
         pairs: Default::default(),
@@ -673,6 +677,7 @@ pub fn run(
                 failed,
             } => {
                 if failed {
+                    app.reports.capture("tool", &result);
                     app.out.log(&result);
                 }
                 app.tools
@@ -756,6 +761,14 @@ pub fn run(
         }
         if let Err(e) = &result {
             let text = format!("{e:#}");
+            if busy {
+                app.reports.capture(
+                    if msg["op"] == "submit" { "submit" } else { s(&msg["name"]) },
+                    &text,
+                );
+            } else if msg["op"] == "tool" || (msg["op"] == "action" && msg["name"] == "shortcut") {
+                app.reports.capture("tool", &text);
+            }
             if msg["op"] == "tool" || (msg["op"] == "action" && msg["name"] == "shortcut") {
                 app.out
                     .push(json!({"event":"tool_log","text":format!("启动失败：{text}")}));
