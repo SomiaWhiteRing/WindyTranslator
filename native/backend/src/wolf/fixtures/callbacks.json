@@ -1,0 +1,211 @@
+{
+ "game/Game.json": {
+  "Title": "冬祭り",
+  "TitlePlus": "",
+  "StartUpMsg": "",
+  "TitleMsg": "",
+  "MainFont": "Original",
+  "SubFonts": [
+   "A",
+   "B",
+   "C"
+  ]
+ },
+ "maps/Room.json": {
+  "events": [
+   {
+    "pages": [
+     {
+      "list": [
+       {
+        "code": 250,
+        "indent": 0,
+        "stringArgs": [
+         "",
+         "",
+         "",
+         ""
+        ],
+        "intArgs": [
+         0,
+         3000000,
+         0,
+         4608,
+         1600011
+        ],
+        "index": 0
+       },
+       {
+        "code": 300,
+        "indent": 0,
+        "stringArgs": [
+         "\\cself[11]"
+        ],
+        "intArgs": [
+         0,
+         256
+        ],
+        "index": 1
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ },
+ "common/001.json": {
+  "id": 1,
+  "name": "表示",
+  "activation": {
+   "raw": 32,
+   "extra": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "arguments": [
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   ""
+  ],
+  "commands": [
+   {
+    "code": 101,
+    "indent": 0,
+    "stringArgs": [
+     "\\cself[5]"
+    ],
+    "intArgs": [],
+    "index": 0
+   }
+  ]
+ },
+ "common/002.json": {
+  "id": 2,
+  "name": "比較",
+  "activation": {
+   "raw": 32,
+   "extra": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "arguments": [
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   "",
+   ""
+  ],
+  "commands": [
+   {
+    "code": 112,
+    "indent": 0,
+    "stringArgs": [
+     "はい"
+    ],
+    "intArgs": [
+     1,
+     1600005
+    ],
+    "index": 0
+   }
+  ]
+ },
+ "databases/DataBase.json": {
+  "types": [
+   {
+    "name": "道具",
+    "fields": [
+     {
+      "name": "コモン",
+      "stringArgs": []
+     },
+     {
+      "name": "引数1",
+      "stringArgs": []
+     },
+     {
+      "name": "説明",
+      "stringArgs": []
+     }
+    ],
+    "data": [
+     {
+      "name": "記録0",
+      "data": [
+       {
+        "name": "コモン",
+        "value": "表示"
+       },
+       {
+        "name": "引数1",
+        "value": "春の光"
+       },
+       {
+        "name": "説明",
+        "value": "未使用文"
+       }
+      ]
+     },
+     {
+      "name": "記録1",
+      "data": [
+       {
+        "name": "コモン",
+        "value": "比較"
+       },
+       {
+        "name": "引数1",
+        "value": "確認キー"
+       },
+       {
+        "name": "説明",
+        "value": "こちらも未使用"
+       }
+      ]
+     },
+     {
+      "name": "記録2",
+      "data": [
+       {
+        "name": "コモン",
+        "value": "存在しない"
+       },
+       {
+        "name": "引数1",
+        "value": "秘密のキー"
+       },
+       {
+        "name": "説明",
+        "value": "不明"
+       }
+      ]
+     }
+    ]
+   }
+  ]
+ }
+}

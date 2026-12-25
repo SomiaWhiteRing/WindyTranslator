@@ -2,7 +2,7 @@ name: Build and Release (Windows)
 
 on:
   push:
-    branches: [main]
+    branches: [main, dot/rust26-preflight]
   pull_request:
     branches: [main, master]
   workflow_dispatch:
@@ -11,17 +11,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: windy-release-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  group: windy-release-${{ github.event_name == 'pull_request' && github.ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
   build-windows:
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dot/rust26-preflight'
     runs-on: windows-latest
     env:
       APP_NAME: WindyTranslator
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      WINDY_NO_REAL_NETWORK: "1"
+      CARGO_TARGET_DIR: build/windy-desktop
       WINDY_UPDATE_SITE: "https://viprpg.org"
     steps:
       - name: Checkout
@@ -37,6 +39,20 @@ jobs:
 
       - name: Validate release metadata
         run: python scripts/release.py validate
+
+      - name: Run native Rust migration regressions
+        shell: pwsh
+        run: |
+          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend
+          if ($LASTEXITCODE -ne 0) { throw "Rust migration regression failed." }
+
+      - name: Exercise genuine Windows WOLF DAT bridge
+        shell: pwsh
+        run: |
+          $result = & cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib wolf::wire_test::packaged_wolf_dat -- --exact --nocapture 2>&1
+          $status = $LASTEXITCODE
+          $result | Write-Host
+          if ($status -ne 0 -or (($result -join ' ') -notmatch 'test result: ok\. 1 passed; 0 failed')) { throw "Expected one genuine WOLF DAT regression to pass." }
 
       - name: Compile Rust desktop and backend
         shell: pwsh
@@ -96,6 +112,14 @@ jobs:
           if (-not (Test-Path "dist/$env:APP_NAME/_internal/build-info.json")) {
             throw "Expected build identity for website update checks."
           }
+
+      - name: Verify packaged RM engine migration with synthetic games
+        shell: pwsh
+        run: |
+          cargo build --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --example rm_parity_backend
+          if ($LASTEXITCODE -ne 0) { throw "RM regression backend build failed." }
+          python -B scripts/test_rust26_rm.py --backend "$env:CARGO_TARGET_DIR/release/examples/rm_parity_backend.exe" --package "dist/$env:APP_NAME" --expect-commit "$env:GITHUB_SHA"
+          if ($LASTEXITCODE -ne 0) { throw "Packaged RM migration regression failed." }
 
       - name: Zip dist output
         id: zip

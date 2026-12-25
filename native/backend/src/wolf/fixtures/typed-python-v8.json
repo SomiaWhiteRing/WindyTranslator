@@ -1,0 +1,86 @@
+{
+ "<choice>泉の鍵|灯の鍵": [
+  "WOLFText",
+  true,
+  [
+   {
+    "file": "maps/Room.json",
+    "path": [
+     "events",
+     0,
+     "pages",
+     0,
+     "list",
+     12,
+     "stringArgs",
+     2
+    ],
+    "target_data_indexes": [
+     0
+    ],
+    "expected_original": "泉の鍵",
+    "reference_kind": "database_selector"
+   },
+   {
+    "file": "maps/Room.json",
+    "path": [
+     "events",
+     0,
+     "pages",
+     0,
+     "list",
+     14,
+     "stringArgs",
+     0
+    ],
+    "target_data_indexes": [
+     0
+    ],
+    "expected_original": "<choice>泉の鍵|灯の鍵",
+    "reference_kind": "string_comparison"
+   }
+  ]
+ ],
+ "泉の鍵": [
+  "WOLFText",
+  true,
+  [
+   {
+    "file": "maps/Room.json",
+    "path": [
+     "events",
+     0,
+     "pages",
+     0,
+     "list",
+     12,
+     "stringArgs",
+     2
+    ],
+    "target_data_indexes": [
+     0
+    ],
+    "expected_original": "泉の鍵",
+    "reference_kind": "database_selector"
+   },
+   {
+    "file": "maps/Room.json",
+    "path": [
+     "events",
+     0,
+     "pages",
+     0,
+     "list",
+     14,
+     "stringArgs",
+     0
+    ],
+    "target_data_indexes": [
+     0
+    ],
+    "expected_original": "泉の鍵",
+    "reference_kind": "string_comparison"
+   }
+  ]
+ ]
+}

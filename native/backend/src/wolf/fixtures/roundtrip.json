@@ -1,0 +1,361 @@
+{
+  "game/Game.json": {
+    "Title": "冬祭り",
+    "TitlePlus": "",
+    "StartUpMsg": "",
+    "TitleMsg": "",
+    "MainFont": "Original",
+    "SubFonts": [
+      "A",
+      "B",
+      "C"
+    ]
+  },
+  "maps/Room.json": {
+    "events": [
+      {
+        "pages": [
+          {
+            "list": [
+              {
+                "code": 101,
+                "indent": 0,
+                "stringArgs": [
+                  "#今日は12/25です"
+                ],
+                "intArgs": [],
+                "index": 0
+              },
+              {
+                "code": 101,
+                "indent": 0,
+                "stringArgs": [
+                  "雪/月の夜"
+                ],
+                "intArgs": [],
+                "index": 1
+              },
+              {
+                "code": 101,
+                "indent": 0,
+                "stringArgs": [
+                  "Picture/鍵.png"
+                ],
+                "intArgs": [],
+                "index": 2
+              },
+              {
+                "code": 101,
+                "indent": 0,
+                "stringArgs": [
+                  "「ひらけ」を選ぶ"
+                ],
+                "intArgs": [],
+                "index": 3
+              },
+              {
+                "code": 112,
+                "indent": 0,
+                "stringArgs": [
+                  "ひらけ"
+                ],
+                "intArgs": [
+                  1,
+                  1600005
+                ],
+                "index": 4
+              },
+              {
+                "code": 101,
+                "indent": 0,
+                "stringArgs": [
+                  "<C>\\C[1]\\r[雪,ゆき]の朝\r\n@25\r\n風\r\n"
+                ],
+                "intArgs": [],
+                "index": 5
+              },
+              {
+                "code": 210,
+                "indent": 0,
+                "stringArgs": [
+                  "",
+                  "美しい朝"
+                ],
+                "intArgs": [
+                  500001,
+                  4112,
+                  0
+                ],
+                "index": 6
+              },
+              {
+                "code": 300,
+                "indent": 0,
+                "stringArgs": [
+                  "比較",
+                  "決定キー"
+                ],
+                "intArgs": [
+                  0,
+                  4112,
+                  0
+                ],
+                "index": 7
+              },
+              {
+                "code": 250,
+                "indent": 0,
+                "stringArgs": [
+                  "",
+                  "",
+                  "",
+                  ""
+                ],
+                "intArgs": [
+                  0,
+                  0,
+                  1,
+                  4608,
+                  1600011
+                ],
+                "index": 8
+              },
+              {
+                "code": 101,
+                "indent": 0,
+                "stringArgs": [
+                  "値:\\cself[11]"
+                ],
+                "intArgs": [],
+                "index": 9
+              },
+              {
+                "code": 250,
+                "indent": 0,
+                "stringArgs": [
+                  "",
+                  "",
+                  "",
+                  ""
+                ],
+                "intArgs": [
+                  0,
+                  0,
+                  2,
+                  4608,
+                  1600012
+                ],
+                "index": 10
+              },
+              {
+                "code": 112,
+                "indent": 0,
+                "stringArgs": [
+                  "内部キー"
+                ],
+                "intArgs": [
+                  1,
+                  1600012
+                ],
+                "index": 11
+              },
+              {
+                "code": 250,
+                "indent": 0,
+                "stringArgs": [
+                  "",
+                  "",
+                  "泉の鍵",
+                  ""
+                ],
+                "intArgs": [
+                  0,
+                  0,
+                  0,
+                  135680,
+                  1600013
+                ],
+                "index": 12
+              },
+              {
+                "code": 101,
+                "indent": 0,
+                "stringArgs": [
+                  "名前:\\cself[13]"
+                ],
+                "intArgs": [],
+                "index": 13
+              },
+              {
+                "code": 199,
+                "indent": 0,
+                "stringArgs": [
+                  "Scripts/本.txt",
+                  "Tables/台詞.csv"
+                ],
+                "intArgs": [],
+                "index": 14
+              },
+              {
+                "code": 213,
+                "indent": 0,
+                "stringArgs": [
+                  "END"
+                ],
+                "intArgs": [],
+                "index": 15
+              },
+              {
+                "code": 101,
+                "indent": 0,
+                "stringArgs": [
+                  "届かない"
+                ],
+                "intArgs": [],
+                "index": 16
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "common/001.json": {
+    "id": 1,
+    "name": "表示",
+    "activation": {
+      "raw": 0,
+      "extra": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "arguments": [
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      ""
+    ],
+    "commands": [
+      {
+        "code": 101,
+        "indent": 0,
+        "stringArgs": [
+          "\\cself[5]"
+        ],
+        "intArgs": [],
+        "index": 0
+      }
+    ]
+  },
+  "common/002.json": {
+    "id": 2,
+    "name": "比較",
+    "activation": {
+      "raw": 0,
+      "extra": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "arguments": [
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      ""
+    ],
+    "commands": [
+      {
+        "code": 112,
+        "indent": 0,
+        "stringArgs": [
+          "はい"
+        ],
+        "intArgs": [
+          1,
+          1600005
+        ],
+        "index": 0
+      }
+    ]
+  },
+  "databases/DataBase.json": {
+    "types": [
+      {
+        "name": "道具",
+        "fields": [
+          {
+            "name": "名称",
+            "stringArgs": []
+          },
+          {
+            "name": "説明",
+            "stringArgs": []
+          },
+          {
+            "name": "分類",
+            "stringArgs": []
+          }
+        ],
+        "data": [
+          {
+            "name": "",
+            "data": [
+              {
+                "name": "名称",
+                "value": "泉の鍵"
+              },
+              {
+                "name": "説明",
+                "value": "白い花"
+              },
+              {
+                "name": "分類",
+                "value": "内部キー"
+              }
+            ]
+          },
+          {
+            "name": "",
+            "data": [
+              {
+                "name": "名称",
+                "value": "灯の鍵"
+              },
+              {
+                "name": "説明",
+                "value": "これは隠し文"
+              },
+              {
+                "name": "分類",
+                "value": "他のキー"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

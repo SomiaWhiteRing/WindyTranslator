@@ -135,11 +135,41 @@ pub(super) struct Encoded {
     pub text: String,
     pub controls: Vec<(String, String)>,
     edges: Vec<Value>,
+    wolf: Vec<(String, String)>,
+    optional: std::collections::BTreeSet<String>,
 }
 impl Encoded {
     pub fn new(text: &str, literals: &[String]) -> Self {
+        Self::build(text, literals, true)
+    }
+    pub fn for_row(text: &str, literals: &[String], meta: &Value) -> Self {
+        if !meta["wolf_codes"].is_array() {
+            return Self::new(text, literals);
+        }
+        let (short, wolf, optional) = crate::wolf::transport::mask(meta, text);
+        if wolf.is_empty() {
+            // An authoritative WOLF row can have no protected literals: for example a
+            // declaration whose exact comparison references will be synchronized on import.
+            // A catalog with no such contract still uses the legacy fail-closed mask.
+            return Self::new(
+                text,
+                if meta["wolf_protected_literals"].is_array() {
+                    &[]
+                } else {
+                    literals
+                },
+            );
+        }
+        let mut result = Self::build(&short, &[], false);
+        result.wolf = wolf;
+        result.optional = optional;
+        result
+    }
+    fn build(text: &str, literals: &[String], protect_legacy_short: bool) -> Self {
         let mut spans = tokens(text);
-        spans.extend(WOLF.find_iter(text).map(|m| (m.start(), m.as_str())));
+        if protect_legacy_short {
+            spans.extend(WOLF.find_iter(text).map(|m| (m.start(), m.as_str())));
+        }
         spans.extend(TAG.find_iter(text).map(|m| (m.start(), m.as_str())));
         for l in literals {
             if !l.is_empty() {
@@ -196,10 +226,19 @@ impl Encoded {
             text: out,
             controls,
             edges,
+            wolf: vec![],
+            optional: Default::default(),
         }
     }
     pub fn item(&self, id: usize, m: &Value, by_line: bool) -> Value {
         let mut r = json!({"id":id,"type":m["original_marker"],"speaker":m["speaker_id"]});
+        if !self.wolf.is_empty() {
+            r["preserve_runtime_tags"] =
+                json!("保留全部 [[W…]] 运行标记，顺序不可变。只允许省略 optional_tags 所列注音。");
+            if !self.optional.is_empty() {
+                r["optional_tags"] = json!(self.optional);
+            }
+        }
         if by_line {
             r["lines"] = json!(self.text.split('\n').collect::<Vec<_>>())
         } else {
@@ -248,7 +287,7 @@ impl Encoded {
         for (tag, literal) in &self.controls {
             restored = restored.replacen(tag, literal, 1)
         }
-        Ok(restored)
+        crate::wolf::transport::unmask(&restored, &self.wolf, &self.optional)
     }
 }
 
@@ -323,6 +362,7 @@ pub(super) fn fragments<'a>(
         .map(|(i, t)| i..i + t.len())
         .collect();
     spans.extend(WOLF.find_iter(text).map(|m| m.range()));
+    spans.extend(crate::wolf::transport::tag_ranges(text));
     for l in literals {
         if !l.is_empty() {
             spans.extend(text.match_indices(l).map(|(i, s)| i..i + s.len()))
@@ -615,5 +655,33 @@ mod migration_tests {
         std::fs::create_dir_all(fixture.path().join("js")).unwrap();
         std::fs::write(fixture.path().join("js/plugins.js"),r#"var $plugins=[{"name":"LL_StandingPictureBattle","status":true},{"name":"LL_StandingPicture","status":false}];"#).unwrap();
         assert_eq!(profile(fixture.path()), vec!["LL_StandingPictureBattle"]);
+    }
+}
+
+#[cfg(test)]
+mod wolf_requests {
+    use super::*;
+    #[test]
+    fn adjacent_plain_control_and_optional_wolf_ruby_take_distinct_paths() {
+        let a = "{{WINDY_WOLF_0_11111111}}";
+        let b = "{{WINDY_WOLF_1_22222222}}";
+        let source = format!(r"\!\C[2]{a}鍵{b}ひらけ");
+        let meta = json!({"wolf_codes":["JSON:x:[1]"],"wolf_transports":[{"version":2,"encoded":source,"tokens":[[a,"<C>",0,true,"alignment"],[b,"",0,false,"ruby"]]}],"wolf_protected_literals":["ひらけ"]});
+        let enc = Encoded::for_row(&source, &[], &meta);
+        assert_eq!(enc.wolf.len(), 3);
+        assert_eq!(enc.controls.len(), 1);
+        let optional = enc.optional.first().unwrap();
+        let changed = enc.text.replace(optional, "").replace('鍵', "钥");
+        let restored = enc.restore(&changed).unwrap();
+        assert!(restored.starts_with(r"\!\C[2]"));
+        assert!(restored.contains("ひらけ"));
+        super::super::validate(&meta, &source, &restored).unwrap();
+        for bad in [
+            changed.replace(&enc.wolf[0].0, ""),
+            changed.replace(&enc.controls[0].0, ""),
+            format!("{changed}{optional}{optional}"),
+        ] {
+            assert!(enc.restore(&bad).is_err());
+        }
     }
 }

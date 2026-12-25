@@ -175,7 +175,7 @@ pub fn chat(client: &ureq::Agent, cfg: &Value, system: &str, prompt: &str) -> Re
     ensure!(!content.trim().is_empty(), "接口未返回有效译文");
     Ok(content.into())
 }
-fn tokens(t: &str) -> Vec<(usize, &str)> {
+pub(crate) fn tokens(t: &str) -> Vec<(usize, &str)> {
     let bytes = t.as_bytes();
     let mut out = vec![];
     let mut i = 0;
@@ -229,6 +229,16 @@ fn tokens(t: &str) -> Vec<(usize, &str)> {
 static STRUCT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\\(?:[!.|^<>{}$\\]|(?:F{1,4}|F[1-8]|M{1,4}|M[1-8]|AA|FH)(?:\[|$))").unwrap()
 });
+/// The manual WOLF release path must validate semantic quality as well as receipts.
+/// Callers supply only comparison literals proven to be quoted in this row.
+pub(crate) fn wolf_release_quality(
+    source: &str,
+    target: &str,
+    cfg: &Value,
+    literals: &[String],
+) -> Result<()> {
+    protocol::quality(source, target, cfg, literals)
+}
 pub fn validate(meta: &Value, original: &str, value: &str) -> Result<()> {
     if meta["original_marker"] == "PictureText" {
         ensure!(!value.contains('\r'), "图片文字包含无效换行");
@@ -256,16 +266,7 @@ pub fn validate(meta: &Value, original: &str, value: &str) -> Result<()> {
             }
         }
     }
-    if meta.get("wolf_codes").is_some() {
-        static TAG: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\[\[W\d+:[0-9a-f]+\]\]").unwrap());
-        ensure!(
-            TAG.find_iter(original)
-                .map(|m| m.as_str())
-                .eq(TAG.find_iter(value).map(|m| m.as_str())),
-            "WOLF 控制标记不一致"
-        );
-    }
+    crate::wolf::transport::validate_row(meta, original, value)?;
     Ok(())
 }
 pub(crate) fn protect(text: &str) -> (String, Vec<(String, String)>) {
@@ -342,6 +343,7 @@ struct Translator<'a> {
     streak: AtomicU64,
     glossary: [Table; 2],
     literals: Vec<String>,
+    wolf_contracts: std::collections::BTreeMap<(String, String), Value>,
     profile: Vec<String>,
     checkpoints: PathBuf,
     run_id: String,
@@ -515,7 +517,13 @@ impl Translator<'_> {
         let enc = job
             .items
             .iter()
-            .map(|item| Encoded::new(s(&item.meta["text_to_translate"]), &self.literals))
+            .map(|item| {
+                Encoded::for_row(
+                    s(&item.meta["text_to_translate"]),
+                    &self.literals,
+                    &item.meta,
+                )
+            })
             .collect::<Vec<_>>();
         let mut queue = VecDeque::from([((0..enc.len()).collect::<Vec<_>>(), 0usize)]);
         let partial = self.cfg["retry_failed_items_only"] == true;
@@ -719,7 +727,7 @@ impl Translator<'_> {
                 joined.push_str(separator);
                 continue;
             }
-            let mut meta = item.meta.clone();
+            let mut meta = crate::wolf::transport::fragment_contract(&item.meta, part);
             meta["text_to_translate"] = (*part).into();
             meta["_fragment_mode"] = true.into();
             meta["_article_terms"] = json!(terms);
@@ -855,7 +863,16 @@ fn plan(
             .collect::<HashMap<_, _>>();
         let mut items = vec![];
         for key in keys {
-            let m = &doc[&key];
+            let mut live = doc[&key].clone();
+            if let Some(contract) = worker
+                .wolf_contracts
+                .get(&(file.replace('\\', "/"), key.clone()))
+            {
+                for (k, v) in map(contract) {
+                    live[k] = v.clone();
+                }
+            }
+            let m = &live;
             ensure!(m.is_object(), "缺少原文");
             let text = m["text_to_translate"].as_str().unwrap_or(&key);
             if let Some(id) = m["picture_id"].as_str() {
@@ -955,16 +972,11 @@ pub fn translate(
     if !summary["pending_review"].is_object() {
         summary["pending_review"] = json!({})
     }
-    let mut literals = vec![];
-    if p.engine == Engine::Wolf {
-        let state = object(&p.game.join(".windy_wolf/protected.json"))?;
-        literals.extend(
-            list(&state["literals"])
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned),
-        );
-    }
+    let (wolf_contracts, literals) = if p.engine == Engine::Wolf {
+        crate::wolf::project_contracts(p)?
+    } else {
+        Default::default()
+    };
     let worker = Translator {
         cfg,
         client: agent(cfg["request_timeout"].as_u64().unwrap_or(120)),
@@ -978,6 +990,7 @@ pub fn translate(
         paused: false.into(),
         streak: 0.into(),
         literals,
+        wolf_contracts,
         profile: protocol::profile(&p.game),
         glossary: dictionary::load(&dictionary::paths(config, &p.work, false)?)?,
         checkpoints: p.work.join("translation_parts"),

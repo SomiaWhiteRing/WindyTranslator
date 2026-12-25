@@ -162,7 +162,7 @@ pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
             continue;
         }
         if let Some(encoded) = line.strip_prefix("@WOLF ") {
-            pending = Some(wolf_code(encoded)?);
+            ensure!(pending.is_none(),"WOLF 重复元数据"); pending = Some(wolf_code(encoded)?);
             seen = true;
             continue;
         }
@@ -216,6 +216,7 @@ pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
         } else if i < lines.len() {
             end += 1
         }
+        if wolf_required && block {ensure!(end<lines.len(),"WOLF 条目未终止");}
         while i < end {
             let stop = if multi { end } else { i + 1 };
             let span = offsets[i]..offsets[stop];
@@ -260,6 +261,7 @@ pub(crate) fn catalog_rows(
 ) -> Result<serde_json::Map<String, Value>> {
     let source = raw.replace("\r\n", "\n").replace('\r', "\n");
     let blocks = parse(&source, wolf).with_context(|| name.to_string())?;
+    let contracts=if wolf{crate::wolf::source_metadata(&source)?}else{Default::default()};
     let indexed = blocks.iter().any(|b| b.picture.is_some());
     let mut rows = serde_json::Map::new();
     for (i, b) in blocks.into_iter().enumerate() {
@@ -278,6 +280,7 @@ pub(crate) fn catalog_rows(
             );
         }
         let row=rows.entry(&b.key).or_insert_with(||json!({"text_to_translate":b.text,"original_marker":b.marker,"speaker_id":b.speaker}));
+        if let Some(w)=contracts.get(&b.key){for(k,v)in w.as_object().unwrap(){row[k]=v.clone();}}
         if let Some(id) = b.picture {
             row["picture_id"] = id.into();
             let receipt = &layout["source_proofs"][id]["field_identity_sha256"];
@@ -359,10 +362,10 @@ pub fn create(paths: &Paths) -> Result<usize> {
             docs[name] = Value::Object(rows);
         }
     }
-    save(&paths.source, &docs)?;
     let mut conf = object(&paths.settings())?;
     let record = &mut conf["game_paths"][&paths.key];
-    if record["picture_catalog_pending"] == true {
+    let pending = record["picture_catalog_pending"] == true;
+    if pending {
         if record["picture_text_scan_schema"].as_i64()
             == Some(crate::legacy_picture::runtime::SCHEMA)
         {
@@ -375,7 +378,18 @@ pub fn create(paths: &Paths) -> Result<usize> {
             .as_object_mut()
             .unwrap()
             .remove("picture_catalog_pending");
-        save(&paths.settings(), &conf)?;
+    }
+    if paths.engine == Engine::Rm && paths.game.join("StringScripts_Origin").is_dir() {
+        // The catalog and origin must be bound in one transaction: Works is
+        // named by the folder basename and can outlive a replaced game.
+        conf["supplement_catalog_origin"] = crate::supplement::identity(paths)?;
+        crate::project::commit(std::collections::BTreeMap::from([
+            (paths.source.clone(), serde_json::to_vec_pretty(&docs)?),
+            (paths.settings(), serde_json::to_vec_pretty(&conf)?),
+        ]))?;
+    } else {
+        save(&paths.source, &docs)?;
+        if pending { save(&paths.settings(), &conf)?; }
     }
     Ok(total)
 }
@@ -468,7 +482,9 @@ pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
     let _lock = paths.lock()?;
     ensure!(selected.is_file(), "翻译 JSON 不存在");
-    let values = object(selected)?;
+    let mut values = object(selected)?;
+    if paths.engine==Engine::Wolf { crate::wolf::normalize_catalog_paths(&mut values)?; }
+    if paths.engine==Engine::Wolf{crate::wolf::release_check(paths,&values)?;}
     for (file, rows) in values.as_object().unwrap() {
         ensure!(
             child(&paths.game.join("StringScripts_Origin"), file)?.is_file(),
@@ -496,6 +512,7 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
     let files = files(&stage)?;
     for file in &files {
         let name = file.strip_prefix(&stage)?.to_string_lossy();
+        let name=if paths.engine==Engine::Wolf { std::borrow::Cow::Owned(name.replace('\\',"/")) } else { name };
         let src = read(file)?;
         for b in parse(&src, false)? {
             let entry = &values[name.as_ref()][&b.key];
@@ -572,6 +589,7 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
     let mut applied = 0;
     for file in files {
         let name = file.strip_prefix(&stage)?.to_string_lossy();
+        let name=if paths.engine==Engine::Wolf { std::borrow::Cow::Owned(name.replace('\\',"/")) } else { name };
         let src = read(&file)?;
         let (output, n) = patch_with_format(
             &src,

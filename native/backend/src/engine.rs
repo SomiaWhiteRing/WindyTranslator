@@ -113,17 +113,119 @@ fn codec(code: &str) -> Result<&'static encoding_rs::Encoding> {
         _ => bail!("编码无效：{code}"),
     })
 }
-fn ini(path: &Path, code: &str) -> Result<String> {
-    if !path.exists() {
+pub(crate) fn compatible(c: char) -> char {
+    match c {
+        '・' => '·',
+        'ー' | '—' => '―',
+        '♪' | '~' => '～',
+        '⋯' => '…',
+        '≫' => '》',
+        '≪' => '《',
+        '⇒' => '→',
+        _ => c,
+    }
+}
+
+/// Encoding= describes game data, not necessarily the encoding of the INI itself.
+pub(crate) fn ini(path: &Path, code: &str) -> Result<String> {
+    if !path.is_file() {
         return Ok(String::new());
     }
     let bytes = fs::read(path)?;
-    if let Ok(v) = std::str::from_utf8(&bytes) {
-        return Ok(v.trim_start_matches('\u{feff}').to_string());
+    if let Some(b) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        return Ok(std::str::from_utf8(b)
+            .context("RPG_RT.ini 的 UTF-8 BOM 与正文不符")?
+            .to_owned());
     }
-    let (v, _, errors) = codec(code)?.decode(&bytes);
-    ensure!(!errors, "RPG_RT.ini 解码失败");
-    Ok(v.into_owned())
+    if let Ok(v) = std::str::from_utf8(&bytes) {
+        return Ok(v.to_owned());
+    }
+    let raw = String::from_utf8_lossy(&bytes);
+    let hint = ini_value(&raw, "EasyRPG", "Encoding").unwrap_or("").trim();
+    let mut seen = std::collections::HashSet::new();
+    let mut choices = [
+        code, hint, "932", "936", "950", "949", "874", "1252", "1250", "1251",
+    ]
+    .into_iter()
+    .filter(|id| seen.insert(*id))
+    .filter_map(|id| {
+        let text = codec(id)
+            .ok()?
+            .decode_without_bom_handling_and_without_replacement(&bytes)?;
+        Some((text, id))
+    });
+    let (first, id) = choices.next().context("RPG_RT.ini 解码失败")?;
+    let half = |v: &str| v.chars().any(|c| ('｡'..='ﾟ').contains(&c));
+    let kana = |v: &str| {
+        v.chars()
+            .filter(|c| matches!(c,'ぁ'..='ゖ'|'ァ'..='ヺ'))
+            .count()
+    };
+    if id != hint && half(&first) {
+        if let Some((v, _)) =
+            choices.find(|(v, k)| *k == hint && !half(v) && kana(v) > kana(&first))
+        {
+            return Ok(v.into_owned());
+        }
+    }
+    Ok(first.into_owned())
+}
+
+pub(crate) fn ini_value<'a>(raw: &'a str, section: &str, key: &str) -> Option<&'a str> {
+    let mut active = false;
+    for line in raw.lines() {
+        let stripped = line.trim();
+        if let Some(name) = stripped.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+            active = name.trim().eq_ignore_ascii_case(section);
+        } else if active {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Only the original, root-level Japanese notes are eligible. Unrepresentable
+/// text is kept byte-for-byte and reported instead of substituting '?'.
+fn convert_notes(game: &Path, out: &Events) -> Result<()> {
+    let mut changes = BTreeMap::new();
+    for entry in fs::read_dir(game)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file()
+            || !path
+                .extension()
+                .is_some_and(|v| v.eq_ignore_ascii_case("txt"))
+        {
+            continue;
+        }
+        let raw = fs::read(&path)?;
+        if std::str::from_utf8(&raw).is_ok() || raw.contains(&0) {
+            continue;
+        }
+        for enc in [encoding_rs::SHIFT_JIS, encoding_rs::EUC_JP] {
+            let Some(text) = enc.decode_without_bom_handling_and_without_replacement(&raw) else {
+                continue;
+            };
+            if !text.chars().any(|c| matches!(c,'ぁ'..='ゖ'|'ァ'..='ヺ')) {
+                continue;
+            }
+            let (bytes, _, loss) = encoding_rs::GBK.encode(&text);
+            if loss {
+                out.log(&format!(
+                    "说明文件含 GBK 不能表示的字符，保留原始字节：{}",
+                    path.display()
+                ));
+            } else if bytes.as_ref() != raw {
+                changes.insert(path, bytes.into_owned());
+            }
+            break;
+        }
+    }
+    commit(changes)
 }
 fn set_ini(text: &str, section: &str, key: &str, value: &str) -> String {
     let mut result = Vec::new();
@@ -349,7 +451,7 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
             rewrite(modules, stage, &args, false)
         },
     )?;
-    let mut inventory = supplement::inventory(p, &full, scope)?;
+    let mut inventory = supplement::inventory(p, modules, &full, code)?;
     let picture_folder = stage.join("WindyPictureText");
     let japanese = crate::legacy_picture::runtime::japanese_source(
         cfg["translate_config"]["source_language"]
@@ -373,17 +475,18 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
     let scripts = stage.join("StringScripts");
     ensure!(scripts.is_dir(), "RPGRewriter 未生成 StringScripts");
     {
-        if let Some((_, title)) = ini(&p.game.join("RPG_RT.ini"), code)?
-            .lines()
-            .filter_map(|l| l.split_once('='))
-            .find(|x| x.0.trim().eq_ignore_ascii_case("GameTitle"))
-        {
+        if let Some(title) = ini_value(
+            &ini(&p.game.join("RPG_RT.ini"), code)?,
+            "RPG_RT",
+            "GameTitle",
+        ) {
             if scope["game_title"] == true {
                 fs::write(
                     scripts.join("title.txt"),
                     format!("#GameTitle#\r\n{}\r\n", title.trim()),
                 )?;
-            } else {
+            }
+            if !title.trim().is_empty() {
                 inventory["missing"]["game_title"]["title.txt"] =
                     json!([["", "", "GameTitle", title.trim()]]);
             }
@@ -397,12 +500,9 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
         crate::legacy_picture::runtime::lcf_identity(p)? == lcf_snapshot,
         "实际帧/源工程在导出时变化，请重试"
     );
+    supplement::subtract_existing(&mut inventory, &scripts)?;
     publish(p, &scripts)?;
-    if let Ok(time) = fs::metadata(p.game.join("StringScripts_Origin"))?.created() {
-        if let Ok(duration) = time.duration_since(std::time::UNIX_EPOCH) {
-            inventory["origin"][1] = (duration.as_nanos() as u64).into();
-        }
-    }
+    inventory["origin"] = supplement::identity(p)?;
     save(&p.work.join("extraction_inventory.json"), &inventory)?;
     save(&p.pictures.join("inventory.json"), &records)?;
     let mut settings = object(&p.settings())?;
@@ -497,7 +597,8 @@ fn rename(p: &Paths, modules: &Path, code: &str, out: &Events) -> Result<()> {
             resources.push(folder);
         }
     }
-    let staged_sources = snapshot.as_ref()
+    let staged_sources = snapshot
+        .as_ref()
         .map(|_| crate::legacy_picture::runtime::capture_stage_rename_sources(stage))
         .transpose()?;
     rewrite(
@@ -673,21 +774,29 @@ fn import(
     let scripts = dir.join("StringScripts");
     scripts::copy_tree(&p.scripts, &scripts)?;
     let mut changes = BTreeMap::new();
-    let mut chars = std::collections::BTreeSet::new();
+    // Kai and the staged writer must see the same actual text. The structural
+    // prefix/suffix, event headers, resource names and comments are not text.
+    let mut chars = std::collections::BTreeSet::from([' ', '\\']);
     for f in scripts::files(&scripts)? {
         let raw = read(&f)?;
-        let mut stripped = String::new();
+        let mut staged = String::with_capacity(raw.len());
         let mut last = 0;
-        for b in scripts::parse(&raw, false)? {
-            if b.picture.is_some() {
-                stripped.push_str(&raw[last..b.span.start]);
-                last = b.span.end;
+        for block in scripts::parse(&raw, false)? {
+            staged.push_str(&raw[last..block.span.start]);
+            if block.picture.is_none() {
+                for c in raw[block.span.clone()].chars() {
+                    let c = if target == "65001" { c } else { compatible(c) };
+                    staged.push(c);
+                    if !matches!(c, '\r' | '\n') {
+                        chars.insert(c);
+                    }
+                }
             }
+            last = block.span.end;
         }
-        stripped.push_str(&raw[last..]);
-        chars.extend(stripped.chars());
-        if last != 0 {
-            fs::write(f, stripped)?;
+        staged.push_str(&raw[last..]);
+        if staged != raw {
+            fs::write(f, staged)?;
         }
     }
     if p.scripts.join("PictureText/layout.json").exists() {
@@ -811,6 +920,16 @@ fn import(
             text = set_ini(&text, "RPG_RT", "GameTitle", title);
         }
     }
+    if target != "65001" {
+        if let Some(title) = ini_value(&text, "RPG_RT", "GameTitle") {
+            text = set_ini(
+                &text,
+                "RPG_RT",
+                "GameTitle",
+                &title.chars().map(compatible).collect::<String>(),
+            );
+        }
+    }
     text = set_ini(
         &set_ini(&text, "RPG_RT", "FullPackageFlag", "1"),
         "EasyRPG",
@@ -819,7 +938,13 @@ fn import(
     );
     let (encoded, _, bad) = codec(target)?.encode(&text);
     ensure!(!bad, "标题无法编码");
-    changes.insert(file, encoded.into_owned());
+    let mut ini_bytes = if target == "65001" {
+        b"\xef\xbb\xbf".to_vec()
+    } else {
+        Vec::new()
+    };
+    ini_bytes.extend_from_slice(&encoded);
+    changes.insert(file, ini_bytes);
     let meta = p.game.join("language/default/meta.ini");
     let old = if meta.exists() {
         read(&meta)?
@@ -851,20 +976,73 @@ pub fn task(
     out: &Events,
 ) -> Result<()> {
     if name == "start_game" {
-        let program = match p.engine {
-            Engine::Rm => modules.join("EasyRPG/Player.exe"),
-            _ => p.game.join("Game.exe"),
+        let local = p.game.join("Player.exe");
+        let _lock = p.lock()?;
+        let persisted = object(&p.settings())?;
+        let profile = if persisted.as_object().is_some_and(|m| m.is_empty()) {
+            settings
+        } else {
+            &persisted
         };
-        Command::new(program).current_dir(&p.game).spawn()?;
+        let src = s(&profile["game_paths"][&p.key]["source_encoding"]);
+        let bundled = modules.join("EasyRPG/Player.exe");
+        let utf8 = p.engine == Engine::Rm
+            && if bundled.is_file() {
+                // A current game can have replaced bytes at the same path.
+                // Do not use an obsolete profile to launch a legacy interpreter
+                // for UTF-8 data. A detection error must not launch a player.
+                detect_encoding(p, modules)? == "65001"
+            } else {
+                // A legacy game with a previously registered encoding may still
+                // have only its own native executable, as in the Python path.
+                // Without a detector, never guess an unknown encoding.
+                ensure!(
+                    !src.is_empty() && src != "auto",
+                    "缺少兼容播放器且无法确认当前游戏的数据编码"
+                );
+                src == "65001"
+            };
+        let program = if utf8 {
+            [local, bundled]
+                .into_iter()
+                .find(|f| f.is_file())
+                .context("UTF-8 游戏需要工程内或随附的兼容 Player.exe；未启动 RPG_RT.exe。")?
+        } else {
+            [local, p.game.join("Game.exe"), p.game.join("RPG_RT.exe")]
+                .into_iter()
+                .find(|f| f.is_file())
+                .context("未在游戏目录中找到 Player.exe、Game.exe 或 RPG_RT.exe。")?
+        };
+        Command::new(&program)
+            .current_dir(&p.game)
+            .spawn()
+            .with_context(|| format!("启动游戏失败：{}", program.display()))?;
         return Ok(());
     }
     let _lock = p.lock()?;
     if p.engine != Engine::Rm {
         return crate::other::task(name, p, modules, out);
     }
+    // Read the persisted project profile under the same lock as the task.
+    // The empty fallback only covers a yet-to-be-persisted explicit profile.
+    let persisted = object(&p.settings())?;
+    let settings = if persisted.as_object().is_some_and(|m| m.is_empty()) {
+        settings
+    } else {
+        &persisted
+    };
     let code = s(&settings["game_paths"][&p.key]["source_encoding"]);
-    let src = if code == "auto" || code.is_empty() {
-        detect_encoding(p, modules)?
+    let src = if name == "initialize" || code == "auto" || code.is_empty() {
+        let actual = detect_encoding(p, modules)?;
+        if name == "initialize" && actual != code {
+            // Easy flow uses the same initialization and reloads the saved
+            // profile before export. Existing optional-field/picture metadata
+            // and unrelated path profiles are left intact.
+            let mut updated = settings.clone();
+            updated["game_paths"][&p.key]["source_encoding"] = actual.clone().into();
+            save(&p.settings(), &updated)?;
+        }
+        actual
     } else {
         code.to_owned()
     };
@@ -876,6 +1054,9 @@ pub fn task(
     match name {
         "initialize" => {
             install_rtp(p, modules, cfg)?;
+            if settings["output_settings"]["mode"] == "legacy" && src == "932" {
+                convert_notes(&p.game, out)?;
+            }
             let player = p.game.join("Player.exe");
             if !player.exists() {
                 fs::copy(modules.join("EasyRPG/Player.exe"), player)?;
