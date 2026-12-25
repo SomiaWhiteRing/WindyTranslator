@@ -177,7 +177,7 @@ impl Session {
                     .filter(|(_, v)| **v == true)
                     .map(|(k, _)| k.clone())
                     .collect::<Vec<_>>();
-                supplement::apply(self.paths()?, &selected)?;
+                supplement::apply(self.paths()?, &selected, &self.project()?.supplement_origin)?;
                 self.reload()?;
                 self.out.status("补充提取完成。");
                 return Ok(());

@@ -133,6 +133,8 @@ impl Server {
                     }
                     Err(e) => panic!("{e}"),
                 };
+                // Keep accept cancellable, but read the complete HTTP request.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(4)))
                     .unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use crate::wolf::font_files::{self, Candidate};
 use std::collections::BTreeSet;
 
 #[cfg(windows)]
@@ -45,15 +46,29 @@ pub struct Fonts {
     selected: [usize; 4],
     sample: String,
     size: i32,
-    available: Vec<String>,
+    available: Vec<Candidate>,
+    checks: String,
+    required: BTreeSet<char>,
 }
 impl Fonts {
-    pub fn load(p: &Paths) -> Result<Option<Self>> {
+    pub fn load(p: &Paths, modules: &Path) -> Result<Option<Self>> {
         let folder = p.game.join(".windy_wolf");
-        let data = object(&folder.join("original_json/game/Game.json"))?;
-        if data["MainFont"].as_str().is_none() {
+        if !p.game.join("Data/BasicData/Game.dat").is_file() {
             return Ok(None);
         }
+        let tmp = tempfile::tempdir_in(&p.game)?;
+        let snap = tmp.path().join("current");
+        wolf::run(modules, "dump", &p.game.join("Data"), &snap, None)?;
+        let actual = object(&snap.join("game/Game.json"))?;
+        if !actual["MainFont"].is_string() {
+            return Ok(None);
+        }
+        let source = object(&folder.join("original_json/game/Game.json"))?;
+        let data = if source["MainFont"].is_string() {
+            source
+        } else {
+            actual.clone()
+        };
         let manifest = object(&folder.join("manifest.json"))?;
         let revision = &manifest["font_revision"];
         let mut original: [String; 4] = [
@@ -65,34 +80,83 @@ impl Fonts {
         if let Ok(slots) = serde_json::from_value(revision["original_slots"].clone()) {
             original = slots;
         }
-        let mut current = original.clone();
-        for (slot, item) in current.iter_mut().zip(list(&revision["applied_slots"])) {
-            if let Some(value) = item["family"].as_str().or_else(|| item.as_str()) {
-                *slot = value.into();
+        let current: [String; 4] = [
+            s(&actual["MainFont"]).into(),
+            s(&actual["SubFonts"][0]).into(),
+            s(&actual["SubFonts"][1]).into(),
+            s(&actual["SubFonts"][2]).into(),
+        ];
+        let mut available = font_files::discover(p, modules, &installed())?;
+        for name in original.iter().chain(&current).filter(|n| !n.is_empty()) {
+            if !available.iter().any(|c| c.family == *name) {
+                available.push(Candidate {
+                    family: name.to_owned(),
+                    kind: "current",
+                    files: vec![],
+                })
             }
         }
-        let mut names = installed();
-        names.extend(
-            original
-                .iter()
-                .chain(&current)
-                .filter(|n| !n.is_empty())
-                .cloned(),
-        );
-        Ok(Some(Self{original,current,selected:[0;4],sample:"中文：风雪之夜，勇者获得新技能。  日本語：風雪の夜、勇者は新しい技を覚えた。  ABC 123".into(),size:12,available:names.into_iter().collect()}))
+        let sample =
+            "中文：风雪之夜，勇者获得新技能。  日本語：風雪の夜、勇者は新しい技を覚えた。  ABC 123"
+                .to_string();
+        let required = font_files::required(p, &sample);
+        let mut obj = Self {
+            original,
+            current,
+            selected: [0; 4],
+            sample,
+            size: 12,
+            available,
+            checks: String::new(),
+            required,
+        };
+        obj.checks = font_files::verify_managed(p, revision)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        Ok(Some(obj))
     }
     fn values(&self) -> [String; 4] {
         std::array::from_fn(|i| match self.selected[i] {
             0 => self.current[i].clone(),
             1 => String::new(),
-            j => self.available[j - 2].clone(),
+            j => self.available[j - 2].family.clone(),
         })
     }
     pub fn send(&self, out: &Events) {
         let mut opts = vec!["保持当前字体".into(), "清空槽位".into()];
-        opts.extend(self.available.iter().map(|v| format!("[系统] {v}")));
+        opts.extend(self.available.iter().map(|v| {
+            format!(
+                "[{}] {}",
+                match v.kind {
+                    "module" => "随附",
+                    "game" => "游戏",
+                    "current" => "当前",
+                    _ => "系统",
+                },
+                v.family
+            )
+        }));
         let values = self.values();
-        out.push(json!({"event":"fonts","slots":["主字体  font[0]","二号字体  font[1]","三号字体  font[2]","四号字体  font[3]"],"choices":[opts,opts,opts,opts],"selected":self.selected,"families":values,"original":self.original.each_ref().map(|v|if v.is_empty(){"未设置"}else{v.as_str()}),"sample":self.sample,"size":self.size,"status":format!("已加载 {} 个字体选项",self.available.len()),"enabled":!values[0].is_empty()}));
+        let mut details = vec![format!("已加载 {} 个字体选项", self.available.len())];
+        for (i, f) in values.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+            if let Some(c) = self.available.iter().find(|c| c.family == *f) {
+                match font_files::coverage(c, &self.required) {
+                    Ok(v) if !v.is_empty() => details.push(format!(
+                        "槽 {} 缺 {} 个字：{}",
+                        i + 1,
+                        v.len(),
+                        v.iter().take(15).collect::<String>()
+                    )),
+                    Err(_) => details.push(format!("槽 {} 无法验证字形", i + 1)),
+                    _ => {}
+                }
+            }
+        }
+        if !self.checks.is_empty() {
+            details.push(self.checks.clone());
+        }
+        out.push(json!({"event":"fonts","slots":["主字体  font[0]","二号字体  font[1]","三号字体  font[2]","四号字体  font[3]"],"choices":[opts,opts,opts,opts],"selected":self.selected,"families":values,"original":self.original.each_ref().map(|v|if v.is_empty(){"未设置"}else{v.as_str()}),"sample":self.sample,"size":self.size,"status":details.join("；"),"enabled":!values[0].is_empty()}));
     }
     pub fn handle(&mut self, p: &Paths, modules: &Path, m: &Value, out: &Events) -> Result<()> {
         match s(&m["name"]) {
@@ -107,7 +171,7 @@ impl Fonts {
                     self.selected[i] = self
                         .available
                         .iter()
-                        .position(|f| f == &self.original[i])
+                        .position(|f| f.family == self.original[i])
                         .map(|n| n + 2)
                         .unwrap_or(1);
                 }
@@ -115,6 +179,7 @@ impl Fonts {
             "sample" => {
                 self.sample = s(&m["value"]).into();
                 self.size = raster::num(&m["size"]).clamp(8, 48);
+                self.required = font_files::required(p, &self.sample);
             }
             "apply" => {
                 let _lock = p.lock()?;
@@ -130,12 +195,34 @@ impl Fonts {
                 data["MainFont"] = values[0].clone().into();
                 data["SubFonts"] = json!(values[1..]);
                 save(&path, &data)?;
-                wolf::apply(p, modules, &snapshot)?;
                 let file = folder.join("manifest.json");
                 let mut manifest = object(&file)?;
-                manifest["font_revision"]["original_slots"] = json!(self.original);
-                manifest["font_revision"]["applied_slots"] = json!(values);
-                save(&file, &manifest)?;
+                let mut ack: BTreeSet<String> = serde_json::from_value(
+                    manifest["font_revision"]["system_font_copy_ack"].clone(),
+                )
+                .unwrap_or_default();
+                let choices: [Option<&Candidate>; 4] = std::array::from_fn(|i| {
+                    self.selected[i]
+                        .checked_sub(2)
+                        .and_then(|j| self.available.get(j))
+                });
+                for c in choices.iter().flatten().filter(|c| c.kind == "system") {
+                    if !ack.contains(&c.family) {
+                        ensure!(engine::confirm("复制系统字体",&format!("将 {} 的字体文件复制到游戏目录。请先确认有权复制与分发该字体。继续？",c.family)),"未授权复制系统字体");
+                        ack.insert(c.family.clone());
+                    }
+                }
+                let (mut extra, mut revision) =
+                    font_files::copy_plan(p, &manifest, &choices, &values, &ack)?;
+                revision["original_slots"] = json!(self.original);
+                manifest["font_revision"] = revision;
+                extra.insert(file.clone(), serde_json::to_vec_pretty(&manifest)?);
+                wolf::apply_extra(p, modules, &snapshot, extra)?;
+                font_files::verify_managed(p, &manifest["font_revision"])?;
+                self.checks = font_files::retire(p, &mut manifest, &file)
+                    .err()
+                    .map(|e| format!("已应用；旧字体未清理：{e}"))
+                    .unwrap_or_default();
                 self.current = values;
                 self.selected = [0; 4];
             }

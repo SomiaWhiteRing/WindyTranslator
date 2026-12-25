@@ -153,6 +153,8 @@ impl Server {
     }
 }
 fn read_request(s: &TcpStream) -> Value {
+    // Accept may inherit nonblocking mode on Windows; only the listener polls.
+    s.set_nonblocking(false).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
     let mut r = BufReader::new(s);
     let mut len = None;

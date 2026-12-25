@@ -1,0 +1,797 @@
+[
+  {
+    "file": "common/001.json",
+    "path": [
+      "commands",
+      0,
+      "stringArgs",
+      0
+    ],
+    "marker": "Message",
+    "value": "{{WINDY_WOLF_0_7da40546}}",
+    "m": {
+      "kind": "json",
+      "file": "common/001.json",
+      "path": [
+        "commands",
+        0,
+        "stringArgs",
+        0
+      ],
+      "marker": "Message",
+      "wolf_code": "JSON:common/001.json:[\"commands\",0,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": "",
+      "wolf_transport": {
+        "version": 2,
+        "tokens": [
+          [
+            "{{WINDY_WOLF_0_7da40546}}",
+            "\\cself[5]",
+            0,
+            true,
+            "control"
+          ]
+        ],
+        "encoded": "{{WINDY_WOLF_0_7da40546}}"
+      }
+    }
+  },
+  {
+    "file": "common/002.json",
+    "path": [
+      "commands",
+      0,
+      "stringArgs",
+      0
+    ],
+    "marker": "WOLFLogic",
+    "value": "はい",
+    "m": {
+      "kind": "json",
+      "file": "common/002.json",
+      "path": [
+        "commands",
+        0,
+        "stringArgs",
+        0
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "comparison",
+      "wolf_code": "JSON:common/002.json:[\"commands\",0,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "databases/DataBase.json",
+    "path": [
+      "types",
+      0,
+      "data",
+      0,
+      "data",
+      0,
+      "value"
+    ],
+    "marker": "WOLFText",
+    "value": "泉の鍵",
+    "m": {
+      "kind": "json",
+      "file": "databases/DataBase.json",
+      "path": [
+        "types",
+        0,
+        "data",
+        0,
+        "data",
+        0,
+        "value"
+      ],
+      "marker": "WOLFText",
+      "identifier_namespace": [
+        "database.json",
+        0
+      ],
+      "identifier_record": [
+        "database.json",
+        0,
+        0
+      ],
+      "identifier_collision_policy": "name_referenced",
+      "identifier_translation_policy": "name_closed",
+      "identifier_missing_names": [],
+      "identifier_reference_complete": true,
+      "identifier_references": [
+        {
+          "file": "maps/Room.json",
+          "path": [
+            "events",
+            0,
+            "pages",
+            0,
+            "list",
+            12,
+            "stringArgs",
+            2
+          ],
+          "target_data_indexes": [
+            0
+          ],
+          "expected_original": "泉の鍵",
+          "reference_kind": "database_selector"
+        }
+      ],
+      "wolf_code": "JSON:databases/DataBase.json:[\"types\",0,\"data\",0,\"data\",0,\"value\"]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "databases/DataBase.json",
+    "path": [
+      "types",
+      0,
+      "data",
+      0,
+      "data",
+      1,
+      "value"
+    ],
+    "marker": "WOLFText",
+    "value": "白い花",
+    "m": {
+      "kind": "json",
+      "file": "databases/DataBase.json",
+      "path": [
+        "types",
+        0,
+        "data",
+        0,
+        "data",
+        1,
+        "value"
+      ],
+      "marker": "WOLFText",
+      "wolf_code": "JSON:databases/DataBase.json:[\"types\",0,\"data\",0,\"data\",1,\"value\"]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "databases/DataBase.json",
+    "path": [
+      "types",
+      0,
+      "data",
+      0,
+      "data",
+      2,
+      "value"
+    ],
+    "marker": "WOLFLogic",
+    "value": "内部キー",
+    "m": {
+      "kind": "json",
+      "file": "databases/DataBase.json",
+      "path": [
+        "types",
+        0,
+        "data",
+        0,
+        "data",
+        2,
+        "value"
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "identifier",
+      "wolf_code": "JSON:databases/DataBase.json:[\"types\",0,\"data\",0,\"data\",2,\"value\"]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "databases/DataBase.json",
+    "path": [
+      "types",
+      0,
+      "data",
+      1,
+      "data",
+      0,
+      "value"
+    ],
+    "marker": "WOLFLogic",
+    "value": "灯の鍵",
+    "m": {
+      "kind": "json",
+      "file": "databases/DataBase.json",
+      "path": [
+        "types",
+        0,
+        "data",
+        1,
+        "data",
+        0,
+        "value"
+      ],
+      "marker": "WOLFLogic",
+      "identifier_namespace": [
+        "database.json",
+        0
+      ],
+      "identifier_record": [
+        "database.json",
+        0,
+        1
+      ],
+      "identifier_collision_policy": "name_referenced",
+      "identifier_translation_policy": "name_closed",
+      "identifier_missing_names": [],
+      "identifier_reference_complete": false,
+      "identifier_references": [],
+      "logic_role": "identifier",
+      "wolf_code": "JSON:databases/DataBase.json:[\"types\",0,\"data\",1,\"data\",0,\"value\"]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "databases/DataBase.json",
+    "path": [
+      "types",
+      0,
+      "data",
+      1,
+      "data",
+      1,
+      "value"
+    ],
+    "marker": "WOLFLogic",
+    "value": "これは隠し文",
+    "m": {
+      "kind": "json",
+      "file": "databases/DataBase.json",
+      "path": [
+        "types",
+        0,
+        "data",
+        1,
+        "data",
+        1,
+        "value"
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "identifier",
+      "wolf_code": "JSON:databases/DataBase.json:[\"types\",0,\"data\",1,\"data\",1,\"value\"]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "databases/DataBase.json",
+    "path": [
+      "types",
+      0,
+      "data",
+      1,
+      "data",
+      2,
+      "value"
+    ],
+    "marker": "WOLFLogic",
+    "value": "他のキー",
+    "m": {
+      "kind": "json",
+      "file": "databases/DataBase.json",
+      "path": [
+        "types",
+        0,
+        "data",
+        1,
+        "data",
+        2,
+        "value"
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "identifier",
+      "wolf_code": "JSON:databases/DataBase.json:[\"types\",0,\"data\",1,\"data\",2,\"value\"]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "game/Game.json",
+    "path": [
+      "Title"
+    ],
+    "marker": "Message",
+    "value": "冬祭り",
+    "m": {
+      "kind": "json",
+      "file": "game/Game.json",
+      "path": [
+        "Title"
+      ],
+      "wolf_code": "JSON:game/Game.json:[\"Title\"]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      0,
+      "stringArgs",
+      0
+    ],
+    "marker": "Message",
+    "value": "#今日は12/25です",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        0,
+        "stringArgs",
+        0
+      ],
+      "marker": "Message",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",0,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      1,
+      "stringArgs",
+      0
+    ],
+    "marker": "Message",
+    "value": "雪/月の夜",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        1,
+        "stringArgs",
+        0
+      ],
+      "marker": "Message",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",1,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      2,
+      "stringArgs",
+      0
+    ],
+    "marker": "WOLFLogic",
+    "value": "Picture/鍵.png",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        2,
+        "stringArgs",
+        0
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "resource",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",2,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      3,
+      "stringArgs",
+      0
+    ],
+    "marker": "Message",
+    "value": "「ひらけ」を選ぶ",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        3,
+        "stringArgs",
+        0
+      ],
+      "marker": "Message",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",3,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      4,
+      "stringArgs",
+      0
+    ],
+    "marker": "WOLFLogic",
+    "value": "ひらけ",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        4,
+        "stringArgs",
+        0
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "comparison",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",4,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      5,
+      "stringArgs",
+      0
+    ],
+    "marker": "Message",
+    "value": "{{WINDY_WOLF_0_529543d6}}{{WINDY_WOLF_1_54b2c9bc}}雪{{WINDY_WOLF_2_3eaa48fc}}の朝{{WINDY_WOLF_3_01ba4719}}{{WINDY_WOLF_4_8125c0ee}}{{WINDY_WOLF_5_01ba4719}}風",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        5,
+        "stringArgs",
+        0
+      ],
+      "marker": "Message",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",5,\"stringArgs\",0]",
+      "newline": "\r\n",
+      "suffix": "\r\n",
+      "wolf_transport": {
+        "version": 2,
+        "tokens": [
+          [
+            "{{WINDY_WOLF_0_529543d6}}",
+            "<C>",
+            0,
+            true,
+            "alignment"
+          ],
+          [
+            "{{WINDY_WOLF_1_54b2c9bc}}",
+            "\\C[1]",
+            0,
+            true,
+            "inline-control"
+          ],
+          [
+            "{{WINDY_WOLF_2_3eaa48fc}}",
+            "",
+            0,
+            false,
+            "ruby"
+          ],
+          [
+            "{{WINDY_WOLF_3_01ba4719}}",
+            "\n",
+            0,
+            true,
+            "newline"
+          ],
+          [
+            "{{WINDY_WOLF_4_8125c0ee}}",
+            "@25",
+            1,
+            true,
+            "directive"
+          ],
+          [
+            "{{WINDY_WOLF_5_01ba4719}}",
+            "\n",
+            1,
+            true,
+            "newline"
+          ]
+        ],
+        "encoded": "{{WINDY_WOLF_0_529543d6}}{{WINDY_WOLF_1_54b2c9bc}}雪{{WINDY_WOLF_2_3eaa48fc}}の朝{{WINDY_WOLF_3_01ba4719}}{{WINDY_WOLF_4_8125c0ee}}{{WINDY_WOLF_5_01ba4719}}風",
+        "original": "<C>\\C[1]\\r[雪,ゆき]の朝\n@25\n風"
+      }
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      6,
+      "stringArgs",
+      1
+    ],
+    "marker": "WOLFText",
+    "value": "美しい朝",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        6,
+        "stringArgs",
+        1
+      ],
+      "marker": "WOLFText",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",6,\"stringArgs\",1]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      7,
+      "stringArgs",
+      1
+    ],
+    "marker": "WOLFLogic",
+    "value": "決定キー",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        7,
+        "stringArgs",
+        1
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "call_argument",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",7,\"stringArgs\",1]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      9,
+      "stringArgs",
+      0
+    ],
+    "marker": "Message",
+    "value": "値:{{WINDY_WOLF_0_d3974d15}}",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        9,
+        "stringArgs",
+        0
+      ],
+      "marker": "Message",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",9,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": "",
+      "wolf_transport": {
+        "version": 2,
+        "tokens": [
+          [
+            "{{WINDY_WOLF_0_d3974d15}}",
+            "\\cself[11]",
+            0,
+            true,
+            "control"
+          ]
+        ],
+        "encoded": "値:{{WINDY_WOLF_0_d3974d15}}"
+      }
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      11,
+      "stringArgs",
+      0
+    ],
+    "marker": "WOLFLogic",
+    "value": "内部キー",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        11,
+        "stringArgs",
+        0
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "comparison",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",11,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      13,
+      "stringArgs",
+      0
+    ],
+    "marker": "Message",
+    "value": "名前:{{WINDY_WOLF_0_0a4068c5}}",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        13,
+        "stringArgs",
+        0
+      ],
+      "marker": "Message",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",13,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": "",
+      "wolf_transport": {
+        "version": 2,
+        "tokens": [
+          [
+            "{{WINDY_WOLF_0_0a4068c5}}",
+            "\\cself[13]",
+            0,
+            true,
+            "control"
+          ]
+        ],
+        "encoded": "名前:{{WINDY_WOLF_0_0a4068c5}}"
+      }
+    }
+  },
+  {
+    "file": "maps/Room.json",
+    "path": [
+      "events",
+      0,
+      "pages",
+      0,
+      "list",
+      16,
+      "stringArgs",
+      0
+    ],
+    "marker": "WOLFLogic",
+    "value": "届かない",
+    "m": {
+      "kind": "json",
+      "file": "maps/Room.json",
+      "path": [
+        "events",
+        0,
+        "pages",
+        0,
+        "list",
+        16,
+        "stringArgs",
+        0
+      ],
+      "marker": "WOLFLogic",
+      "logic_role": "unreachable",
+      "wolf_code": "JSON:maps/Room.json:[\"events\",0,\"pages\",0,\"list\",16,\"stringArgs\",0]",
+      "newline": "\n",
+      "suffix": ""
+    }
+  }
+]

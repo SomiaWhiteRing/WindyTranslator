@@ -151,6 +151,11 @@ impl Session {
         if path.source.is_file()
             && self.settings["game_paths"][&path.key]["picture_catalog_pending"] != true
         {
+            // Rebuild absent/replaced scope before displaying it. Failure
+            // cannot publish old fields from another game.
+            if let Err(e) = supplement::refresh(path, &self.modules, s(&self.settings["game_paths"][&path.key]["source_encoding"])) {
+                self.out.log(&format!("补充提取清单未就绪：{e:#}"));
+            }
             let mut p = Project::open(path)?;
             if let Some(prev) = previous {
                 p.query = prev.query;
@@ -187,7 +192,7 @@ impl Session {
         let rm = paths.engine == Engine::Rm;
         self.settings = object(&paths.settings())?;
         if paths.engine == Engine::Wolf {
-            self.fonts = fonts::Fonts::load(&paths)?;
+            self.fonts = fonts::Fonts::load(&paths,&self.modules)?;
             if let Some(f) = &self.fonts {
                 f.send(&self.out);
             }
@@ -396,8 +401,8 @@ impl Session {
             "easy_flow" => {
                 let steps = [
                     ("initialize", "初始化"),
-                    ("rename", "重写文件名"),
                     ("export", "导出文本"),
+                    ("rename", "重写文件名"),
                     ("create_json", "制作JSON文件"),
                     ("generate_dictionary", "生成世界观字典"),
                     ("translate", "翻译JSON文件"),
@@ -431,7 +436,7 @@ impl Session {
                 if name != "start_game" {
                     self.settings = object(&self.paths()?.settings())?;
                     if self.paths()?.engine == Engine::Wolf {
-                        self.fonts = fonts::Fonts::load(self.paths()?)?;
+                        self.fonts = fonts::Fonts::load(self.paths()?,&self.modules)?;
                         if let Some(f) = &self.fonts {
                             f.send(&self.out);
                         }

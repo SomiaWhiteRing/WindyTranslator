@@ -374,6 +374,7 @@ pub struct Project {
     pub album: Album,
     labels: HashMap<String, String>,
     pub missing: Value,
+    pub(crate) supplement_origin: Value,
     pub states: HashMap<String, String>,
     pub issues: HashMap<Pair, (String, String)>,
     pub query: String,
@@ -416,7 +417,7 @@ impl Project {
                 );
             }
         }
-        let inventory = object(&p.work.join("extraction_inventory.json"))?;
+        let inventory = crate::supplement::current(p)?;
         let mut groups = HashMap::new();
         let mut labels = HashMap::new();
         for file in catalog.names(false) {
@@ -465,6 +466,7 @@ impl Project {
             query: String::new(),
             drafts: HashMap::new(),
             missing: inventory["missing"].clone(),
+            supplement_origin: inventory["origin"].clone(),
         })
     }
     pub fn summary(&self) -> Value {

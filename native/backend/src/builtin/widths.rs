@@ -149,16 +149,7 @@ impl Widths {
         if self.code == "65001" {
             return c;
         }
-        match c {
-            '・' => '·',
-            'ー' | '—' => '―',
-            '♪' | '~' => '～',
-            '⋯' => '…',
-            '≫' => '》',
-            '≪' => '《',
-            '⇒' => '→',
-            _ => c,
-        }
+        crate::engine::compatible(c)
     }
     pub fn prepare(&mut self, text: &str) -> Result<()> {
         if self.code.is_empty() {
