@@ -7,7 +7,7 @@
 - `native/desktop` 管理窗口和界面模型。消息通过进程内通道传递。图片在内存中传递 RGBA 像素。
 - `native/backend` 管理工程、编辑、图片、翻译 API、字典、引擎工具、配置与更新。外部 EXE 仍负责 EasyRPG Kai 字形、RPGRewriter 的 LCF 转换以及 WOLF 数据转换。
 - `native/project_index` 提供 Rust 工程索引，直接链接进主程序。`native/windy_core` 为已有外部 Python 使用者提供可选的扩展接口。编译扩展不影响主程序。
-- `windy_client.py` 为独立 Python 工具提供标准库客户端。旧版 Python 源码仍供既有回归、工具及迁移比对使用。它们不参与桌面程序的发布和运行。旧的 Python 桌面管道后端和 PyInstaller 构建入口已移除。
+- `windy_client.py` 为独立 Python 工具提供标准库客户端。源码入口 `main.py` 在启动桌面时调用 Rust 程序，`core/tools` 只供 Python 小工具兼容入口和清单检查使用。查阅字典和翻译行为时，从 [字典读写与生成](../native/backend/src/dictionary.rs)、[请求与校验](../native/backend/src/api.rs) 和 [翻译流程说明](translation-reliability.md) 开始。
 
 ## Python 调用
 

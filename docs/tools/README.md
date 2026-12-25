@@ -14,13 +14,11 @@ tools/<tool_id>/
 
 ## 运行方式
 
-`category` 区分 `gui` 和 `cli`：GUI 工具保留自己的窗口，CLI 工具的标准输出会显示在小工具日志框中。`runtime` 为 `host_python` 时，主程序会以子进程方式运行：
+`category` 区分 `gui` 和 `cli`：GUI 工具保留自己的窗口，CLI 工具的标准输出会显示在小工具日志框中。工具启动方式由 `runtime` 决定。
 
-```text
-WindyTranslator.exe --run-tool <tool_dir> <entry> <arguments...>
-```
-
-开发环境使用当前 Python；发布版使用 WindyTranslator 自身的宿主入口。`runtime` 为 `exe` 时，主程序直接启动 `entry`。
+- `host_python` 使用源码目录的 `build/tool-python` 或发行目录的 `_internal/tool-python` 启动脚本，缺少运行环境时可使用同名 EXE。
+- `builtin` 使用 `WindyTranslator.exe --run-tool <id> <参数...>` 启动已注册的 Rust 工具。
+- `exe` 直接启动 `entry` 指定的程序。
 
 工具入口应保持原有 GUI 行为：不带参数时按原流程打开；收到 `--initial-*` 参数时只预填或自动读取初始路径。
 

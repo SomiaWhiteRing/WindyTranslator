@@ -73,6 +73,6 @@ Fusion Pixel Font 为 WOLF RPG Editor 汉化提供简体中文字符覆盖。项
 本项目使用的Python库和依赖遵循各自的许可证，包括但不限于:
 
 - **Python**: Python软件基金会许可证 (PSF)
-- **PyInstaller**: GPL兼容的特殊许可证
+- **openpyxl** 和 **et_xmlfile** 用于 Python 小工具的 Excel 文件读写。
 
 如有任何许可证问题或疑问，请联系项目维护者。 

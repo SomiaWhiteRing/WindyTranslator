@@ -7,17 +7,67 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import sys
+import struct
 import tempfile
 import zipfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+COLLECTION_FILENAME = "rtp-content.zip"
+PACK_IDS = ("2000", "2000en", "2000fix", "2003", "2003steam", "2003zh_tw")
 
-from core.external.rtp import _read_raw_zip_filenames
-from core.external.rtp_collection import COLLECTION_FILENAME, PACK_IDS
+
+_EOCD_SIGNATURE = b"PK\x05\x06"
+_CENTRAL_DIR_SIGNATURE = b"PK\x01\x02"
+_EOCD_MIN_SIZE = 22
+_MAX_ZIP_COMMENT = 65535
+
+
+def _read_raw_zip_filenames(zip_path):
+    """读取 ZIP 中央目录里的原始文件名字节。"""
+    with open(zip_path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        file_size = fh.tell()
+        tail_size = min(file_size, _EOCD_MIN_SIZE + _MAX_ZIP_COMMENT)
+
+        fh.seek(file_size - tail_size)
+        tail = fh.read(tail_size)
+        eocd_index = tail.rfind(_EOCD_SIGNATURE)
+        if eocd_index == -1:
+            raise zipfile.BadZipFile(f"无法在 {zip_path} 中找到 EOCD。")
+
+        _, disk_no, central_dir_disk_no, _, total_entries, central_dir_size, central_dir_offset, _ = struct.unpack_from(
+            "<4s4H2LH",
+            tail,
+            eocd_index,
+        )
+        if disk_no or central_dir_disk_no:
+            raise zipfile.BadZipFile(f"不支持分卷 ZIP: {zip_path}")
+
+        fh.seek(central_dir_offset)
+        remaining = central_dir_size
+        raw_names = []
+
+        while remaining > 0:
+            header = fh.read(46)
+            if len(header) != 46 or not header.startswith(_CENTRAL_DIR_SIGNATURE):
+                raise zipfile.BadZipFile(f"{zip_path} 的中央目录损坏。")
+
+            fields = struct.unpack("<4s6H3L5H2L", header)
+            filename_len = fields[10]
+            extra_len = fields[11]
+            comment_len = fields[12]
+
+            raw_names.append(fh.read(filename_len))
+            fh.seek(extra_len + comment_len, os.SEEK_CUR)
+            remaining -= 46 + filename_len + extra_len + comment_len
+
+        if len(raw_names) != total_entries:
+            raise zipfile.BadZipFile(
+                f"{zip_path} 的中央目录条目数不一致: 期望 {total_entries}，实际 {len(raw_names)}。"
+            )
+
+        return raw_names
 
 
 def _write_member(archive: zipfile.ZipFile, name: str, data: bytes):

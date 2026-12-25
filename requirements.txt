@@ -1,12 +1,6 @@
-pyinstaller
-google-genai
-google-api-core
-openai
-rubymarshal==1.2.10
-winrt-Windows.Data.Xml.Dom==3.2.1
-winrt-Windows.UI.Notifications==3.2.1
-pywin32
+# Python tools and standalone proofreading scripts
 openpyxl>=3.1,<4
-Pillow>=10
-numpy>=1.24
-pyahocorasick>=2.3,<3
+jieba
+
+# Tool manifest checks
+pytest

@@ -67,7 +67,7 @@
 
 ## 构建身份与自动安装
 
-PyInstaller 自动生成 `_internal/build-info.json`，含 schemaVersion、version、applicationBuildId、target、updaterProtocol: 1、autoUpdateProtocol: 1 和 updateSite。CI 身份仍为 `windy:<提交 SHA>:<run ID>.<attempt>`，本地构建使用独立 UUID。网站版本名和发布顺序不依赖 GitHub 版本号。人工版本号规则保持不变。
+CI 运行 `scripts/generate_build_info.py`，将生成的文件复制到发行目录的 `_internal/build-info.json`，含 schemaVersion、version、applicationBuildId、target、updaterProtocol: 1、autoUpdateProtocol: 1 和 updateSite。CI 身份仍为 `windy:<提交 SHA>:<run ID>.<attempt>`，本地构建使用独立 UUID。网站版本名和发布顺序不依赖 GitHub 版本号。人工版本号规则保持不变。
 
 网站浏览器读取元数据用于填表，服务器通过 R2 范围读取 ZIP 索引及小型 build-info.json，再核对登记身份；同样用于恢复确认和发布校验。重复构建定位原记录，不产生第二个发布身份。旧包仍可登记历史映射，但没有自动安装协议与文件清单的客户端须先手动安装完整新版。
 
