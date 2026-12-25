@@ -60,6 +60,12 @@ jobs:
           $result | Write-Host
           if ($status -ne 0 -or (($result -join ' ') -notmatch 'test result: ok\. 1 passed; 0 failed')) { throw "Expected one genuine WOLF DAT regression to pass." }
 
+      - name: Exercise genuine Kai source encoding detection
+        shell: pwsh
+        run: |
+          python -B scripts/test_rust26_rm.py --detect-only --player modules/EasyRPG/Player.exe
+          if ($LASTEXITCODE -ne 0) { throw "Expected actual Kai detection of the three synthetic encodings." }
+
       - name: Compile Rust desktop and backend
         shell: pwsh
         run: |

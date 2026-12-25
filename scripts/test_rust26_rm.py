@@ -23,6 +23,11 @@ DETECT_TEXT={
     "gbk":"这是原生简体中文游戏的数据，用来验证字符编码检测。玩家在树林里遇见了朋友，然后一起前往远处的城市。请勿将这里的示例当作日语或其他文字。",
     "utf8":"日本語のゲームデータです。こちらはユニコードの日本語メッセージで、文字を確実に読み取ります。次の冒険へ一緒に出かけましょう。",
 }
+# liblcf ReaderUtil::DetectEncodings(Database) samples System strings
+# and named Terms fields, not switches. ChunkDatabase::terms=0x15 and
+# ChunkTerms::save_game_message=0x92 (a real, unbounded text message).
+# Source: EasyRPG/liblcf src/reader_util.cpp and generated/lcf/ldb/chunks.h.
+DETECT_NAME={"cp932":"ibm-943_p15a-2003","gbk":"windows-936-2000","utf8":"utf-8"}
 SEVEN={"game_title","map_names","map_event_names","switch_names","variable_names","common_event_names","troop_names"}
 
 def write(p, s):
@@ -44,15 +49,18 @@ def prod(app): return app/("WindyTranslator.exe" if os.name=="nt" else "WindyBac
 def cmd(code,text,enc): return ber(code)+ber(0)+blob(text.encode(enc))+ber(0)
 def bank(d):
     return ber(len(d))+b"".join(ber(i)+b"".join(chunk(k,v) for k,v in fields)+b"\0" for i,fields in d)
-def game_data(g, suffix="", code="cp932",title=None,charname=None):
+def game_data(g, suffix="", code="cp932",title=None,charname=None,*,switch_only=False):
     enc=lambda t:t.encode(code)
     name=lambda t: enc(t+suffix)
     message=cmd(10110,"勇者です"+suffix,code)+bytes(4)
     common=bank([(1,[(1,name("公~共")), (0x15,ber(len(message))),(0x16,message)])])
     db=blob(b"LcfDataBase")
     for tag,n in [(0xf,"敵"),(0x17,"開"),(0x18,"変")]:
+        # LCF database chunks are written in native ascending order.
+        if tag==0x17 and not switch_only:
+            db+=chunk(0x15,chunk(0x92,enc(DETECT_TEXT[code]))+b"\0")
         rows=[(1,[(1,name(n))]+([(2,ber(0)),(0x0b,ber(0))] if tag==0x0f else []))]
-        if tag==0x17:rows.append((2,[(1,enc(DETECT_TEXT[code]*3))]))
+        if switch_only and tag==0x17:rows.append((2,[(1,enc(DETECT_TEXT[code]*3))]))
         db+=chunk(tag,bank(rows))
     db+=chunk(0x19,common)+b"\0"
     write(g/"RPG_RT.ldb",db)
@@ -120,17 +128,19 @@ def fixture(case,a,mode="legacy",src="932",server=None):
     log=case/"calls.jsonl"
     env=f"import json,sys,os,shutil,subprocess\nfrom pathlib import Path\nr=Path({str(case)!r});log=r/'calls.jsonl'\n"
     native_kai=str(shipped/"_internal/modules/EasyRPG/Player.exe") if shipped else None
-    make_exe(modules/"EasyRPG/Player.exe",env+f"actual={native_kai!r}\nsamples={[(k,v,DETECT_TEXT[k]) for k,v in [('cp932','ibm-943_p15a-2003'),('gbk','windows-936-2000'),('utf8','UTF-8')]]!r}\n"+'''args=sys.argv[1:]; data=sys.stdin.read() if "--measure-widths" in args else ""
+    make_exe(modules/"EasyRPG/Player.exe",env+f"actual={native_kai!r}\nsamples={[(k,v,chunk(0x15,chunk(0x92,DETECT_TEXT[k].encode(k))+bytes(1))) for k,v in DETECT_NAME.items()]!r}\n"+'''args=sys.argv[1:]; data=sys.stdin.read() if "--measure-widths" in args else ""
 with log.open("a") as f:f.write(json.dumps(["kai",str(Path.cwd()),args,data])+"\\n")
 if "--detect-encoding" in args and (r/"fail-detector").exists():sys.exit(29)
 if actual and args:
  result=subprocess.run([actual]+args,input=data.encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+ if "--detect-encoding" in args:
+  with log.open("a") as f:f.write(json.dumps(["actual-detector",str(Path.cwd()),result.returncode,result.stdout.decode("utf8",errors="replace"),result.stderr.decode("utf8",errors="replace")])+"\\n")
  if "--message-font-slots" in args:(r/"actual-slots.txt").write_bytes(result.stdout)
  elif "--measure-widths" in args:(r/"actual-widths.txt").write_bytes(result.stdout)
  sys.stdout.buffer.write(result.stdout);sys.stderr.buffer.write(result.stderr);sys.exit(result.returncode)
 elif "--detect-encoding" in args:
  raw=Path("RPG_RT.ldb").read_bytes()
- matches=[output for codec,output,text in samples if text.encode(codec) in raw]
+ matches=[output for codec,output,term_chunk in samples if term_chunk in raw]
  if len(matches)!=1:sys.exit(23)
  print(matches[0])
 elif "--message-font-slots" in args: print("FONT 0")
@@ -441,22 +451,54 @@ def proof17_easy(d,a):
             print(f"17 {mode}: all eight real dispatched stages, stale-profile re-detection, actual LCF/filename and loopback-only translation passed",flush=True)
     finally:server.shutdown();server.server_close()
 
+def detector_preflight(d, player):
+    # This is a native binary probe, not the Linux recorder; all source
+    # bytes are generated and are intentionally free of real game assets.
+    assert player.is_file(),player
+    print("Kai native detector SHA-256:",ident(player),flush=True)
+    for codec,expected in DETECT_NAME.items():
+        for old in (True,False):
+            g=d/("detector-"+codec+("-old-switch-only" if old else "-terms"))
+            tree_fixture(g);game_data(g,code=codec,switch_only=old)
+            # INI encoding hint intentionally differs from the LCF data.
+            wrong="932" if codec!="cp932" else "936"
+            write(g/"RPG_RT.ini",f"[RPG_RT]\r\nGameTitle=Independent INI\r\n[EasyRPG]\r\nEncoding={wrong}\r\n".encode("ascii"))
+            r=subprocess.run([str(player.resolve()),"--detect-encoding"],cwd=g,capture_output=True,timeout=30)
+            out=r.stdout.decode("utf-8").strip()
+            print(json.dumps({"fixture":g.name,"declared_ini":wrong,"ldb_sha256":ident(g/"RPG_RT.ldb"),
+                              "terms_bytes":0 if old else len(DETECT_TEXT[codec].encode(codec)),
+                              "native_stdout":out,"returncode":r.returncode,"expected":None if old else expected},ensure_ascii=False),flush=True)
+            if not old:
+                assert r.returncode==0 and out.casefold()==expected,(codec,out,r.stderr)
+    print("Actual Kai three distinct detected encodings with independently wrong INI: passed",flush=True)
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backend",required=True,type=Path)
-    mode=parser.add_mutually_exclusive_group(required=True);mode.add_argument("--mono",type=Path);mode.add_argument("--package",type=Path)
+    parser.add_argument("--backend",type=Path)
+    mode=parser.add_mutually_exclusive_group();mode.add_argument("--mono",type=Path);mode.add_argument("--package",type=Path)
+    parser.add_argument("--detect-only",action="store_true")
+    parser.add_argument("--player",type=Path)
     parser.add_argument("--expect-commit")
     parser.add_argument("--keep",type=Path);parser.add_argument("--cases",default="14,15,15r,16,16r,17a,17b,17r")
     args=parser.parse_args()
+    if args.detect_only:
+        if os.name!="nt" or not args.player:
+            parser.error("--detect-only requires native Windows and --player <actual PE>")
+    elif not args.backend or not (args.mono or args.package) or args.player:
+        parser.error("full suite requires --backend and --mono or --package")
     os.environ["NO_PROXY"]="localhost,127.0.0.1"; os.environ["no_proxy"]=os.environ["NO_PROXY"]
     funcs={"14":proof14,"15":proof15,"15r":proof15_reextract,"16":proof16,"16r":proof16_unbound_extra,"17a":proof17_launch,"17b":proof17_easy,"17r":proof17_reextract_launch}
     def run(d):
+        if args.detect_only:
+            detector_preflight(d,args.player.resolve())
+            return
         if args.package:
             if os.name!="nt" or not args.expect_commit:parser.error("--package requires native Windows and --expect-commit")
             args.shipped=(d/"verified-package").resolve()
             receipt=Package(args.package,args.expect_commit,allow_local=True).stage(args.shipped)
             os.environ["WINDY_RM_TEST_HARNESS"]=str(args.backend.resolve())
             print("Native package bytes:",json.dumps(receipt),flush=True)
+            detector_preflight(d,args.shipped/"_internal/modules/EasyRPG/Player.exe")
         elif os.name=="nt":parser.error("On Windows use --package, not --mono.")
         for key in args.cases.split(","):funcs[key](d,args)
     if args.keep:
