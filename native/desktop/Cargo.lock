@@ -5523,6 +5523,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "freetype-rs",
+ "icu_properties",
  "image",
  "indexmap",
  "png",

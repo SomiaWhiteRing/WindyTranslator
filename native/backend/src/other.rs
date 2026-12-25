@@ -1,5 +1,7 @@
 //! Event and database traversal for JSON (MV/MZ) and Marshal (VX Ace).
 use super::*;
+mod mvmz;
+mod vxace;
 use crate::marshal;
 use std::{collections::BTreeMap, fs};
 struct Field {
@@ -219,116 +221,12 @@ fn collect(stem: &str, doc: &Value) -> Option<(String, Script)> {
     };
     (!out.fields.is_empty()).then_some((name, out))
 }
-fn substitutions(script: &Script, source: &str, target: &str) -> Result<BTreeMap<String, String>> {
-    let before = scripts::parse(source, false)?;
-    let after = scripts::parse(target, false)?;
-    ensure!(
-        before.len() == after.len() && before.len() == script.fields.len(),
-        "事件条数与原工程不一致"
-    );
-    let mut changes = BTreeMap::new();
-    for ((a, b), field) in before.iter().zip(after).zip(&script.fields) {
-        ensure!(
-            a.marker == b.marker && a.marker == field.marker,
-            "事件标记不一致"
-        );
-        if a.key == b.key {
-            continue;
-        }
-        ensure!(
-            a.key == field.text || b.key == field.text,
-            "游戏数据已变化，请先核对原文"
-        );
-        let lines = if field.addresses.len() == 1 {
-            vec![b.key.replace("\\n", "\n")]
-        } else {
-            b.key.split('\n').map(str::to_owned).collect()
-        };
-        ensure!(lines.len() == field.addresses.len(), "事件行数不一致");
-        for (path, v) in field.addresses.iter().zip(lines) {
-            changes.insert(path.clone(), v);
-        }
-    }
-    Ok(changes)
-}
 fn database(p: &Paths, export: bool, out: &Events) -> Result<()> {
-    let vx = p.engine == Engine::Vx;
-    let dir = if vx {
-        p.game.join("Data")
-    } else if p.game.join("data/MapInfos.json").is_file() {
-        p.game.join("data")
-    } else {
-        p.game.join("www/data")
-    };
-    let tmp = tempfile::tempdir_in(&p.game)?;
-    let stage = tmp.path().join("scripts");
-    let mut changes = BTreeMap::new();
-    let mut count = 0;
-    for f in fs::read_dir(&dir)? {
-        let path = f?.path();
-        if !path
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case(if vx { "rvdata2" } else { "json" }))
-        {
-            continue;
-        }
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        if matches!(stem.as_ref(), "Scripts" | "Animations" | "Tilesets") {
-            continue;
-        }
-        let raw = fs::read(&path)?;
-        let (file, mut data) = if vx {
-            let (f, v) = marshal::File::read(&raw).with_context(|| stem.to_string())?;
-            (Some(f), v)
-        } else {
-            (
-                None,
-                serde_json::from_slice(raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&raw))?,
-            )
-        };
-        let Some((relative, script)) = collect(&stem, &data) else {
-            continue;
-        };
-        if export {
-            let dest = stage.join(&relative);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(dest, format!("\u{feff}{}", script.raw))?;
-            count += script.fields.len();
-        } else if p.scripts.join(&relative).is_file() {
-            let origin = read(&p.game.join("StringScripts_Origin").join(&relative))?;
-            let target = read(&p.scripts.join(&relative))?;
-            let edits =
-                substitutions(&script, &origin, &target).with_context(|| relative.clone())?;
-            if edits.is_empty() {
-                continue;
-            }
-            count += edits.len();
-            let bytes = if let Some(file) = file {
-                file.write(&edits)?
-            } else {
-                for (key, value) in edits {
-                    *data.pointer_mut(&key).context("目标字段不存在")? = value.into();
-                }
-                serde_json::to_vec(&data)?
-            };
-            changes.insert(path, bytes);
-        }
+    match p.engine {
+        Engine::Mv => mvmz::database(p, export, out),
+        Engine::Vx => vxace::database(p, export, out),
+        _ => bail!("该工程不支持此操作"),
     }
-    if export {
-        ensure!(count > 0, "未找到可导出的文本");
-        engine::publish(p, &stage)?;
-    } else {
-        commit(changes)?;
-    }
-    out.status(&format!(
-        "{}完成，{count} 条",
-        if export {
-            "导出文本"
-        } else {
-            "导入文本"
-        }
-    ));
-    Ok(())
 }
 pub fn task(name: &str, p: &Paths, modules: &Path, out: &Events) -> Result<()> {
     if p.engine == Engine::Wolf {

@@ -1,0 +1,493 @@
+{
+  "rev": "6f9af607a4c9ce3606f928fa699076481bee1909",
+  "cases": [
+    "かきくけこ、。」「終！ AB!? １２３４５",
+    "天地玄黄宇宙洪荒日月盈昃辰宿列張天地玄黄宇宙洪荒日月盈昃辰宿列張",
+    "AéΩ·漢字 α‍漢 IV ～ ｱ Ａ©∞□끝",
+    "\\C[2]色\\I[1]図標\\FS[38]字字字\\{字\\}末",
+    "説明文\\C[0]直接報酬：百円、追加。‥",
+    "First\t\tline with punctuation,\n次の行\n"
+  ],
+  "profiles": [
+    {
+      "system": {},
+      "plugins": [],
+      "metrics": [
+        26.0,
+        60.0,
+        47.0,
+        2.769230769230769
+      ],
+      "quest": null,
+      "expected": [
+        {
+          "plain": "かきくけこ、。」「終！ AB!? １２３４５",
+          "face": "かきくけこ、。」「終！ AB!? １２３４５",
+          "detail": null
+        },
+        {
+          "plain": "天地玄黄宇宙洪荒日月盈昃辰宿列張天地玄黄宇宙洪荒日月盈昃辰宿\n列張",
+          "face": "天地玄黄宇宙洪荒日月盈昃辰宿列張天地玄黄宇宙洪\n荒日月盈昃辰宿列張",
+          "detail": null
+        },
+        {
+          "plain": "AéΩ·漢字 α‍漢 IV ～ ｱ Ａ©∞□끝",
+          "face": "AéΩ·漢字 α‍漢 IV ～ ｱ Ａ©∞□끝",
+          "detail": null
+        },
+        {
+          "plain": "\\C[2]色\\I[1]図標\\FS[38]字字字\\{字\\}末",
+          "face": "\\C[2]色\\I[1]図標\\FS[38]字字字\\{字\\}末",
+          "detail": null
+        },
+        {
+          "plain": "説明文\\C[0]直接報酬：百円、追加。‥",
+          "face": "説明文\\C[0]直接報酬：百円、追加。‥",
+          "detail": null
+        },
+        {
+          "plain": "First\t\tline with punctuation,\n次の行\n",
+          "face": "First\t\tline with punctuation,\n次の行\n",
+          "detail": null
+        }
+      ]
+    },
+    {
+      "system": {
+        "advanced": {
+          "uiAreaWidth": 540,
+          "screenWidth": 816,
+          "fontSize": 20
+        },
+        "faceSize": 80,
+        "iconSize": 28,
+        "editor": {
+          "messageWidth1": 18,
+          "messageWidth2": 10
+        }
+      },
+      "plugins": [],
+      "metrics": [
+        20.0,
+        18.0,
+        10.0,
+        3.2
+      ],
+      "quest": null,
+      "expected": [
+        {
+          "plain": "かきくけこ、。」\n「終！ AB!?\n１２３４５",
+          "face": "かきくけ\nこ、。」\n「終！\nAB!?\n１２３４５",
+          "detail": null
+        },
+        {
+          "plain": "天地玄黄宇宙洪荒日\n月盈昃辰宿列張天地\n玄黄宇宙洪荒日月盈\n昃辰宿列張",
+          "face": "天地玄黄宇\n宙洪荒日月\n盈昃辰宿列\n張天地玄黄\n宇宙洪荒日\n月盈昃辰宿\n列張",
+          "detail": null
+        },
+        {
+          "plain": "AéΩ·漢字 α‍漢\nIV ～ ｱ Ａ©∞□끝",
+          "face": "AéΩ·漢字\nα‍漢 IV\n～ ｱ\nＡ©∞□끝",
+          "detail": null
+        },
+        {
+          "plain": "\\C[2]色\\I[1]図標\\FS[38]字字\n字\\{字\\}末",
+          "face": "\\C[2]色\\I[1]図標\\FS[38]\n字字\n字\\{字\\}\n末",
+          "detail": null
+        },
+        {
+          "plain": "説明文\\C[0]直接報酬：\n百円、追加。‥",
+          "face": "説明文\\C[0]直接\n報酬：\n百円、\n追加。‥",
+          "detail": null
+        },
+        {
+          "plain": "First\t\tline\nwith punctuation,\n次の行\n",
+          "face": "First\nline with\npunctuatio\nn,\n次の行\n",
+          "detail": null
+        }
+      ]
+    },
+    {
+      "system": {
+        "advanced": {
+          "uiAreaWidth": 540,
+          "screenWidth": 816,
+          "fontSize": 20
+        },
+        "faceSize": 80,
+        "iconSize": 28,
+        "editor": {
+          "messageWidth1": 18,
+          "messageWidth2": 10
+        }
+      },
+      "plugins": [
+        {
+          "name": "NRP_MessageWindow",
+          "status": true,
+          "parameters": {
+            "MessageFontSize": "22",
+            "WindowWidth": "(Graphics.boxWidth-44)/2"
+          }
+        }
+      ],
+      "metrics": [
+        22.0,
+        19.0,
+        10.0,
+        2.909090909090909
+      ],
+      "quest": null,
+      "expected": [
+        {
+          "plain": "かきくけこ、。」\n「終！ AB!?\n１２３４５",
+          "face": "かきくけ\nこ、。」\n「終！\nAB!?\n１２３４５",
+          "detail": null
+        },
+        {
+          "plain": "天地玄黄宇宙洪荒日\n月盈昃辰宿列張天地\n玄黄宇宙洪荒日月盈\n昃辰宿列張",
+          "face": "天地玄黄宇\n宙洪荒日月\n盈昃辰宿列\n張天地玄黄\n宇宙洪荒日\n月盈昃辰宿\n列張",
+          "detail": null
+        },
+        {
+          "plain": "AéΩ·漢字 α‍漢\nIV ～ ｱ Ａ©∞□끝",
+          "face": "AéΩ·漢字\nα‍漢 IV\n～ ｱ\nＡ©∞□끝",
+          "detail": null
+        },
+        {
+          "plain": "\\C[2]色\\I[1]図標\\FS[38]字字\n字\\{字\\}末",
+          "face": "\\C[2]色\\I[1]図標\\FS[38]\n字字\n字\\{字\\}\n末",
+          "detail": null
+        },
+        {
+          "plain": "説明文\\C[0]直接報酬：\n百円、追加。‥",
+          "face": "説明文\\C[0]直接\n報酬：\n百円、\n追加。‥",
+          "detail": null
+        },
+        {
+          "plain": "First\t\tline\nwith punctuation,\n次の行\n",
+          "face": "First\nline with\npunctuatio\nn,\n次の行\n",
+          "detail": null
+        }
+      ]
+    },
+    {
+      "system": {
+        "advanced": {
+          "uiAreaWidth": 540,
+          "screenWidth": 816,
+          "fontSize": 20
+        },
+        "faceSize": 80,
+        "iconSize": 28,
+        "editor": {
+          "messageWidth1": 18,
+          "messageWidth2": 10
+        }
+      },
+      "plugins": [
+        {
+          "name": "NRP_MessageWindow",
+          "status": true,
+          "parameters": {
+            "MessageFontSize": "18",
+            "WindowWidth": "Graphics._width * .5 - (20 + 30)"
+          }
+        }
+      ],
+      "metrics": [
+        18.0,
+        36.0,
+        26.0,
+        3.5555555555555554
+      ],
+      "quest": null,
+      "expected": [
+        {
+          "plain": "かきくけこ、。」「終！ AB!?\n１２３４５",
+          "face": "かきくけこ、。」「終！\nAB!? １２３４５",
+          "detail": null
+        },
+        {
+          "plain": "天地玄黄宇宙洪荒日月盈昃辰宿列張天地\n玄黄宇宙洪荒日月盈昃辰宿列張",
+          "face": "天地玄黄宇宙洪荒日月盈昃辰\n宿列張天地玄黄宇宙洪荒日月\n盈昃辰宿列張",
+          "detail": null
+        },
+        {
+          "plain": "AéΩ·漢字 α‍漢 IV ～ ｱ Ａ©∞□끝",
+          "face": "AéΩ·漢字 α‍漢 IV ～ ｱ\nＡ©∞□끝",
+          "detail": null
+        },
+        {
+          "plain": "\\C[2]色\\I[1]図標\\FS[38]字字字\\{字\\}末",
+          "face": "\\C[2]色\\I[1]図標\\FS[38]字字字\\{\n字\\}末",
+          "detail": null
+        },
+        {
+          "plain": "説明文\\C[0]直接報酬：百円、追加。‥",
+          "face": "説明文\\C[0]直接報酬：百円、\n追加。‥",
+          "detail": null
+        },
+        {
+          "plain": "First\t\tline with punctuation,\n次の行\n",
+          "face": "First\t\tline with\npunctuation,\n次の行\n",
+          "detail": null
+        }
+      ]
+    },
+    {
+      "system": {
+        "advanced": {
+          "uiAreaWidth": 540,
+          "screenWidth": 816,
+          "fontSize": 20
+        },
+        "faceSize": 80,
+        "iconSize": 28,
+        "editor": {
+          "messageWidth1": 18,
+          "messageWidth2": 10
+        }
+      },
+      "plugins": [
+        {
+          "name": "NRP_MessageWindow",
+          "status": false,
+          "parameters": {
+            "MessageFontSize": "4",
+            "WindowWidth": "60"
+          }
+        }
+      ],
+      "metrics": [
+        20.0,
+        18.0,
+        10.0,
+        3.2
+      ],
+      "quest": null,
+      "expected": [
+        {
+          "plain": "かきくけこ、。」\n「終！ AB!?\n１２３４５",
+          "face": "かきくけ\nこ、。」\n「終！\nAB!?\n１２３４５",
+          "detail": null
+        },
+        {
+          "plain": "天地玄黄宇宙洪荒日\n月盈昃辰宿列張天地\n玄黄宇宙洪荒日月盈\n昃辰宿列張",
+          "face": "天地玄黄宇\n宙洪荒日月\n盈昃辰宿列\n張天地玄黄\n宇宙洪荒日\n月盈昃辰宿\n列張",
+          "detail": null
+        },
+        {
+          "plain": "AéΩ·漢字 α‍漢\nIV ～ ｱ Ａ©∞□끝",
+          "face": "AéΩ·漢字\nα‍漢 IV\n～ ｱ\nＡ©∞□끝",
+          "detail": null
+        },
+        {
+          "plain": "\\C[2]色\\I[1]図標\\FS[38]字字\n字\\{字\\}末",
+          "face": "\\C[2]色\\I[1]図標\\FS[38]\n字字\n字\\{字\\}\n末",
+          "detail": null
+        },
+        {
+          "plain": "説明文\\C[0]直接報酬：\n百円、追加。‥",
+          "face": "説明文\\C[0]直接\n報酬：\n百円、\n追加。‥",
+          "detail": null
+        },
+        {
+          "plain": "First\t\tline\nwith punctuation,\n次の行\n",
+          "face": "First\nline with\npunctuatio\nn,\n次の行\n",
+          "detail": null
+        }
+      ]
+    },
+    {
+      "system": {
+        "advanced": {
+          "uiAreaWidth": 540,
+          "screenWidth": 816,
+          "fontSize": 20
+        },
+        "faceSize": 80,
+        "iconSize": 28,
+        "editor": {
+          "messageWidth1": 18,
+          "messageWidth2": 10
+        }
+      },
+      "plugins": [
+        {
+          "name": "NRP_MessageWindow",
+          "status": true,
+          "parameters": {
+            "MessageFontSize": "24",
+            "WindowWidth": "Graphics.boxWidth / 0"
+          }
+        }
+      ],
+      "metrics": [
+        24.0,
+        18.0,
+        10.0,
+        2.6666666666666665
+      ],
+      "quest": null,
+      "expected": [
+        {
+          "plain": "かきくけこ、。」\n「終！ AB!?\n１２３４５",
+          "face": "かきくけ\nこ、。」\n「終！\nAB!?\n１２３４５",
+          "detail": null
+        },
+        {
+          "plain": "天地玄黄宇宙洪荒日\n月盈昃辰宿列張天地\n玄黄宇宙洪荒日月盈\n昃辰宿列張",
+          "face": "天地玄黄宇\n宙洪荒日月\n盈昃辰宿列\n張天地玄黄\n宇宙洪荒日\n月盈昃辰宿\n列張",
+          "detail": null
+        },
+        {
+          "plain": "AéΩ·漢字 α‍漢\nIV ～ ｱ Ａ©∞□끝",
+          "face": "AéΩ·漢字\nα‍漢 IV\n～ ｱ\nＡ©∞□끝",
+          "detail": null
+        },
+        {
+          "plain": "\\C[2]色\\I[1]図標\\FS[38]字字\n字\\{字\\}末",
+          "face": "\\C[2]色\\I[1]図標\\FS[38]\n字字字\\{\n字\\}末",
+          "detail": null
+        },
+        {
+          "plain": "説明文\\C[0]直接報酬：\n百円、追加。‥",
+          "face": "説明文\\C[0]直接\n報酬：\n百円、\n追加。‥",
+          "detail": null
+        },
+        {
+          "plain": "First\t\tline\nwith punctuation,\n次の行\n",
+          "face": "First\nline with\npunctuatio\nn,\n次の行\n",
+          "detail": null
+        }
+      ]
+    },
+    {
+      "system": {
+        "advanced": {
+          "uiAreaWidth": 540,
+          "screenWidth": 816,
+          "fontSize": 20
+        },
+        "faceSize": 80,
+        "iconSize": 28,
+        "editor": {
+          "messageWidth1": 18,
+          "messageWidth2": 10
+        }
+      },
+      "plugins": [
+        {
+          "name": "NRP_MessageWindow",
+          "status": true,
+          "parameters": {
+            "WindowWidth": "window.innerWidth || 400"
+          }
+        }
+      ],
+      "metrics": [
+        20.0,
+        18.0,
+        10.0,
+        3.2
+      ],
+      "quest": null,
+      "expected": [
+        {
+          "plain": "かきくけこ、。」\n「終！ AB!?\n１２３４５",
+          "face": "かきくけ\nこ、。」\n「終！\nAB!?\n１２３４５",
+          "detail": null
+        },
+        {
+          "plain": "天地玄黄宇宙洪荒日\n月盈昃辰宿列張天地\n玄黄宇宙洪荒日月盈\n昃辰宿列張",
+          "face": "天地玄黄宇\n宙洪荒日月\n盈昃辰宿列\n張天地玄黄\n宇宙洪荒日\n月盈昃辰宿\n列張",
+          "detail": null
+        },
+        {
+          "plain": "AéΩ·漢字 α‍漢\nIV ～ ｱ Ａ©∞□끝",
+          "face": "AéΩ·漢字\nα‍漢 IV\n～ ｱ\nＡ©∞□끝",
+          "detail": null
+        },
+        {
+          "plain": "\\C[2]色\\I[1]図標\\FS[38]字字\n字\\{字\\}末",
+          "face": "\\C[2]色\\I[1]図標\\FS[38]\n字字\n字\\{字\\}\n末",
+          "detail": null
+        },
+        {
+          "plain": "説明文\\C[0]直接報酬：\n百円、追加。‥",
+          "face": "説明文\\C[0]直接\n報酬：\n百円、\n追加。‥",
+          "detail": null
+        },
+        {
+          "plain": "First\t\tline\nwith punctuation,\n次の行\n",
+          "face": "First\nline with\npunctuatio\nn,\n次の行\n",
+          "detail": null
+        }
+      ]
+    },
+    {
+      "system": {
+        "advanced": {
+          "uiAreaWidth": 540,
+          "screenWidth": 816,
+          "fontSize": 20
+        },
+        "faceSize": 80,
+        "iconSize": 28,
+        "editor": {
+          "messageWidth1": 18,
+          "messageWidth2": 10
+        }
+      },
+      "plugins": [
+        {
+          "name": "QuestSystem",
+          "status": true,
+          "parameters": {
+            "WindowSize": "{\"CommandWindowWidth\": 350}"
+          }
+        }
+      ],
+      "metrics": [
+        20.0,
+        18.0,
+        10.0,
+        3.2
+      ],
+      "quest": 13.4,
+      "expected": [
+        {
+          "plain": "かきくけこ、。」\n「終！ AB!?\n１２３４５",
+          "face": "かきくけ\nこ、。」\n「終！\nAB!?\n１２３４５",
+          "detail": "かきくけ\nこ、。」\n「終！ AB!?\n１２３４５"
+        },
+        {
+          "plain": "天地玄黄宇宙洪荒日\n月盈昃辰宿列張天地\n玄黄宇宙洪荒日月盈\n昃辰宿列張",
+          "face": "天地玄黄宇\n宙洪荒日月\n盈昃辰宿列\n張天地玄黄\n宇宙洪荒日\n月盈昃辰宿\n列張",
+          "detail": "天地玄黄宇宙\n洪荒日月盈昃\n辰宿列張天地\n玄黄宇宙洪荒\n日月盈昃辰宿\n列張"
+        },
+        {
+          "plain": "AéΩ·漢字 α‍漢\nIV ～ ｱ Ａ©∞□끝",
+          "face": "AéΩ·漢字\nα‍漢 IV\n～ ｱ\nＡ©∞□끝",
+          "detail": "AéΩ·漢字\nα‍漢 IV ～\nｱ Ａ©∞□끝"
+        },
+        {
+          "plain": "\\C[2]色\\I[1]図標\\FS[38]字字\n字\\{字\\}末",
+          "face": "\\C[2]色\\I[1]図標\\FS[38]\n字字\n字\\{字\\}\n末",
+          "detail": "\\C[2]色\\I[1]図標\\FS[38]字\n字字\\{字\\}\n末"
+        },
+        {
+          "plain": "説明文\\C[0]直接報酬：\n百円、追加。‥",
+          "face": "説明文\\C[0]直接\n報酬：\n百円、\n追加。‥",
+          "detail": "説明文\n\\C[0]直接報酬：\n百円、追加。\n‥"
+        },
+        {
+          "plain": "First\t\tline\nwith punctuation,\n次の行\n",
+          "face": "First\nline with\npunctuatio\nn,\n次の行\n",
+          "detail": "First\nline with\npunctuation,\n次の行\n"
+        }
+      ]
+    }
+  ]
+}

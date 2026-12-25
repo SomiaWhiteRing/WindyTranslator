@@ -205,7 +205,7 @@ pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
         };
         let multi = matches!(
             marker,
-            "Message" | "StringPicture" | "ScrollText" | "WOLFText" | "WOLFLogic"
+            "Message" | "StringPicture" | "ScrollText" | "MonsterBookDescription" | "WOLFText" | "WOLFLogic"
         ) || marker.starts_with("PluginCommand_");
         let block = multi || marker == "Choice";
         let mut end = i;
@@ -385,6 +385,15 @@ pub fn patch(
     values: &Value,
     pics: &HashMap<String, String>,
 ) -> (String, usize) {
+    patch_with_format(text, blocks, values, pics, false)
+}
+fn patch_with_format(
+    text: &str,
+    blocks: &[Block<'_>],
+    values: &Value,
+    pics: &HashMap<String, String>,
+    mvmz: bool,
+) -> (String, usize) {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     let mut n = 0;
@@ -408,6 +417,15 @@ pub fn patch(
                 "#PictureText# {} {id}{nl}{value}{nl}##{nl}",
                 v.matches('\n').count() + 1
             ));
+        } else if mvmz && v == b.key {
+            out.push_str(original);
+        } else if mvmz && b.multi {
+            // A final newline between content and ## is a delimiter, not a
+            // runtime empty 401/405. Keep authored trailing blank lines.
+            out.push_str(&value);
+            if original.ends_with('\n') {
+                out.push_str(nl);
+            }
         } else if b.multi {
             if b.marker == "StringPicture" {
                 out.push_str(value.trim_end_matches(['\n', '\r']));
@@ -420,7 +438,11 @@ pub fn patch(
             }
         } else {
             out.push_str(&original[..original.len() - original.trim_start().len()]);
-            out.push_str(value.trim());
+            if mvmz {
+                out.push_str(&value.trim().replace("\r\n", "\n").replace('\n', "\\n"));
+            } else {
+                out.push_str(value.trim());
+            }
             out.push_str(&original[original.trim_end().len()..]);
         }
     }
@@ -477,6 +499,14 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
         let src = read(file)?;
         for b in parse(&src, false)? {
             let entry = &values[name.as_ref()][&b.key];
+            if paths.engine == Engine::Mv && (b.multi || b.marker == "Choice") {
+                ensure!(
+                    !entry["text"]
+                        .as_str()
+                        .is_some_and(|s| s.lines().any(|l| l.trim() == "##")),
+                    "{name} 的译文含有保留的块结束标记 ##，未写入"
+                );
+            }
             if let Some(id) = b.picture {
                 if !fresh_picture_layout {
                     continue;
@@ -543,7 +573,13 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
     for file in files {
         let name = file.strip_prefix(&stage)?.to_string_lossy();
         let src = read(&file)?;
-        let (output, n) = patch(&src, &parse(&src, false)?, &values[name.as_ref()], &pics);
+        let (output, n) = patch_with_format(
+            &src,
+            &parse(&src, false)?,
+            &values[name.as_ref()],
+            &pics,
+            paths.engine == Engine::Mv,
+        );
         if n > 0 {
             atomic(&file, |w| {
                 w.write_all(output.as_bytes())?;
