@@ -284,55 +284,242 @@ pub fn apply(data: &mut [Table; 2], base: &[Table; 2], project: Option<&Project>
     }
 }
 
-pub fn generate(p: &Project, config: &Value, base: Option<&[Table; 2]>) -> Result<()> {
+fn chunks(text: &str, limit: usize, overlap: usize) -> Vec<&str> {
+    let mut parts = vec![];
+    let mut left = text;
+    while let Some((end, _)) = left.char_indices().nth(limit) {
+        let end = left[..end].rfind('\n').map(|p| p + 1).unwrap_or(end);
+        let block = &left[..end];
+        parts.push(block);
+        let tail = block
+            .trim_end_matches('\n')
+            .rmatch_indices('\n')
+            .nth(overlap.saturating_sub(1))
+            .map(|(i, _)| i + 1);
+        left = &left[if overlap > 0 {
+            tail.filter(|i| *i >= end / 2).unwrap_or(end)
+        } else {
+            end
+        }..];
+    }
+    if !left.is_empty() {
+        parts.push(left)
+    }
+    parts
+}
+
+fn retryable_dictionary_error(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<api::ChatStatus>()
+        .is_some_and(|r| !r.quota && matches!(r.status, 408 | 429 | 500..=599))
+}
+fn request_rows(
+    client: &ureq::Agent,
+    cfg: &Value,
+    page: usize,
+    template: &str,
+    block: &str,
+    retries: usize,
+    depth: usize,
+) -> Result<Table> {
+    let prompt = template.replace("{game_text}", block);
+    for attempt in 0..=retries {
+        let raw = match api::chat(client, cfg, "", &prompt) {
+            Ok(raw) => raw,
+            Err(e) => {
+                if e.downcast_ref::<api::ChatStatus>()
+                    .is_some_and(|r| r.context_limit)
+                    && depth < 5
+                {
+                    let half = block.chars().count().div_ceil(2);
+                    let parts = chunks(block, half.max(1), 0);
+                    if parts.len() > 1 {
+                        let mut rows = vec![];
+                        let mut successful = false;
+                        let mut last_error = None;
+                        for part in parts {
+                            match request_rows(
+                                client,
+                                cfg,
+                                page,
+                                template,
+                                part,
+                                retries,
+                                depth + 1,
+                            ) {
+                                Ok(part) => {
+                                    successful = true;
+                                    rows.extend(part)
+                                }
+                                Err(err) => last_error = Some(err),
+                            }
+                        }
+                        if successful {
+                            return Ok(rows);
+                        }
+                        return Err(last_error.unwrap_or(e));
+                    }
+                }
+                if attempt == retries || !retryable_dictionary_error(&e) {
+                    return Err(e);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1 << attempt.min(3)));
+                continue;
+            }
+        };
+        // Editor files may have legacy short rows. Generated CSV must follow the prompt.
+        let mut csv = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .trim(csv::Trim::All)
+            .from_reader(api::stripped(&raw).as_bytes());
+        let mut rows = vec![];
+        for rec in csv.records() {
+            let rec = rec.context("字典 CSV 无效")?;
+            if rec.len() == HEADERS[page].len() && !matches!(&rec[0], "" | "原文") {
+                rows.push(rec.iter().map(str::to_owned).collect());
+            }
+        }
+        return Ok(rows);
+    }
+    unreachable!()
+}
+
+pub fn generate(
+    p: &Project,
+    config: &Value,
+    base: Option<&[Table; 2]>,
+    modules: &Path,
+) -> Result<()> {
+    use rayon::prelude::*;
     let _lock = p.paths.lock()?;
     let files = paths(config, &p.paths.work, false)?;
     let mut data = load(&files)?;
     let cfg = &config["world_dict_config"];
     let client = api::agent(120);
-    let mut blocks = vec![];
-    let mut block = String::new();
+    let defaults = defaults_for(p, modules)?;
+    let opts = &cfg["dict_pipeline"];
+    let num = |k: &str, d: usize| opts[k].as_u64().map(|v| v as usize).unwrap_or(d);
+    let max = num("max_prompt_chars", 500000).max(256);
+    let overlap = num("chunk_overlap_lines", 10);
+    let mut text = String::new();
+    let mut any = false;
     for name in p.catalog.names(false) {
         let doc = document(&p.catalog, false, name)?;
-        for (_, m) in map(&doc) {
-            if !m["picture_ref"].is_null() {
+        for (key, m) in map(&doc) {
+            if !m["picture_ref"].is_null() || m["original_marker"] == "WOLFLogic" {
                 continue;
             }
-            block.push_str(&format!(
+            let v = s(&m["text_to_translate"]);
+            if v.trim().is_empty() {
+                continue;
+            }
+            any = true;
+            if defaults.contains_key(key) || defaults.contains_key(v) {
+                continue;
+            }
+            text.push_str(&format!(
                 "[MARKER: {}] [FACE: {}] {}\n",
                 s(&m["original_marker"]),
                 s(&m["speaker_id"]),
-                s(&m["text_to_translate"])
+                v
             ));
-            if block.len() > 32000 {
-                blocks.push(std::mem::take(&mut block));
-            }
         }
     }
-    if !block.is_empty() {
-        blocks.push(block);
-    }
-    ensure!(!blocks.is_empty(), "未找到游戏文本");
-    for (i, key) in ["character_prompt_template", "entity_prompt_template"]
+    ensure!(any, "未找到游戏文本");
+    for (page, key) in ["character_prompt_template", "entity_prompt_template"]
         .iter()
         .enumerate()
     {
-        for block in &blocks {
-            let prompt = s(&cfg[key])
-                .replace(
-                    "{character_reference_csv_content}",
-                    std::str::from_utf8(&csv_data(&data[0], 0)?)?,
-                )
-                .replace("{game_text}", block);
-            let raw = api::chat(&client, cfg, "", &prompt)?;
-            let rows = parse(api::stripped(&raw).as_bytes(), i).context("字典 CSV 无效")?;
-            merge(&mut data[i], rows);
-            store(&files, &data)?;
+        if text.is_empty() {
+            break;
         }
-    }
-    if let Some(base) = base {
-        apply(&mut data, base, Some(p))?;
+        let raw = csv_data(&data[0], 0)?;
+        let mut reference = std::str::from_utf8(&raw)?.trim_start_matches('\u{feff}');
+        if let Some((idx, _)) = reference
+            .char_indices()
+            .nth(num("max_reference_chars", 120000).min(max / 3))
+        {
+            reference = &reference[..reference[..idx].rfind('\n').unwrap_or(0)];
+        }
+        let template = s(&cfg[key]).replace("{character_reference_csv_content}", reference);
+        let blocks = chunks(
+            &text,
+            max.saturating_sub(template.chars().count()).max(128),
+            overlap,
+        );
+        let parallel = num("chunk_concurrency", 3).clamp(1, 32).min(blocks.len());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(parallel)
+            .build()?;
+        let call = |block: &&str| {
+            request_rows(
+                &client,
+                cfg,
+                page,
+                &template,
+                block,
+                num("max_retries_per_chunk", 3).min(8),
+                0,
+            )
+        };
+        let mut results: Vec<_> = pool.install(|| blocks.par_iter().map(call).collect());
+        for _ in 0..num("failed_chunk_retry_rounds", 1).min(4) {
+            for (chunk, rows) in blocks.iter().zip(&mut results) {
+                if rows
+                    .as_ref()
+                    .is_err_and(|err| retryable_dictionary_error(err))
+                {
+                    *rows = call(chunk)
+                }
+            }
+        }
+        let mut best = indexmap::IndexMap::<String, Vec<String>>::new();
+        let score = |r: &Vec<String>| {
+            (
+                r.iter().filter(|v| !v.is_empty()).count(),
+                r.iter().map(|v| v.chars().count()).sum::<usize>(),
+            )
+        };
+        let partial = opts["allow_partial_results"] != false && results.iter().any(Result::is_ok);
+        for result in results {
+            if partial && result.is_err() {
+                continue;
+            }
+            for row in result? {
+                let term = &row[0];
+                if blocks.len() > 1
+                    && (term.chars().count() < 2
+                        || term.starts_with('[') && term.ends_with(']')
+                        || text
+                            .matches(term)
+                            .take(num("min_term_frequency", 2))
+                            .count()
+                            < num("min_term_frequency", 2))
+                {
+                    continue;
+                }
+                let key = fold(term);
+                if best.get(&key).is_none_or(|prev| score(&row) > score(prev)) {
+                    best.insert(key, row);
+                }
+            }
+        }
+        merge(&mut data[page], best.into_values().collect());
         store(&files, &data)?;
     }
-    Ok(())
+    if let Some(base) = base {
+        apply(&mut data, base, Some(p))?
+    }
+    store(&files, &data)
+}
+pub(super) fn defaults_for(p: &Project, modules: &Path) -> Result<HashMap<String, String>> {
+    let path = modules.join("dict/default_database_dictionary.csv");
+    if p.paths.engine == Engine::Wolf || !path.is_file() {
+        return Ok(HashMap::new());
+    }
+    Ok(parse(&fs::read(path)?, 1)?
+        .into_iter()
+        .filter(|r| !r[0].trim().is_empty())
+        .map(|r| (r[0].trim().to_owned(), r[1].trim().to_owned()))
+        .collect())
 }

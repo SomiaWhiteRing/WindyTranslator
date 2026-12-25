@@ -234,7 +234,7 @@ impl Session {
                     .iter()
                     .filter_map(|n| self.pairs.owners.get(n.as_u64()? as usize).cloned())
                     .collect();
-                self.translate(keys)?;
+                self.translate(keys, false)?;
                 self.refresh_pairs()?;
             }
             "pair" => {
@@ -257,7 +257,7 @@ impl Session {
                     .map(|(f, k)| (f.to_owned(), k.to_owned()))
                     .filter(|k| !p.drafts.contains_key(k))
                     .collect();
-                self.translate(keys)?;
+                self.translate(keys, false)?;
             }
             "pictures" => {
                 let encoding = self.target().to_owned();
@@ -301,18 +301,19 @@ impl Session {
         }
         Ok(())
     }
-    fn translate(&mut self, keys: Vec<(String, String)>) -> Result<()> {
+    fn translate(&mut self, keys: Vec<(String, String)>, full:bool) -> Result<()> {
         self.out.status("正在翻译…");
+        let mut fault=String::from("transient");
         let result = api::translate(
             self.project()?,
             &self.cfg,
-            keys,
+            &self.modules, keys, full,
             &self.out.stop,
             |done, total| {
                 self.out.status(&format!("已翻译 {done} / {total}"));
                 self.out
                     .push(json!({"event":"easy_progress","value":100.0*done as f32/total as f32}));
-            },
+            },&mut fault,
         );
         self.reload()?;
         match result {
@@ -322,7 +323,7 @@ impl Session {
                 Ok(())
             }
             Err(e) => {
-                self.out.push(json!({"event":"fault","kind":"transient"}));
+                self.out.push(json!({"event":"fault","kind":fault}));
                 Err(e)
             }
         }
@@ -363,7 +364,7 @@ impl Session {
                         keys.push((file.into(), k.clone()));
                     }
                 }
-                self.translate(keys)?;
+                self.translate(keys, true)?;
             }
             "generate_dictionary" => {
                 let p = self.project()?;
@@ -372,7 +373,7 @@ impl Session {
                 } else {
                     None
                 };
-                dictionary::generate(p, &self.cfg, base.as_ref())?;
+                dictionary::generate(p, &self.cfg, base.as_ref(),&self.modules)?;
                 self.out.status("字典生成完成");
             }
             "release_json" => {
