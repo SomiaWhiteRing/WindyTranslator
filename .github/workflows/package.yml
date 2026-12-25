@@ -40,6 +40,17 @@ jobs:
       - name: Validate release metadata
         run: python scripts/release.py validate
 
+      - name: Provision original Windows Japanese font providers
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) {
+            $cap = Get-WindowsCapability -Online | Where-Object Name -like 'Language.Fonts.Jpan*'
+            if (!$cap) { throw 'Japanese Windows font capability is unavailable.' }
+            $cap | Where-Object State -ne Installed | Add-WindowsCapability -Online
+          }
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) { throw 'Exact Windows fonts missing; no substitute.' }
+
       - name: Configure locked native dependency headers
         shell: pwsh
         run: python scripts/native_build_environment.py
