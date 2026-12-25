@@ -1,4 +1,4 @@
-name: Original f788 direct migration acceptance (development branch only)
+name: Native picture regression and original f788 parity
 
 on:
   push:
@@ -16,6 +16,14 @@ on:
       - 'native/desktop/Cargo.lock'
       - 'scripts/test_legacy_picture*_oracle.py'
       - 'scripts/native_build_environment.py'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/legacy-f788-parity.yml'
+      - 'native/backend/src/legacy_picture/**'
+      - 'native/backend/src/photos.rs'
+      - 'native/backend/src/photos/**'
+      - 'native/backend/src/project.rs'
   workflow_dispatch:
 
 permissions:
@@ -27,7 +35,7 @@ concurrency:
 
 jobs:
   original-reader:
-    if: github.ref == 'refs/heads/legacy-f788-direct-port'
+    if: github.ref == 'refs/heads/legacy-f788-direct-port' || github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -256,7 +264,7 @@ jobs:
       # No release distribution, publishing, deployment, user data or system-font upload.
 
   isolated-scan-build:
-    if: github.ref == 'refs/heads/legacy-f788-direct-port'
+    if: github.ref == 'refs/heads/legacy-f788-direct-port' || github.event_name == 'pull_request'
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
