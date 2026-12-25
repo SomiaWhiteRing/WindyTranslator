@@ -366,7 +366,13 @@ impl Session {
                 self.translate(keys)?;
             }
             "generate_dictionary" => {
-                dictionary::generate(self.project()?, &self.cfg)?;
+                let p = self.project()?;
+                let base = if self.cfg["world_dict_config"]["enable_base_dictionary"] == true {
+                    self.game_base_dictionary()?
+                } else {
+                    None
+                };
+                dictionary::generate(p, &self.cfg, base.as_ref())?;
                 self.out.status("字典生成完成");
             }
             "release_json" => {

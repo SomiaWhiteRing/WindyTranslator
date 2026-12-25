@@ -321,6 +321,14 @@ impl Session {
         self.out.push(event);
         Ok(())
     }
+    pub(super) fn game_base_dictionary(&self) -> Result<Option<[dictionary::Table; 2]>> {
+        if self.paths()?.engine == Engine::Wolf {
+            return Ok(None);
+        }
+        let files = dictionary::paths(&self.cfg, &self.root, true)?;
+        dictionary::sync_base(&files, &self.modules)?;
+        Ok(Some(dictionary::load(&files)?))
+    }
     pub fn dict(&mut self, m: &Value) -> Result<()> {
         let folder = if self.base {
             &self.root
@@ -336,15 +344,7 @@ impl Session {
         match s(&m["action"]) {
             "open" => {
                 if self.base {
-                    for f in &paths {
-                        if !f.exists() {
-                            std::fs::create_dir_all(self.root.join("dict"))?;
-                            let template = self.modules.join("dict").join(f.file_name().unwrap());
-                            if template.is_file() {
-                                std::fs::copy(template, f)?;
-                            }
-                        }
-                    }
+                    dictionary::sync_base(&paths, &self.modules)?;
                 }
                 self.out.push(dictionary::open(&paths, &title, self.base)?);
             }
@@ -360,10 +360,15 @@ impl Session {
             "save" | "apply" => {
                 let mut tables: [dictionary::Table; 2] =
                     serde_json::from_value(m["tables"].clone())?;
-                if m["action"] == "apply" {
-                    let extra = dictionary::load(&dictionary::paths(&self.cfg, &self.root, true)?)?;
-                    for (rows, more) in tables.iter_mut().zip(extra) {
-                        dictionary::merge(rows, more);
+                for (rows, headers) in tables.iter().zip(dictionary::HEADERS) {
+                    ensure!(
+                        rows.iter().all(|r| r.len() == headers.len()),
+                        "字典 CSV 无效"
+                    );
+                }
+                if !self.base && m["action"] == "apply" {
+                    if let Some(base) = self.game_base_dictionary()? {
+                        dictionary::apply(&mut tables, &base, self.project.as_ref())?;
                     }
                 }
                 dictionary::store(&paths, &tables)?;
