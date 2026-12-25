@@ -67,16 +67,27 @@ fn files(dir: &Path, recursive: bool) -> Result<Vec<PathBuf>> {
     v.sort();
     Ok(v)
 }
-fn families(lib: &Library, f: &Path) -> Vec<(String, isize)> {
-    let Ok(first) = lib.new_face(f, 0) else {
+// FreeType's narrow filename API cannot reliably open Unicode paths on Windows.
+// Keep the fast path for the system font directory, and share one buffer across
+// every face of a collection when opening a non-ASCII filename.
+pub(super) fn faces(lib: &Library, f: &Path) -> Vec<(String, freetype::Face)> {
+    let bytes = if cfg!(windows) && !f.as_os_str().is_ascii() {
+        let Ok(data) = fs::read(f) else { return vec![] };
+        Some(std::rc::Rc::new(data))
+    } else {
+        None
+    };
+    let open = |index| match &bytes {
+        Some(data) => lib.new_memory_face(data.clone(), index),
+        None => lib.new_face(f, index),
+    };
+    let Ok(first) = open(0) else {
         return vec![];
     };
-    (0..first.num_faces())
-        .filter_map(|i| {
-            let i = i as isize;
-            let face = lib.new_face(f, i).ok()?;
-            Some((face.family_name()?, i))
-        })
+    let rest = (1..first.num_faces()).filter_map(|i| open(i as isize).ok());
+    std::iter::once(first)
+        .chain(rest)
+        .filter_map(|face| Some((face.family_name()?, face)))
         .collect()
 }
 pub(crate) fn discover(
@@ -104,7 +115,7 @@ pub(crate) fn discover(
         (2, "system", sys),
     ] {
         for f in paths {
-            for (family, _) in families(&lib, &f) {
+            for (family, _) in faces(&lib, &f) {
                 let k = (rank, fold(&family));
                 let entry = choices.entry(k).or_insert(Candidate {
                     family,
@@ -141,11 +152,10 @@ pub(crate) fn coverage(candidate: &Candidate, required: &BTreeSet<char>) -> Resu
     let lib = Library::init()?;
     let mut checked = false;
     for f in &candidate.files {
-        for (family, i) in families(&lib, f) {
+        for (family, face) in faces(&lib, f) {
             if fold(&family) != fold(&candidate.family) {
                 continue;
             }
-            let face = lib.new_face(f, i)?;
             checked = true;
             missing.retain(|c| face.get_char_index(*c as usize).is_none());
         }
@@ -298,7 +308,7 @@ pub(crate) fn retire(p: &Paths, manifest: &mut Value, manifest_file: &Path) -> R
                 || row["owned"] != true
                 || !file.is_file()
                 || row["sha256"] != hash_bytes(&fs::read(&file)?)
-                || families(&library, &file)
+                || faces(&library, &file)
                     .iter()
                     .any(|(f, _)| active.contains(&fold(f)))
             {

@@ -526,7 +526,10 @@ fn release_checks_actual_target_and_only_exempts_quoted_logic_literals() {
     h.release(&v).unwrap();
     v["WOLF/Binary/game/Game.json.txt"]["冬祭り"]["text"] = "夏祭り".into();
     let err = h.release(&v).unwrap_err();
-    assert!(format!("{err:#}").contains("假名"),"unexpected rejection: {err:#}");
+    assert!(
+        format!("{err:#}").contains("假名"),
+        "unexpected rejection: {err:#}"
+    );
     save(
         &h._tmp.path().join("app_config.json"),
         &json!({"translate_config":{"target_language":"日语"}}),
@@ -612,11 +615,15 @@ fn charset_coverage_and_font_integrity_checks_are_physical() {
     let f = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../modules/WOLF/FusionPixel/fusion-pixel-12px-proportional-zh_hans.ttf");
     let lib = freetype::Library::init().unwrap();
-    let family = lib.new_face(&f, 0).unwrap().family_name().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("随附字体.ttf");
+    fs::copy(&f, &copy).unwrap();
+    let family = font_files::faces(&lib, &copy).remove(0).0;
+    assert_eq!(family, "Fusion Pixel 12px Prop zh_hans");
     let c = font_files::Candidate {
         family,
         kind: "module",
-        files: vec![f],
+        files: vec![copy],
     };
     let glyphs = ['风', '\u{10ffff}'].into_iter().collect();
     let missing = font_files::coverage(&c, &glyphs).unwrap();

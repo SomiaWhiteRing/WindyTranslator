@@ -42,6 +42,19 @@ pub fn atomic(
         out.flush()?;
     }
     tmp.as_file().sync_all()?;
+    // Windows can reject replacement while another process briefly reads the
+    // old file. Retry only the rename, keeping the same flushed temporary file.
+    #[cfg(windows)]
+    for delay in [2, 4, 8, 16, 32, 64] {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                tmp = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            Err(e) => return Err(e).with_context(|| format!("无法写入 {}", path.display())),
+        }
+    }
     tmp.persist(path)
         .with_context(|| format!("无法写入 {}", path.display()))?;
     Ok(())

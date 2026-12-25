@@ -790,6 +790,7 @@ mod tests {
         t.store(now, Ordering::Relaxed);
         r.shared.wake.notify_all()
     }
+    #[track_caller]
     fn until(mut predicate: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(4);
         while !predicate() {
