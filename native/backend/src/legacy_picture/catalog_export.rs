@@ -616,6 +616,22 @@ pub(crate) fn build_catalog(
             current_fingerprint,
         });
     }
+    // Add independent read-only hints to the review UI only after all actual
+    // original write owners, ordinals/proofs and original-source roles are fixed.
+    // Never turn a high-colour crop palette into original-image write authority.
+    for (name, rows) in &fresh.supplemental_reads {
+        if rows.is_empty() || fresh.regions.contains_key(name) || accepted.contains_key(name) {
+            continue;
+        }
+        let Some(info) = inventory.get_mut(name) else {
+            continue;
+        };
+        if !info["candidates"].is_null() || !info["issue"].is_null() || !info["grid"].is_null() {
+            continue;
+        }
+        info["candidates"] = json!(rows);
+        pending.entry(name.clone()).or_default().extend(rows.iter().map(|v|json!({"state":"pending","kind":"supplemental-read","box":v["box"],"candidate":v,"reason":v["reason"]})));
+    }
     // The raw old review is preserved. Additional unproved source fields are
     // explicitly pending and never receive script IDs. The new writer must
     // also honor inventory pending/protected ownership and revalidate source.
@@ -791,6 +807,164 @@ mod tests {
             e.write_header()?.write_image_data(&p.data)?;
         }
         Ok((raw, idx))
+    }
+    #[test]
+    fn product_keeps_old_positive_and_shows_supplement_as_readonly() -> Result<()> {
+        use super::super::{decode, runtime};
+        let td = tempfile::tempdir()?;
+        let game = td.path().join("game");
+        let originals = td.path().join("no-originals");
+        fs::create_dir_all(game.join("Picture"))?;
+        // Only the shipped source font: no RTP archive or installed game used.
+        let modules = td.path().join("modules");
+        fs::create_dir_all(modules.join("PictureFonts"))?;
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../modules/PictureFonts/misaki-gothic.zip"),
+            modules.join("PictureFonts/misaki-gothic.zip"),
+        )?;
+        let (old, _) = actual_source_png(false)?;
+        fs::write(game.join("Picture/old.png"), &old)?;
+        let mut expanded = decode::load_image(&old)?.rgba;
+        for i in 0..257 {
+            expanded.data[i] = [(i % 256) as u8, (i / 256) as u8, 51, 255];
+        }
+        let mut high = vec![];
+        {
+            let mut enc = png::Encoder::new(&mut high, expanded.width as u32, expanded.height as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header()?
+                .write_image_data(&expanded.data.iter().flatten().copied().collect::<Vec<_>>())?;
+        }
+        fs::write(game.join("Picture/new.png"), &high)?;
+        // Two independently closed rows on one truecolour resource exercise
+        // the real multiple-selection path in the native review window.
+        let mut double = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut double, expanded.width as u32, expanded.height as u32 * 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let pixels: Vec<_> = expanded.data.iter().cycle().take(expanded.data.len()*2)
+                .flatten().copied().collect();
+            enc.write_header()?.write_image_data(&pixels)?;
+        }
+        fs::write(game.join("Picture/double.png"), &double)?;
+        // Unrelated, unresolved original indices around the very same glyphs:
+        // recognizing their single physical colour does not prove a full text row or paper.
+        let src = decode::load_image(&old)?;
+        let mut isolated = src.indices.context("expected indexed source control")?;
+        for y in 0..isolated.height {
+            for x in 0..isolated.width {
+                if isolated[(y, x)] != 1 {
+                    isolated[(y, x)] = (11 + ((y * 61 + x * 37 + (y ^ x) * 7) % 83)) as u8;
+                }
+            }
+        }
+        let mut art = vec![];
+        {
+            let mut enc = png::Encoder::new(&mut art, isolated.width as u32, isolated.height as u32);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(src.palette.into_iter().flatten().collect::<Vec<_>>());
+            enc.write_header()?.write_image_data(&isolated.data)?;
+        }
+        fs::write(game.join("Picture/reserved.png"), &art)?;
+        let mut close = vec![];
+        {
+            let mut pal = (0..=255usize)
+                .map(|n| {
+                    [
+                        116 + (n % 8) as u8,
+                        122 + ((n / 8) % 8) as u8,
+                        120 + ((n / 64) % 4) as u8,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            pal[1] = [119, 126, 117];
+            let mut enc = png::Encoder::new(&mut close, isolated.width as u32, isolated.height as u32);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_palette(pal.into_iter().flatten().collect::<Vec<_>>());
+            enc.write_header()?.write_image_data(&isolated.data)?;
+        }
+        fs::write(game.join("Picture/layer.png"), &close)?;
+        let inputs = ProjectInputs::discover(&game, IndexMap::new(), Default::default())?;
+        let (mut fresh, tables, _, _) =
+            runtime::read_fresh(&inputs, &originals, &modules, "932", true, |_, _| Ok(()))?;
+        assert_eq!(fresh.regions.len(), 1);
+        assert_eq!(fresh.regions["old.png"][0]["text"], r"\C[#F0F0F0]文字確認");
+        assert!(fresh.inventory["new.png"]["candidates"].is_null());
+        assert_eq!(fresh.supplemental_reads["new.png"].len(), 1);
+        assert_eq!(fresh.supplemental_reads["new.png"][0]["text"], "文字確認");
+        let raw = super::super::residual_truecolor::RawFonts::new(&glyph_cells(&modules, None)?);
+        let direct = super::super::residual_indexed::scan(&decode::load_image(&art)?, &raw);
+        assert!(!direct.is_empty()); // same layer exists in reserved.png, but old review owns it.
+        assert!(fresh.inventory["reserved.png"]["candidates"].is_array());
+        assert!(!fresh.supplemental_reads.contains_key("reserved.png"));
+        assert!(fresh.supplemental_reads.contains_key("layer.png"));
+        let layer = &fresh.supplemental_reads["layer.png"];
+        assert_eq!(layer.len(), 1);
+        assert_eq!(layer[0]["text"], "文字確認");
+        assert_eq!(layer[0]["complete_field"], false);
+        assert_eq!(layer[0]["blocking"], false);
+        assert_eq!(layer[0]["write_authorized"], false);
+        let make = |f: &FreshProject| {
+            build_catalog(
+                &inputs,
+                f,
+                &tables,
+                &originals,
+                "932",
+                true,
+                &BTreeSet::new(),
+                &BTreeMap::new(),
+                &runtime::blocking_review_rects(f),
+            )
+        };
+        let supplemented = make(&fresh)?;
+        fresh.supplemental_reads.clear();
+        let baseline = make(&fresh)?;
+        assert_eq!(baseline.layout, supplemented.layout);
+        assert_eq!(baseline.blocks, supplemented.blocks);
+        assert_eq!(baseline.assets_by_resource, supplemented.assets_by_resource);
+        assert_eq!(
+            baseline.inventory["old.png"],
+            supplemented.inventory["old.png"]
+        );
+        assert_eq!(
+            baseline.inventory["reserved.png"],
+            supplemented.inventory["reserved.png"]
+        );
+        assert_eq!(
+            baseline.pending["reserved.png"],
+            supplemented.pending["reserved.png"]
+        );
+        assert!(baseline.pending.get("layer.png").is_none());
+        assert_eq!(
+            supplemented.pending["layer.png"][0]["kind"],
+            "supplemental-read"
+        );
+        assert_eq!(
+            supplemented.inventory["layer.png"]["candidates"][0]["scope"],
+            "isolated-color-span"
+        );
+        assert_eq!(supplemented.layout["assets"].as_object().unwrap().len(), 1);
+        assert!(baseline.pending.get("new.png").is_none());
+        assert_eq!(
+            supplemented.pending["new.png"][0]["kind"],
+            "supplemental-read"
+        );
+        assert_eq!(
+            supplemented.inventory["new.png"]["candidates"][0]["write_authorized"],
+            false
+        );
+        assert_eq!(fs::read(game.join("Picture/old.png"))?, old);
+        assert_eq!(fs::read(game.join("Picture/new.png"))?, high);
+        assert_eq!(fs::read(game.join("Picture/layer.png"))?, close);
+        assert_eq!(fs::read(game.join("Picture/reserved.png"))?, art);
+        assert!(!originals.exists());
+        crate::photos::review_checks::verify(&game, td.path(), &modules, &supplemented)?;
+        Ok(())
     }
     fn actual_scan(
         inputs: &ProjectInputs,

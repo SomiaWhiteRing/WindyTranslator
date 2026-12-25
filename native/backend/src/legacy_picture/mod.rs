@@ -53,3 +53,7 @@ pub(crate) mod selection;
 pub(crate) mod manual;
 
 pub(crate) mod read_lease;
+
+pub(crate) mod residual_truecolor;
+
+pub(crate) mod residual_indexed;

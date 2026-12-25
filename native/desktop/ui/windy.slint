@@ -318,6 +318,7 @@ export component Pictures inherits Window {
     in-out property <int> cursor;
     in-out property <bool> restore;
     in property <bool> source-enabled;
+    in property <bool> region-commands;
     callback operation(string);
     callback source-edited(string);
     callback source-pick(int,bool);
@@ -536,13 +537,13 @@ export component Pictures inherits Window {
             x:0; y:-155px; width:144px; height:154px;
             Frame {}
             for title[i] in ["保留当前图片","非文字","标为手动修图","撤销标记","未译部分用原文","撤销校正"]:Action {
-                x:2px;y:2px + i*25px;height:25px;width:140px;label:title;flat:true;
+                x:2px;y:2px + i*25px;height:25px;width:140px;label:title;flat:true;enabled:i!=5 || root.region-commands;
                 clicked=>{root.operation(["keep","ignore","external","revert","use-source","reset"][i]);menu.close();}
             }
         }
     }
     if root.page>0 && root.page!=3 && root.readable: Action {
-        x:parent.width - 177px;y:66px;height:29px;width:86px;label:"重新识别";clicked=>{root.operation("rescan");}
+        x:parent.width - 177px;y:66px;height:29px;width:86px;label:"重新识别";enabled:root.region-commands;clicked=>{root.operation("rescan");}
     }
     if root.page==3: Option {
         x:parent.width - 234px;y:66px;height:29px;width:137px;label:"模拟关闭图片导入"; chosen:root.restore;

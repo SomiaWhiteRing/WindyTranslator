@@ -73,6 +73,37 @@ pub fn document(cat: &Catalog, results: bool, file: &str) -> Result<Value> {
         Err(e) => Err(e.into()),
     }
 }
+/// Independent scan observations carry no editing, translation or write authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadHint { Whole, Limited, Layer, Other }
+impl ReadHint {
+    pub(crate) fn from_candidate(v: &Value) -> Option<Self> {
+        match v["origin"].as_str()? {
+            "supplemental-truecolor" if v["measured_source_faces"] == json!([0, 1, 2, 3, 4]) => Some(Self::Whole),
+            "supplemental-truecolor" => Some(Self::Limited),
+            "supplemental-isolated-palette" => Some(Self::Layer),
+            origin if origin.starts_with("supplemental-") => Some(Self::Other),
+            _ => None,
+        }
+    }
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::Whole => "完整文字带·只读",
+            Self::Limited => "文字带·缺字体对照·只读",
+            Self::Layer => "色层片段·只读",
+            Self::Other => "补读·只读",
+        }
+    }
+    fn state(self) -> &'static str {
+        match self {
+            Self::Whole => "source-readonly",
+            Self::Limited => "source-limited-fonts",
+            Self::Layer => "source-layer",
+            Self::Other => "hint",
+        }
+    }
+}
+
 pub struct Album {
     pub stale: bool,
     pub layout: Value,
@@ -165,7 +196,9 @@ impl Album {
             return issue;
         }
         let hints = list(&record["candidates"]);
-        if hints.iter().any(|c| c["blocking"] == true) {
+        // Hints from the old reader retain their old precedence. Optional
+        // evidence must never cover an existing issue, pending edit or owner.
+        if hints.iter().any(|c| c["blocking"] == true && ReadHint::from_candidate(c).is_none()) {
             return if hints.iter().any(|c| c["reason"] == "reading") {
                 "reading"
             } else {
@@ -196,6 +229,11 @@ impl Album {
             } else {
                 "fields"
             };
+        }
+        if let Some(kind) = hints.first().and_then(ReadHint::from_candidate) {
+            if hints.iter().all(|c| ReadHint::from_candidate(c) == Some(kind)) {
+                return kind.state();
+            }
         }
         if !hints.is_empty() {
             "hint"

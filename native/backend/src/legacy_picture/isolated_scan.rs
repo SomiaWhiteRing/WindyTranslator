@@ -376,7 +376,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
     }
     let fonts=face_receipts.into_iter().map(|((face,height),(count,d))|json!({"face":face,"height":height,"cells":count,"measured_sha256":format!("{:x}",d.finalize())})).collect::<Vec<_>>();
     let index = LegacyFontIndex::from_cells(&cells);
-    drop(cells);
+    let mut supplement = super::residual_truecolor::Collector::new(cells);
     let metadata = json!({"schema":1,"scope":"fresh isolated direct f788 reader; derived evidence only; no source edits or persisted layout input","revision":manifest.revision,"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"compiled_test_sha256":binary,
         "source_manifest_sha256":manifest_sha,"frame_sha256":manifest.frame_sha256,"misaki_sha256":manifest.misaki_sha256,"source_count":sources.len(),"native_count":inputs.files.len(),"fonts":fonts,
         "source_encoding":cfg.encoding,"japanese_source":cfg.japanese,
@@ -407,6 +407,10 @@ fn run(cfg: ScanConfig) -> Result<Value> {
                 (reader(), vec![])
             };
             let (returned, mut pending, review, trace) = traced?;
+            // Without final exclusion capture this run only receipts the frozen reader.
+            if cfg.catalog {
+                supplement.observe(im, call, cfg.japanese, returned.is_none() && review.is_empty() && pending.is_empty());
+            }
             if !matches!(call.kind, super::project_scan::CallKind::GridDiagnostic) {
                 for b in exclusions {
                     if b[0] >= 0 && b[1] >= 0 && b[2] > b[0] && b[3] > b[1] {
@@ -484,6 +488,8 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         !original_path.exists(),
         "scan-only operation created original backups"
     );
+    supplement.finish(&mut result);
+    write_new(&output.join("supplemental-reads.json"), &result.supplemental_reads)?;
     write_new(&output.join("inventory.json"), &result.inventory)?;
     write_new(&output.join("fresh-fields.json"), &result.regions)?;
     write_new(&output.join("diagnostics.json"), &result.diagnostics)?;
@@ -530,6 +536,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
     let mut names = vec![
         "metadata.json",
         "stages.jsonl",
+        "supplemental-reads.json",
         "inventory.json",
         "fresh-fields.json",
         "fresh-layout-meta.json",
@@ -568,11 +575,13 @@ fn run(cfg: ScanConfig) -> Result<Value> {
             .len();
         let mut pending_fields = 0usize;
         let mut pending_reviews = 0usize;
+        let mut supplemental_by_kind = [0usize; 3];
         let mut reasons = BTreeMap::<String, usize>::new();
         let mut per_resource = BTreeMap::<String, Value>::new();
         for (name, rows) in &catalog.pending {
             let mut f = 0;
             let mut r = 0;
+            let mut kinds = [0usize; 3];
             for row in rows {
                 if row["kind"] == "fresh-reader-field-without-native-write-proof" {
                     f += 1;
@@ -584,19 +593,31 @@ fn run(cfg: ScanConfig) -> Result<Value> {
                                 .to_owned(),
                         )
                         .or_default() += 1;
+                } else if row["kind"] == "supplemental-read" {
+                    let c = &row["candidate"];
+                    let k = match (c["scope"].as_str(), c["complete_field"].as_bool()) {
+                        (Some("whole-closed-band"), Some(true)) if c["measured_source_faces"] == json!([0,1,2,3,4]) => 0,
+                        (Some("whole-closed-band"), Some(true)) => 1,
+                        (Some("isolated-color-span"), Some(false)) => 2,
+                        _ => anyhow::bail!("unclassified supplemental read in isolated scan output"),
+                    };
+                    kinds[k] += 1;
                 } else {
                     r += 1;
                 }
             }
             pending_fields += f;
             pending_reviews += r;
-            per_resource.insert(name.clone(), json!({"write_pending":f,"reader_review":r}));
+            for (total, count) in supplemental_by_kind.iter_mut().zip(kinds) {
+                *total += count;
+            }
+            per_resource.insert(name.clone(), json!({"write_pending":f,"reader_review":r,"supplemental_reads":kinds.iter().sum::<usize>(),"full_band_all_five":kinds[0],"full_band_limited_profiles":kinds[1],"isolated_palette_span":kinds[2]}));
         }
         ensure!(
             old_formal == authorized + pending_fields,
             "fresh original reader accounting differs from actual catalog"
         );
-        catalog_summary = json!({"schema":3,"scope":"actual independent native source write authority after unmodified f788 reader; no translated target write attempted","reader_formal":old_formal,"write_authorized":authorized,"write_pending":pending_fields,"reader_review":pending_reviews,"pending_reasons":reasons,"pending_by_resource":per_resource,"block_key_count":catalog.blocks.len(),"source_roles_count":result.protected_roles.values().map(Vec::len).sum::<usize>(),"blocking_review_rect_count":protected.values().map(Vec::len).sum::<usize>()});
+        catalog_summary = json!({"schema":3,"scope":"actual independent native source write authority after unmodified f788 reader; no translated target write attempted","reader_formal":old_formal,"write_authorized":authorized,"write_pending":pending_fields,"reader_review":pending_reviews,"supplemental_readonly":supplemental_by_kind.iter().sum::<usize>(),"full_band_all_five":supplemental_by_kind[0],"full_band_limited_profiles":supplemental_by_kind[1],"isolated_palette_span":supplemental_by_kind[2],"pending_reasons":reasons,"pending_by_resource":per_resource,"block_key_count":catalog.blocks.len(),"source_roles_count":result.protected_roles.values().map(Vec::len).sum::<usize>(),"blocking_review_rect_count":protected.values().map(Vec::len).sum::<usize>()});
         // Every actual resource/formal/pending count can be reconciled with
         // the raw scanner. Keep this list separately from the short receipt.
         let mut resource_counts = BTreeMap::<String, [usize; 4]>::new();
@@ -615,6 +636,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         }
         for (name, rows) in &catalog.pending {
             for row in rows {
+                if row["kind"] == "supplemental-read" {continue;}
                 let i = if row["kind"] == "fresh-reader-field-without-native-write-proof" {
                     2
                 } else {

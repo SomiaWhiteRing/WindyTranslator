@@ -69,7 +69,7 @@ pub(crate) fn read_fresh(
     }
     let profiles=serde_json::Value::Array(measured.into_iter().map(|((face,height),(n,h))|serde_json::json!({"face":face,"height":height,"cells":n,"measured_sha256":format!("{:x}",h.finalize())})).collect());
     let index = LegacyFontIndex::from_cells(&cells);
-    drop(cells);
+    let mut supplement = super::residual_truecolor::Collector::new(cells);
     let total = inputs.files.len();
     let mut scanned = 0usize;
     let mut roles =
@@ -99,6 +99,7 @@ pub(crate) fn read_fresh(
                 )
             });
             let returned = returned?;
+            supplement.observe(im, call, japanese, returned.is_none() && review.is_empty() && pending.is_empty());
             if !matches!(call.kind, project_scan::CallKind::GridDiagnostic) {
                 for b in excluded {
                     if b[0] >= 0 && b[1] >= 0 && b[2] > b[0] && b[3] > b[1] {
@@ -135,6 +136,7 @@ pub(crate) fn read_fresh(
         out.sort();
         out.dedup();
     }
+    supplement.finish(&mut result);
     Ok((result, tables, profiles, index))
 }
 

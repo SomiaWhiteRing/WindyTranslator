@@ -4,8 +4,11 @@ use crate::raster::{self, num, rect, Glyphs, Raster};
 use indexmap::IndexMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-const LABELS: [(&str, &str); 23] = [
+const LABELS: [(&str, &str); 26] = [
     ("missing-reference", "脚本缺少图片文字"),
+    ("source-layer", "仅识别此色层，非整行"),
+    ("source-limited-fonts", "字模吻合，缺完整字体对照"),
+    ("source-readonly", "文字已读，不可自动写回"),
     ("partial", "可能漏字"),
     ("replaced", "有新文字未翻译"),
     ("conflict", "同一处有不同译文"),
@@ -29,7 +32,7 @@ const LABELS: [(&str, &str); 23] = [
     ("ignore", "非文字"),
     ("error", "导入问题"),
 ];
-const PENDING: [&str; 10] = [
+const PENDING: [&str; 12] = [
     "error",
     "mixed",
     "changed",
@@ -38,6 +41,8 @@ const PENDING: [&str; 10] = [
     "grid-size",
     "reading",
     "partial",
+    "source-readonly",
+    "source-limited-fonts",
     "replaced",
     "external",
 ];
@@ -127,6 +132,34 @@ impl BoxDrag {
     }
 }
 
+/// Display evidence retains its provenance even after sorting or multi-select.
+/// A supplemental observation is never an implicit input to manual correction.
+struct ReviewField {
+    id: String,
+    area: [i32; 4],
+    text: String,
+    readonly_tag: Option<&'static str>,
+}
+impl ReviewField {
+    fn formal(id: &str, region: &Value) -> Self {
+        Self {
+            id: id.to_owned(),
+            area: bounds(region),
+            text: crate::legacy_picture::selection::reading(region)
+                .unwrap_or_else(|_| raster::strip_colors(s(&region["text"]))),
+            readonly_tag: None,
+        }
+    }
+    fn candidate(v: &Value) -> Option<Self> {
+        Some(Self {
+            id: String::new(),
+            area: serde_json::from_value(v["box"].clone()).ok()?,
+            text: s(&v["text"]).to_owned(),
+            readonly_tag: ReadHint::from_candidate(v).map(ReadHint::tag),
+        })
+    }
+}
+
 pub struct Editor {
     name: String,
     key: String,
@@ -148,7 +181,7 @@ pub struct Editor {
     verified: Option<runtime::VerifiedCatalog>,
     multi: BTreeSet<String>,
     selected: BTreeSet<usize>,
-    fields: Vec<(String, [i32; 4], String)>,
+    fields: Vec<ReviewField>,
     text: String,
     selection: Option<[i32; 4]>,
     restore: bool,
@@ -241,7 +274,7 @@ impl Editor {
         };
         if list(&a.records[n]["candidates"])
             .iter()
-            .any(|c| c["blocking"] == true)
+            .any(|c| c["blocking"] == true && ReadHint::from_candidate(c).is_none())
         {
             return "待确认";
         }
@@ -405,6 +438,11 @@ impl Editor {
             self.name.clear();
             self.ids.clear();
             self.key.clear();
+            self.fields.clear();
+            self.selected.clear();
+            self.selection = None;
+            self.text.clear();
+            self.original_text.clear();
         }
         Ok(())
     }
@@ -448,31 +486,12 @@ impl Editor {
             } else {
                 0
             };
-            self.fields = self
-                .ids
-                .iter()
-                .map(|k| {
-                    let r = &a.layout["assets"][k];
-                    (
-                        k.clone(),
-                        bounds(r),
-                        crate::legacy_picture::selection::reading(r)
-                            .unwrap_or_else(|_| raster::strip_colors(s(&r["text"]))),
-                    )
-                })
+            self.fields = self.ids.iter()
+                .map(|k| ReviewField::formal(k, &a.layout["assets"][k]))
+                .chain(list(&a.records[name]["candidates"]).iter().filter_map(ReviewField::candidate))
                 .collect();
-            for hint in list(&a.records[name]["candidates"]) {
-                if let Ok(b) = serde_json::from_value(hint["box"].clone()) {
-                    self.fields
-                        .push((String::new(), b, s(&hint["text"]).into()));
-                }
-            }
-            self.fields.sort_by_key(|f| (f.1[1], f.1[0]));
-            let idx = self
-                .fields
-                .iter()
-                .position(|f| self.errors.contains_key(&f.0))
-                .unwrap_or(0);
+            self.fields.sort_by_key(|f| (f.area[1], f.area[0]));
+            let idx = self.fields.iter().position(|f| self.errors.contains_key(&f.id)).unwrap_or(0);
             self.selected.clear();
             if !self.fields.is_empty() {
                 self.selected.insert(idx);
@@ -543,12 +562,15 @@ impl Editor {
         let mut rows = vec![];
         let mut boxes = vec![];
         let mut refs = 0;
-        for (i, (k, [l, t, r, b], text)) in self.fields.iter().enumerate() {
+        for (i, field) in self.fields.iter().enumerate() {
+            let ReviewField { id: k, area: [l,t,r,b], text, readonly_tag } = field;
             let selected = self.selected.contains(&i);
             if selected {
                 refs += p.catalog.references(k).map(|v| v.len()).unwrap_or(0);
             }
-            let tag = if k.is_empty() {
+            let tag = if let Some(kind) = readonly_tag {
+                format!("【{kind}】")
+            } else if k.is_empty() {
                 "【待确认】".into()
             } else {
                 format!("（{l},{t}）")
@@ -580,7 +602,7 @@ impl Editor {
         let item = self.selected.first().and_then(|i| self.fields.get(*i));
         self.text = item
             .filter(|_| self.selected.len() == 1)
-            .map(|f| f.2.clone())
+            .map(|f| f.text.clone())
             .unwrap_or_default();
         let mut detail = if refs > 0 {
             format!("{refs}处引用")
@@ -596,32 +618,38 @@ impl Editor {
                 if why.is_empty() { "" } else { "，" },
                 label(why)
             );
-        } else if let Some(problem) = item.and_then(|f| self.errors.get(&f.0)) {
+        } else if let Some(problem) = item.and_then(|f| self.errors.get(&f.id)) {
             detail = short(p, n, problem);
         }
         self.original_text = self.text.clone();
-        let hint = item.is_some_and(|f| f.0.is_empty()) && self.selected.len() == 1;
-        let mut actions = vec![json!(["add", "识别选区", self.selection.is_some() || hint])];
-        if self.selected.len() == 1 && !hint {
-            actions.push(json!(["split", "拆分", true]));
-            actions.push(json!(["correct", "校正", true]));
+        let hint = item.is_some_and(|f| f.id.is_empty()) && self.selected.len() == 1;
+        let readonly = self.has_readonly_selection();
+        let mut actions = vec![];
+        if readonly {
+            detail = "补读线索仅供核对，不作为翻译项或自动写回依据。".into();
+        } else {
+            actions.push(json!(["add", "识别选区", self.selection.is_some() || hint]));
+            if self.selected.len() == 1 && !hint {
+                actions.push(json!(["split", "拆分", true]));
+                actions.push(json!(["correct", "校正", true]));
+            }
+            if self.selected.len() > 1 {
+                actions.push(json!(["merge", "合并", true]));
+            }
+            if !self.selected.is_empty() && !hint {
+                actions.push(json!(["remove", "移除", true]));
+            }
         }
-        if self.selected.len() > 1 {
-            actions.push(json!(["merge", "合并", true]));
-        }
-        if !self.selected.is_empty() && !hint {
-            actions.push(json!(["remove", "移除", true]));
-        }
-        if !self.edits.is_empty() {
+        if !readonly && !self.edits.is_empty() {
             actions.push(json!(["undo", "撤销", true]));
         }
-        if self.selection.is_some() {
+        if !readonly && self.selection.is_some() {
             actions.push(json!(["protect", "保护", true]));
         }
-        if !self.ids.is_empty() {
+        if !readonly && !self.ids.is_empty() {
             actions.push(json!(["translate", "译文校对", true]));
         }
-        out.push(json!({"event":"photo_review","name":n,"filename":format!("{}（{}）",actual(p,n),label(a.state(n))),"rows":rows,"boxes":boxes,"text":self.text,"actions":actions,"mode":self.mode,"editable":self.selection.is_some()||self.selected.len()==1,"detail":detail,"hidden":self.hidden.contains(n),"dirty":!self.edits.is_empty(),"notice":self.notice}));
+        out.push(json!({"event":"photo_review","name":n,"filename":format!("{}（{}）",actual(p,n),label(a.state(n))),"rows":rows,"boxes":boxes,"text":self.text,"actions":actions,"mode":self.mode,"region_commands":!readonly && !n.is_empty(),"editable":!readonly && (self.selection.is_some() || self.selected.len()==1),"detail":detail,"hidden":self.hidden.contains(n),"dirty":!self.edits.is_empty(),"notice":self.notice}));
     }
     fn render(&mut self, p: &Project, out: &Events, reset: bool) {
         if self.name.is_empty() {
@@ -741,10 +769,16 @@ impl Editor {
             Err(e)=>out.push(json!({"event":"photo_info","name":self.name,"notice":format!("{e:#}")}))
         }
     }
+    fn has_readonly_selection(&self) -> bool {
+        self.selected.iter().filter_map(|i| self.fields.get(*i)).any(|f| f.readonly_tag.is_some())
+    }
     fn correcting(&self) -> bool {
         self.page != 0 && (!self.edits.is_empty() || self.text != self.original_text)
     }
     fn update_regions(&mut self, p: &Project, out: &Events, op: &str, cursor: usize) -> Result<()> {
+        // All region mutators share this boundary, including toolbar rescan.
+        // A rescan otherwise clears previously saved manual correction actions.
+        ensure!(!self.has_readonly_selection(), "补读线索只读，不能作为校正选区");
         let initial = correction::original(p, &self.name);
         if op == "undo" {
             self.edits.pop();
@@ -754,15 +788,15 @@ impl Editor {
                 .selected
                 .iter()
                 .filter_map(|i| self.fields.get(*i))
-                .filter(|f| !f.0.is_empty())
-                .map(|f| f.0.clone())
+                .filter(|f| !f.id.is_empty())
+                .map(|f| f.id.clone())
                 .collect::<Vec<_>>();
             let area = self.selection.or_else(|| {
                 self.selected
                     .first()
                     .and_then(|i| self.fields.get(*i))
-                    .filter(|f| f.0.is_empty())
-                    .map(|f| f.1)
+                    .filter(|f| f.id.is_empty())
+                    .map(|f| f.area)
             });
             let next = correction::change(
                 p,
@@ -782,18 +816,8 @@ impl Editor {
             }
         }
         let next = self.edits.last().map(|e| &e.rows).unwrap_or(&initial);
-        self.fields = next
-            .iter()
-            .map(|(k, r)| {
-                (
-                    k.clone(),
-                    bounds(r),
-                    crate::legacy_picture::selection::reading(r)
-                        .unwrap_or_else(|_| raster::strip_colors(s(&r["text"]))),
-                )
-            })
-            .collect();
-        self.fields.sort_by_key(|f| (f.1[1], f.1[0]));
+        self.fields = next.iter().map(|(id, r)| ReviewField::formal(id, r)).collect();
+        self.fields.sort_by_key(|f| (f.area[1], f.area[0]));
         self.selection = None;
         self.selected.clear();
         if !self.fields.is_empty() {
@@ -861,7 +885,7 @@ impl Editor {
             "review" | "translate" => {
                 if op == "translate" {
                     if let Some(f) = self.selected.first().and_then(|i| self.fields.get(*i)) {
-                        self.key = f.0.clone();
+                        self.key = f.id.clone();
                     }
                 }
                 self.page = num(&m["page"]);
@@ -979,6 +1003,7 @@ impl Editor {
                 self.render(p, out, false);
             }
             "save" if self.page != 0 => {
+                ensure!(!self.has_readonly_selection() || !self.correcting(), "补读线索只读，不能提交当前校正");
                 if self.text != self.original_text {
                     self.update_regions(
                         p,
@@ -1058,7 +1083,10 @@ impl Editor {
                     self.review(p, out);
                 }
             }
-            "source_text" => self.text = s(&m["value"]).into(),
+            "source_text" => {
+                ensure!(!self.has_readonly_selection(), "补读线索只读，不能修改原文");
+                self.text = s(&m["value"]).into();
+            }
             "mark" | "protect" => {
                 let _lock = p.paths.lock()?;
                 let mut decisions = p.album.decisions.clone();
@@ -1108,7 +1136,10 @@ impl Editor {
                 save(&file, &rows)?;
                 out.log(&file.display().to_string());
             }
-            "undo" if self.text != self.original_text => self.review(p, out),
+            "undo" if self.text != self.original_text => {
+                ensure!(!self.has_readonly_selection(), "补读线索只读，不能作为校正选区");
+                self.review(p, out);
+            }
             "correct" | "add" | "remove" | "split" | "merge" | "undo" | "reset" | "rescan" => {
                 self.update_regions(p, out, op, num(&m["cursor"]) as usize)?;
             }
@@ -1143,3 +1174,6 @@ impl Editor {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) mod review_checks;

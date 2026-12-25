@@ -34,6 +34,10 @@ pub fn bind(win: &Pictures, link: &Link) {
 pub fn list(w: &Pictures, v: &Value) {
     let page = int(&v["page"]);
     w.set_readable(yes(&v["readable"]));
+    if int(&v["current"]) < 0 {
+        w.set_region_commands(false);
+        w.set_source_enabled(false);
+    }
     w.set_translatable(yes(&v["translatable"]) || page == 0);
     if page != w.get_page() {
         w.set_page(page);
@@ -98,6 +102,7 @@ pub fn receive(w: &Pictures, v: &Value) {
             w.set_notice(format!("已选{}张", names.len()).into());
         }
         "photo_review" => {
+            w.set_region_commands(yes(&v["region_commands"]));
             w.set_active(-1);
             w.set_filename(string(&v["filename"]));
             w.set_mode(int(&v["mode"]));

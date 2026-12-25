@@ -38,6 +38,8 @@ impl<P> Default for FreshRecognition<P> {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct FreshProject {
     pub regions: IndexMap<String, Vec<Value>>,
+    /// Independent read-only observations; never f788 fields or writer owners.
+    pub supplemental_reads: BTreeMap<String, Vec<Value>>,
     pub inventory: IndexMap<String, Value>,
     /// Original file actually used for each successfully decoded asset.
     /// Later formal proof/writer must recheck the raw source fingerprint.
