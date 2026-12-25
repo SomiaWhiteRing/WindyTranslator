@@ -312,15 +312,40 @@ fn retryable_dictionary_error(e: &anyhow::Error) -> bool {
     e.downcast_ref::<api::ChatStatus>()
         .is_some_and(|r| !r.quota && matches!(r.status, 408 | 429 | 500..=599))
 }
-fn request_rows(
+struct LeafRows<'a> {
+    block: &'a str,
+    depth: usize,
+    result: Result<Table>,
+}
+fn split_context(block: &str) -> Option<(&str, &str)> {
+    // Match the old whole-line bisection, never cut a record in half.
+    let boundaries = block
+        .match_indices('\n')
+        .map(|(i, _)| i + 1)
+        .filter(|i| *i < block.len())
+        .collect::<Vec<_>>();
+    let lines = boundaries.len() + 1;
+    if lines < 2 {
+        return None;
+    }
+    Some(block.split_at(boundaries[lines / 2 - 1]))
+}
+fn request_rows<'a>(
     client: &ureq::Agent,
     cfg: &Value,
     page: usize,
     template: &str,
-    block: &str,
+    block: &'a str,
     retries: usize,
     depth: usize,
-) -> Result<Table> {
+) -> Vec<LeafRows<'a>> {
+    let leaf = |result| {
+        vec![LeafRows {
+            block,
+            depth,
+            result,
+        }]
+    };
     let prompt = template.replace("{game_text}", block);
     for attempt in 0..=retries {
         let raw = match api::chat(client, cfg, "", &prompt) {
@@ -330,56 +355,39 @@ fn request_rows(
                     .is_some_and(|r| r.context_limit)
                     && depth < 5
                 {
-                    let half = block.chars().count().div_ceil(2);
-                    let parts = chunks(block, half.max(1), 0);
-                    if parts.len() > 1 {
-                        let mut rows = vec![];
-                        let mut successful = false;
-                        let mut last_error = None;
-                        for part in parts {
-                            match request_rows(
-                                client,
-                                cfg,
-                                page,
-                                template,
-                                part,
-                                retries,
-                                depth + 1,
-                            ) {
-                                Ok(part) => {
-                                    successful = true;
-                                    rows.extend(part)
-                                }
-                                Err(err) => last_error = Some(err),
-                            }
-                        }
-                        if successful {
-                            return Ok(rows);
-                        }
-                        return Err(last_error.unwrap_or(e));
+                    if let Some((left, right)) = split_context(block) {
+                        return [left, right]
+                            .into_iter()
+                            .flat_map(|child| {
+                                request_rows(client, cfg, page, template, child, retries, depth + 1)
+                            })
+                            .collect();
                     }
                 }
                 if attempt == retries || !retryable_dictionary_error(&e) {
-                    return Err(e);
+                    return leaf(Err(e));
                 }
                 std::thread::sleep(std::time::Duration::from_secs(1 << attempt.min(3)));
                 continue;
             }
         };
-        // Editor files may have legacy short rows. Generated CSV must follow the prompt.
-        let mut csv = csv::ReaderBuilder::new()
-            .has_headers(false)
-            .flexible(true)
-            .trim(csv::Trim::All)
-            .from_reader(api::stripped(&raw).as_bytes());
-        let mut rows = vec![];
-        for rec in csv.records() {
-            let rec = rec.context("字典 CSV 无效")?;
-            if rec.len() == HEADERS[page].len() && !matches!(&rec[0], "" | "原文") {
-                rows.push(rec.iter().map(str::to_owned).collect());
+        let parsed = (|| -> Result<Table> {
+            // Editor files may have legacy short rows. Generated CSV must follow the prompt.
+            let mut csv = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(true)
+                .trim(csv::Trim::All)
+                .from_reader(api::stripped(&raw).as_bytes());
+            let mut rows = vec![];
+            for rec in csv.records() {
+                let rec = rec.context("字典 CSV 无效")?;
+                if rec.len() == HEADERS[page].len() && !matches!(&rec[0], "" | "原文") {
+                    rows.push(rec.iter().map(str::to_owned).collect())
+                }
             }
-        }
-        return Ok(rows);
+            Ok(rows)
+        })();
+        return leaf(parsed);
     }
     unreachable!()
 }
@@ -451,27 +459,43 @@ pub fn generate(
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(parallel)
             .build()?;
-        let call = |block: &&str| {
-            request_rows(
-                &client,
-                cfg,
-                page,
-                &template,
-                block,
-                num("max_retries_per_chunk", 3).min(8),
-                0,
-            )
-        };
-        let mut results: Vec<_> = pool.install(|| blocks.par_iter().map(call).collect());
+        let nested: Vec<_> = pool.install(|| {
+            blocks
+                .par_iter()
+                .map(|&block| {
+                    request_rows(
+                        &client,
+                        cfg,
+                        page,
+                        &template,
+                        block,
+                        num("max_retries_per_chunk", 3).min(8),
+                        0,
+                    )
+                })
+                .collect()
+        });
+        let mut results = nested.into_iter().flatten().collect::<Vec<_>>();
         for _ in 0..num("failed_chunk_retry_rounds", 1).min(4) {
-            for (chunk, rows) in blocks.iter().zip(&mut results) {
-                if rows
-                    .as_ref()
-                    .is_err_and(|err| retryable_dictionary_error(err))
-                {
-                    *rows = call(chunk)
+            let mut recovered = vec![];
+            for leaf in results {
+                // Retry only failed leaves. Preserve their source order and
+                // retain every successful sibling without another paid call.
+                if leaf.result.as_ref().is_err_and(retryable_dictionary_error) {
+                    recovered.extend(request_rows(
+                        &client,
+                        cfg,
+                        page,
+                        &template,
+                        leaf.block,
+                        num("max_retries_per_chunk", 3).min(8),
+                        leaf.depth,
+                    ));
+                } else {
+                    recovered.push(leaf)
                 }
             }
+            results = recovered;
         }
         let mut best = indexmap::IndexMap::<String, Vec<String>>::new();
         let score = |r: &Vec<String>| {
@@ -480,14 +504,16 @@ pub fn generate(
                 r.iter().map(|v| v.chars().count()).sum::<usize>(),
             )
         };
-        let partial = opts["allow_partial_results"] != false && results.iter().any(Result::is_ok);
-        for result in results {
-            if partial && result.is_err() {
+        let partial =
+            opts["allow_partial_results"] != false && results.iter().any(|r| r.result.is_ok());
+        let chunked = blocks.len() > 1 || results.iter().any(|r| r.depth > 0);
+        for leaf in results {
+            if partial && leaf.result.is_err() {
                 continue;
             }
-            for row in result? {
+            for row in leaf.result? {
                 let term = &row[0];
-                if blocks.len() > 1
+                if chunked
                     && (term.chars().count() < 2
                         || term.starts_with('[') && term.ends_with(']')
                         || text

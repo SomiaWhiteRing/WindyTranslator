@@ -873,7 +873,7 @@ fn plan(
                 let prefill = db
                     .get(&key)
                     .map(|v| if v.is_empty() { text } else { v.as_str() })
-                    .or_else(|| protocol::unchanged(&file, &key, m, worker.cfg).then_some(text));
+                    .or_else(|| protocol::unchanged(&file, &key, m, worker.cfg));
                 if let Some(v) = prefill {
                     reuse(&mut results[&file][&key], m, v, false);
                     if let Some(rows) = summary["pending_review"][&file].as_object_mut() {

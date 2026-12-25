@@ -95,17 +95,22 @@ pub(super) fn japanese(language: &str) -> bool {
 static NUM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*\d{1,3}[.:：、)\]]\s*[^\s\d]").unwrap());
 
-pub(super) fn unchanged(file: &str, key: &str, m: &Value, cfg: &Value) -> bool {
+pub(super) fn unchanged<'a>(
+    file: &str,
+    key: &'a str,
+    m: &'a Value,
+    cfg: &Value,
+) -> Option<&'a str> {
+    let text = m["text_to_translate"].as_str().unwrap_or(key);
     if m["original_marker"] == "WOLFLogic" {
-        return true;
+        return Some(text);
     }
     if !japanese(s(&cfg["source_language"])) {
-        return false;
+        return None;
     }
     static FACE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^[ノヽヾ]*[(（](?:ツ|[・ωдД∀▽△≧≦゜゛´｀'＊*^＾._;；><＞＜ノＴ￣° 　-]+)[)）][ノヽヾ]*$").unwrap()
+        Regex::new(r"^[ノヽヾ]*[(（](?:ツ|[・ωдД∀▽△≧≦゜゛´｀`'＊*^＾._;；><＞＜ノＴ￣° 　-]+)[)）][ノヽヾ]*$").unwrap()
     });
-    let text = s(&m["text_to_translate"]);
     if m["original_marker"] == "Name"
         && matches!(
             file.to_lowercase().replace('\\', "/").as_str(),
@@ -116,11 +121,14 @@ pub(super) fn unchanged(file: &str, key: &str, m: &Value, cfg: &Value) -> bool {
         )
         && FACE.is_match(text.trim())
     {
-        return true;
+        // Preserve the exact source key of decorative names, not a
+        // normalization (e.g. the original half-width face).
+        return Some(key);
     }
-    ![key, text]
+    (![key, text]
         .iter()
-        .any(|t| has_kana(t) || t.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)))
+        .any(|t| has_kana(t) || t.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c))))
+    .then_some(text)
 }
 
 pub(super) struct Encoded {
@@ -156,7 +164,7 @@ impl Encoded {
         }
         let mut out = String::new();
         let mut controls = vec![];
-        let mut edges = vec![];
+        let mut edges = Vec::<Value>::new();
         let mut pos = 0;
         for (i, end, structural) in groups {
             let tag = format!("{prefix}{}]]", controls.len());
@@ -171,7 +179,13 @@ impl Encoded {
                     edge["end"] = tag.clone().into()
                 }
                 if map(&edge).count() > 1 {
-                    edges.push(edge)
+                    if let Some(existing) = edges.last_mut().filter(|e| e["line"] == edge["line"]) {
+                        for (k, v) in map(&edge) {
+                            existing[k] = v.clone();
+                        }
+                    } else {
+                        edges.push(edge);
+                    }
                 }
             }
             controls.push((tag, text[i..end].to_owned()));
@@ -445,9 +459,39 @@ pub(super) fn clean(source: &str, text: &str, quotes: bool) -> String {
     if !META.is_match(source) {
         static PREFIX: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"^(?:\s*\[(?:MARKER|FACE):[^\]]+\]\s*)+").unwrap());
+        static NUMBER_PREFIX: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\s*\d{1,3}[.:：、)\]]\s*").unwrap());
+        let numbered = source.lines().any(|line| {
+            NUMBER_PREFIX.find(line).is_some_and(|m| {
+                line[m.end()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_numeric())
+            })
+        });
         v = v
             .split('\n')
-            .map(|l| PREFIX.replace_all(l, ""))
+            .map(|l| {
+                let first = PREFIX.replace_all(l, "");
+                let clean = if !numbered {
+                    NUMBER_PREFIX
+                        .find(&first)
+                        .and_then(|m| {
+                            let rest = &first[m.end()..];
+                            // Do not cut a decimal/version or any genuinely numbered
+                            // input. This is the old echo cleanup, not a line deletion.
+                            if rest.chars().next().is_some_and(|c| !c.is_numeric()) {
+                                Some(rest.to_owned())
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| first.into_owned())
+                } else {
+                    first.into_owned()
+                };
+                PREFIX.replace_all(&clean, "").into_owned()
+            })
             .collect::<Vec<_>>()
             .join("\n");
     }
