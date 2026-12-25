@@ -40,17 +40,6 @@ jobs:
       - name: Validate release metadata
         run: python scripts/release.py validate
 
-      - name: Provision original Windows Japanese font providers
-        timeout-minutes: 20
-        shell: pwsh
-        run: |
-          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) {
-            $cap = Get-WindowsCapability -Online | Where-Object Name -like 'Language.Fonts.Jpan*'
-            if (!$cap) { throw 'Japanese Windows font capability is unavailable.' }
-            $cap | Where-Object State -ne Installed | Add-WindowsCapability -Online
-          }
-          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) { throw 'Exact Windows fonts missing; no substitute.' }
-
       - name: Configure locked native dependency headers
         shell: pwsh
         run: python scripts/native_build_environment.py
@@ -58,7 +47,9 @@ jobs:
       - name: Run native Rust migration regressions
         shell: pwsh
         run: |
-          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend
+          # The one historical picture test needs official optional OS fonts.
+          # It runs separately below, still as a mandatory pre-artifact gate.
+          cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend -- --skip legacy_picture::catalog_export::tests::product_keeps_old_positive_and_shows_supplement_as_readonly
           if ($LASTEXITCODE -ne 0) { throw "Rust migration regression failed." }
 
       - name: Exercise genuine Windows WOLF DAT bridge
@@ -128,6 +119,17 @@ jobs:
             throw "Expected build identity for website update checks."
           }
 
+      - name: Provision original Windows Japanese font providers
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) {
+            $cap = Get-WindowsCapability -Online | Where-Object Name -like 'Language.Fonts.Jpan*'
+            if (!$cap) { throw 'Japanese Windows font capability is unavailable.' }
+            $cap | Where-Object State -ne Installed | Add-WindowsCapability -Online
+          }
+          if (!(Test-Path "$env:WINDIR/Fonts/msgothic.ttc") -or !(Test-Path "$env:WINDIR/Fonts/msmincho.ttc")) { throw 'Exact Windows fonts missing; no substitute.' }
+
       - name: Verify packaged RM engine migration with synthetic games
         shell: pwsh
         run: |
@@ -135,6 +137,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "RM regression backend build failed." }
           python -B scripts/test_rust26_rm.py --backend "$env:CARGO_TARGET_DIR/release/examples/rm_parity_backend.exe" --package "dist/$env:APP_NAME" --expect-commit "$env:GITHUB_SHA"
           if ($LASTEXITCODE -ne 0) { throw "Packaged RM migration regression failed." }
+
+      - name: Verify historical picture output with exact system fonts
+        shell: pwsh
+        run: |
+          $result = & cargo test --release --locked --manifest-path native/desktop/Cargo.toml -p windy-backend --lib legacy_picture::catalog_export::tests::product_keeps_old_positive_and_shows_supplement_as_readonly -- --exact --nocapture 2>&1
+          $status = $LASTEXITCODE
+          $result | Write-Host
+          if ($status -ne 0 -or (($result -join ' ') -notmatch 'test result: ok\. 1 passed; 0 failed')) { throw "Expected exactly one original picture regression to pass." }
 
       - name: Zip dist output
         id: zip
