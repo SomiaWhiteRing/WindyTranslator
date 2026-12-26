@@ -172,12 +172,8 @@ struct Table {
     headers: [ModelRc<SharedString>; 2],
 }
 impl Table {
-    fn new(v: &Value, link: &Link) -> Result<Self, slint::PlatformError> {
-        let w = Dictionary::new()?;
-        w.set_app_icon(icon());
-        w.set_heading(string(&v["title"]));
-        w.set_base(yes(&v["base"]));
-        let pages = [0usize, 1].map(|i| {
+    fn pages(v: &Value) -> [ModelRc<WordRow>; 2] {
+        [0usize, 1].map(|i| {
             model(
                 array(&v["tables"][i])
                     .iter()
@@ -187,7 +183,15 @@ impl Table {
                     })
                     .collect(),
             )
-        });
+        })
+    }
+
+    fn new(v: &Value, link: &Link) -> Result<Self, slint::PlatformError> {
+        let w = Dictionary::new()?;
+        w.set_app_icon(icon());
+        w.set_heading(string(&v["title"]));
+        w.set_base(yes(&v["base"]));
+        let pages = Self::pages(v);
         let headers = [0usize, 1].map(|i| strings(&v["headers"][i]));
         let l = link.clone();
         w.on_switch_page(move |page| l.local(json!({"dict_page":page})));
@@ -392,8 +396,14 @@ impl Dialogs {
                 }
             }
             "dictionary" => {
-                self.dictionary = None;
-                self.dictionary = Some(Table::new(v, link)?);
+                if let Some(table) = &mut self.dictionary {
+                    // Applying the base dictionary refreshes the open editor.
+                    // Keep its HWND alive for the modal completion dialog.
+                    table.pages = Table::pages(v);
+                    table.switch(table.window.get_page() as usize);
+                } else {
+                    self.dictionary = Some(Table::new(v, link)?);
+                }
                 if let Some(w) = &self.api {
                     w.set_blocked(true);
                 }
