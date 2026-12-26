@@ -163,7 +163,7 @@ pub(crate) fn coverage(candidate: &Candidate, required: &BTreeSet<char>) -> Resu
     ensure!(checked, "字体文件不再提供所选字族");
     Ok(missing)
 }
-pub(crate) fn required(p: &Paths, sample: &str) -> BTreeSet<char> {
+pub(crate) fn required(p: &Paths, sample: &str) -> (BTreeSet<char>, bool) {
     let mut chars = BTreeSet::new();
     let mut translated = false;
     if let Ok(rows) = scan_origin(p) {
@@ -193,7 +193,7 @@ pub(crate) fn required(p: &Paths, sample: &str) -> BTreeSet<char> {
     if !translated {
         chars = sample.chars().filter(|c| resources::asian(*c)).collect()
     }
-    chars
+    (chars, translated)
 }
 /// Prepare copies and manifest as members of the same verified patch as Game.dat.
 pub(crate) fn copy_plan(

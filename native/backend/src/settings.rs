@@ -151,7 +151,23 @@ impl Session {
                     self.cfg["output_settings"]["legacy_encoding"] = m["value"].clone();
                 }
             }
-            "notify" => self.cfg["enable_completion_notification"] = m["value"].clone(),
+            "notify" => {
+                let mut enabled = m["value"] == true;
+                #[cfg(windows)]
+                if enabled && shell::interactive() {
+                    enabled = notifications::register(true).unwrap_or_else(|e| {
+                        self.out.log(&format!("注册提醒失败：{e:#}"));
+                        builtin::message(
+                            "注册失败",
+                            "未能注册 Windows 通知身份，完成提醒已自动关闭。",
+                            false,
+                        );
+                        false
+                    });
+                    self.cfg["completion_notification_identity_registered"] = enabled.into();
+                }
+                self.cfg["enable_completion_notification"] = enabled.into();
+            }
             "auto_import_after_release" => {
                 self.cfg["pro_mode_settings"]["auto_import_after_release"] = m["value"].clone()
             }
@@ -164,6 +180,9 @@ impl Session {
     pub fn answer(&mut self, m: &Value) -> Result<()> {
         let choice = std::mem::take(&mut self.choice);
         if m["accepted"] != true {
+            if choice == "release" {
+                self.out.log("取消选择翻译文件。");
+            }
             return Ok(());
         }
         let i = m["index"].as_u64().unwrap_or(0) as usize;
@@ -352,7 +371,15 @@ impl Session {
             "remove" => {
                 if engine::confirm(
                     "确认删除",
-                    &format!("确定要删除选中的 {} 行吗？", m["count"]),
+                    &format!(
+                        "确定要删除选中的 {} 行吗？\n(在 '{}' 表格中)",
+                        m["count"],
+                        if m["page"] == 1 {
+                            "事物词典"
+                        } else {
+                            "人物词典"
+                        }
+                    ),
                 ) {
                     self.out.push(json!({"event":"dictionary_delete"}));
                 }
@@ -374,6 +401,9 @@ impl Session {
                 dictionary::store(&paths, &tables)?;
                 if m["action"] == "apply" {
                     self.out.push(dictionary::open(&paths, &title, self.base)?);
+                    if shell::interactive() && !self.base {
+                        builtin::message("操作完成", "应用基础字典已完成。", false);
+                    }
                 }
                 self.out.log("字典数据已手动保存。");
             }
@@ -556,16 +586,27 @@ impl Session {
                 || updates::installed(&self.root)?.is_empty()
             {
                 let link = updates::site_url(s(&self.update_info["notesUrl"]))?;
-                std::process::Command::new("explorer.exe")
-                    .arg(link)
-                    .spawn()?;
+                shell::open(link.as_ref())?;
+                return Ok(());
+            }
+            if self.tools.any_running()
+                || self.photos.is_some()
+                || !self.pairs.name.is_empty()
+                || !self.choice.is_empty()
+            {
+                event["status"] = "请先关闭运行中的工具和编辑窗口，再更新 WindyTranslator。".into();
+                event["busy"] = false.into();
+                event["primary"] = "立即更新".into();
+                event["later"] = "稍后".into();
+                event["notes"] = self.update_info["notes"].clone();
+                self.out.push(event);
                 return Ok(());
             }
             self.save_config()?;
             event["status"] = "正在下载更新…".into();
             event["updating"] = true.into();
             self.out.push(event.clone());
-            match updates::prepare(&self.root, &self.update_info, &self.out) {
+            match updates::install(&self.root, &self.update_info, &self.out) {
                 Ok(()) => {
                     self.updating = true;
                     return Ok(());

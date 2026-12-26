@@ -267,6 +267,58 @@ impl Editor {
     fn dirty(&self, p: &Project) -> bool {
         !self.drafts.is_empty() || !self.widths.is_empty() || self.places != p.album.placements
     }
+    pub fn needs_save_before_review(&self, p: &Project) -> bool {
+        self.page == 0 && self.dirty(p)
+    }
+    fn report(&self, p: &Project, out: &Events) -> Result<()> {
+        let suggested = Path::new("图片处理清单.json");
+        let file = if shell::interactive() {
+            let Some(path) = shell::pick(shell::Picker::PictureReport)? else {
+                return Ok(());
+            };
+            path
+        } else {
+            p.paths.work.join(suggested)
+        };
+        let a = &p.album;
+        let mut rows = Vec::with_capacity(self.visible.len());
+        for name in &self.visible {
+            let record = &a.records[name];
+            let (action, reason) = self
+                .plan
+                .get(name)
+                .map(|(action, reason)| (*action, reason.as_str()))
+                .unwrap_or_else(|| {
+                    (
+                        record["result"][0].as_str().unwrap_or("none"),
+                        s(&record["result"][1]),
+                    )
+                });
+            let mut fields = Vec::new();
+            for id in a.grouped.get(name).into_iter().flatten() {
+                let r = &a.layout["assets"][id];
+                let text = if self.page == 3 {
+                    a.live.get(id).map_or("", String::as_str)
+                } else {
+                    self.value(p, id)
+                };
+                fields.push(json!({
+                    "原文": crate::legacy_picture::selection::reading(r)?,
+                    "译文": if text==s(&r["text"]) {""} else {text},
+                    "帧":r["frame"], "位置":bounds(r), "引用数":p.catalog.references(id)?.len(),
+                    "问题":self.errors.get(id).map_or("",String::as_str)
+                }));
+            }
+            rows.push(json!({
+                "文件":actual(p,name), "原路径":name, "状态":label(a.state(name)),
+                "动作":label(action), "原因":label(reason), "原图":raster::path(p,name,false)?,
+                "待确认":list(&record["candidates"]), "译项":fields
+            }));
+        }
+        save(&file, &rows)?;
+        out.log(&file.display().to_string());
+        Ok(())
+    }
     fn status(&self, p: &Project, n: &str) -> &'static str {
         let a = &p.album;
         let Some(ids) = a.grouped.get(n) else {
@@ -1059,6 +1111,7 @@ impl Editor {
             }
             "multi" => {
                 let name = s(&m["name"]);
+                ensure!(self.visible.iter().any(|v| v == name), "未找到图片");
                 if !self.multi.remove(name) {
                     self.multi.insert(name.into());
                 }
@@ -1088,6 +1141,42 @@ impl Editor {
                 self.text = s(&m["value"]).into();
             }
             "mark" | "protect" => {
+                let Some(first) = self.multi.first() else {
+                    return Ok(Effect::None);
+                };
+                let choice = s(&m["choice"]);
+                if self.multi.len() > 1 {
+                    ensure!(
+                        op == "mark"
+                            && matches!(choice, "ignore" | "keep" | "")
+                            && self.multi.iter().all(|name| {
+                                let state = p.album.state(name);
+                                !p.album.grouped.contains_key(name)
+                                    && list(&p.album.records[name]["candidates"]).is_empty()
+                                    && if choice.is_empty() {
+                                        matches!(state, "ignore" | "keep")
+                                    } else {
+                                        state == "empty"
+                                    }
+                            }),
+                        "只能批量标记没有文字框和疑似文字的图片"
+                    );
+                    let action = if choice.is_empty() {
+                        "撤销标记"
+                    } else {
+                        label(choice)
+                    };
+                    if shell::interactive()
+                        && !engine::confirm(
+                            "处理图片",
+                            &format!("{first}等{}张图片，{action}？", self.multi.len()),
+                        )
+                    {
+                        return Ok(Effect::None);
+                    }
+                } else if choice == "use-source" && p.album.state(first) != "replaced" {
+                    return Ok(Effect::None);
+                }
                 let _lock = p.paths.lock()?;
                 let mut decisions = p.album.decisions.clone();
                 for name in &self.multi {
@@ -1110,7 +1199,6 @@ impl Editor {
                             .context("无效保护区域")?
                             .push(json!(b));
                     } else {
-                        let choice = s(&m["choice"]);
                         ensure!(
                             matches!(choice, "" | "ignore" | "external" | "keep" | "use-source"),
                             "无效标记"
@@ -1130,12 +1218,7 @@ impl Editor {
                 self.preflight(p, out)?;
                 self.refresh(p, out)?;
             }
-            "report" => {
-                let rows:Vec<_>=self.visible.iter().map(|name|json!({"文件":actual(p,name),"原路径":name,"状态":label(p.album.state(name)),"动作":self.plan.get(name).map(|x|label(x.0)),"原因":self.plan.get(name).map(|x|&x.1)})).collect();
-                let file = p.paths.work.join("图片处理清单.json");
-                save(&file, &rows)?;
-                out.log(&file.display().to_string());
-            }
+            "report" => self.report(p, out)?,
             "undo" if self.text != self.original_text => {
                 ensure!(!self.has_readonly_selection(), "补读线索只读，不能作为校正选区");
                 self.review(p, out);

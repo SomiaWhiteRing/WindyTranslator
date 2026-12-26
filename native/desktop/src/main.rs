@@ -103,7 +103,6 @@ fn append_line(previous: SharedString, value: &Value) -> SharedString {
 
 impl Desktop {
     fn new(win: Main, link: Link) -> Self {
-        win.set_app_icon(icon());
         let l = link.clone();
         win.on_path_edited(move |path| l.local(json!({"edit_path":path.as_str()})));
         let l = link.clone();
@@ -222,6 +221,15 @@ impl Desktop {
             } else if let Some(editor) = &self.pairs {
                 editor.request_close();
             } else if !self.dialog {
+                if self.win.get_busy()
+                    && !windy_backend::builtin::confirm(
+                        "确认退出",
+                        "有后台任务正在运行，确定停止任务并退出吗？",
+                    )
+                {
+                    return;
+                }
+                self.win.set_status("正在停止并保存…".into());
                 self.link.send(json!({"op":"close"}));
             }
             return;
@@ -662,11 +670,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args_os().nth(1).is_some_and(|a| a == "--stdio") {
         return bridge::stdio();
     }
+    #[cfg(windows)]
+    let _installation = match windy_backend::Installation::start(&bridge::root()?) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            windy_backend::builtin::message("WindyTranslator", &format!("{error:#}"), false);
+            return Err(error.into());
+        }
+    };
     let (tx, rx) = mpsc::channel();
-    let link = bridge::spawn(tx)?;
     let win = Main::new()?;
+    // Do not acknowledge an update if window creation or rendering fails.
+    win.set_app_icon(icon());
+    win.show()?;
+    let link = bridge::spawn(tx)?;
     let mut app = Desktop::new(win, link);
-    app.win.show()?;
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(8), move || {
         for message in rx.try_iter().take(100) {

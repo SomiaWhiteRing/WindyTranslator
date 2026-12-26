@@ -11,6 +11,8 @@ mod import_images;
 #[allow(dead_code)]
 pub(crate) mod legacy_picture;
 mod marshal;
+#[cfg(windows)]
+mod notifications;
 mod other;
 pub mod pairs;
 mod photos;
@@ -20,10 +22,13 @@ mod raster;
 mod reports;
 pub mod scripts;
 mod settings;
+pub mod shell;
 pub mod storage;
 mod supplement;
 mod tools;
 mod updates;
+#[cfg(windows)]
+pub use updates::Installation;
 mod wolf;
 use crate::{project::*, storage::*};
 use anyhow::{bail, ensure, Context, Result};
@@ -280,6 +285,20 @@ impl Session {
                 self.photos = Some(e);
             }
             "picture" => {
+                if shell::interactive()
+                    && msg["action"] == "review"
+                    && self
+                        .photos
+                        .as_ref()
+                        .zip(self.project.as_ref())
+                        .is_some_and(|(e, p)| e.needs_save_before_review(p))
+                {
+                    if !engine::confirm("图片翻译", "保存译文后切换？") {
+                        return Ok(());
+                    }
+                    // Reload saved scripts before the new tab performs its preflight.
+                    self.progress(&json!({"op":"picture","action":"save"}))?;
+                }
                 let e = self.photos.as_mut().context("图片窗口已关闭")?;
                 let p = self.project.as_mut().context("未打开工程")?;
                 match e.dispatch(p, msg, &self.out)? {
@@ -387,7 +406,12 @@ impl Session {
                 let dir = self.paths()?.work.join("translated");
                 let mut files = std::fs::read_dir(&dir)?
                     .filter_map(|e| e.ok())
-                    .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
+                    .filter(|f| {
+                        let path = f.path();
+                        path.extension()
+                            .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+                            && path.is_file()
+                    })
                     .map(|e| e.file_name().to_string_lossy().to_string())
                     .collect::<Vec<_>>();
                 files.sort();
@@ -426,7 +450,8 @@ impl Session {
                     .push(json!({"event":"easy_status","text":"翻译完成"}));
                 self.out.push(json!({"event":"easy_progress","value":100}));
             }
-            "initialize" | "export" | "rename" | "import" | "start_game" | "supplement" => {
+            "initialize" | "export" | "rename" | "import" | "import_originals" | "start_game"
+            | "supplement" => {
                 engine::task(
                     name,
                     self.paths()?,
@@ -470,7 +495,6 @@ impl Session {
                 self.out.epoch = msg["epoch"].as_u64().unwrap_or(self.out.epoch + 1);
                 self.open(s(&msg["path"]))?;
             }
-            _ if msg["epoch"].as_u64().is_some_and(|n| n != self.out.epoch) => {}
             "tab" => {
                 if msg["tab"] == 2 && self.project.is_none() {
                     self.reload()?;
@@ -486,9 +510,20 @@ impl Session {
                 self.progress(msg)?
             }
             "action" if name == "browse" => {
-                if let Some(path) = engine::browse() {
+                if let Some(folder) = shell::pick(shell::Picker::Folder)? {
+                    let Some(engine) = detect(&folder) else {
+                        let reason =
+                            "选择的目录不是有效的受支持游戏目录（未找到可识别的游戏数据文件）。";
+                        builtin::message("路径无效", reason, false);
+                        self.out.log("选择了无效的游戏目录。");
+                        return Ok(());
+                    };
+                    let path = folder.to_str().context("目录名称无法转换为 Unicode")?;
                     self.out.push(json!({"event":"path","path":path}));
-                    self.open(&path)?;
+                    self.open(path)?;
+                    self.out
+                        .log(&format!("已选择游戏目录: {path} ({engine:?})"));
+                    self.out.status("游戏目录已选择，可以开始操作。");
                 }
             }
             "tool_args" => self.tools.launch(
@@ -641,10 +676,31 @@ pub fn run(
     app.out.push(
         json!({"event":"ready","mode":app.cfg["selected_mode"],"version":version(&app.root)}),
     );
-    updates::acknowledge(&app.root)?;
+    if shell::interactive() {
+        updates::acknowledge(&app.root)?;
+    }
     app.tools.discover(&app.root, &app.cfg, &app.out);
     app.state();
     app.out.log("程序已启动，请选择游戏目录");
+    #[cfg(windows)]
+    if shell::interactive() && app.cfg["enable_completion_notification"] == true {
+        // Earlier Rust builds saved the toggle without a Windows identity.
+        // Reuse an existing shortcut and request permission only if missing.
+        let registered = app.cfg["completion_notification_identity_registered"] == true;
+        match notifications::register(!registered) {
+            Ok(true) if !registered => {
+                app.cfg["completion_notification_identity_registered"] = true.into();
+                app.dirty = true;
+            }
+            Ok(false) => {
+                app.cfg["enable_completion_notification"] = false.into();
+                app.dirty = true;
+                app.state();
+            }
+            Err(e) => app.out.log(&format!("注册提醒失败：{e:#}")),
+            _ => {}
+        }
+    }
     let mut startup = None;
     if !std::env::args_os().any(|arg| arg == "--stdio")
         && app.cfg["updates"]["check_on_startup"] == true
@@ -661,7 +717,7 @@ pub fn run(
         drop(background);
     }
     for item in inbox {
-        let msg = match item {
+        let mut msg = match item {
             Incoming::Request(msg) => msg,
             Incoming::ToolLog(text, to_main) => {
                 if to_main {
@@ -724,7 +780,51 @@ pub fn run(
         if app.out.stop.load(Ordering::Relaxed) {
             continue;
         }
-        let busy = msg["op"] == "submit"
+        if msg["op"] != "path" && msg["epoch"].as_u64().is_some_and(|v| v != app.out.epoch) {
+            if let Some(id) = msg.get("request_id") {
+                app.out
+                    .push(json!({"event":"done","request_id":id,"ok":true}));
+            }
+            continue;
+        }
+        // Ask only for the explicit desktop action. Easy mode, automatic
+        // post-release import and external clients remain non-interactive.
+        if shell::interactive()
+            && msg["op"] == "action"
+            && msg["name"] == "import"
+            && app.paths.as_ref().is_some_and(|p| {
+                p.engine == Engine::Rm
+                    && [p.scripts.as_path(), &p.game.join("StringScripts_Origin")]
+                        .iter()
+                        .any(|dir| dir.join("PictureText/layout.json").is_file())
+            })
+        {
+            match builtin::message(
+                "导入图片译文",
+                "是：导入图片译文，没译文的图片恢复原图。\n否：不导入图片译文，恢复原图。\n两种方式都会导入普通文本。",
+                true,
+            ) {
+                Some(true) => {}
+                Some(false) => msg["name"] = "import_originals".into(),
+                None => continue,
+            }
+        }
+        let answered_task = msg["op"] == "answer"
+            && msg["accepted"] == true
+            && matches!(app.choice.as_str(), "release" | "supplement");
+        let operation = if answered_task {
+            if app.choice == "release" {
+                "release_json"
+            } else {
+                "supplement"
+            }
+        } else if msg["op"] == "submit" {
+            "submit"
+        } else {
+            s(&msg["name"])
+        };
+        let busy = answered_task
+            || msg["op"] == "submit"
             || msg["op"] == "action"
                 && matches!(
                     s(&msg["name"]),
@@ -736,6 +836,7 @@ pub fn run(
                         | "release_json"
                         | "rename"
                         | "import"
+                        | "import_originals"
                         | "generate_dictionary"
                         | "supplement"
                 );
@@ -753,19 +854,21 @@ pub fn run(
         if busy {
             app.out.push(json!({"event":"working","busy":false}));
             if app.cfg["enable_completion_notification"] == true
-                && std::env::args_os().all(|arg| arg != "--stdio")
+                && shell::interactive()
+                && !matches!(app.choice.as_str(), "release" | "supplement")
+                && !app.out.stop.load(Ordering::Relaxed)
             {
-                engine::notify(result.is_ok());
+                #[cfg(windows)]
+                if let Err(error) = notifications::send(result.is_ok()) {
+                    app.out.log(&format!("Windows 完成提醒发送失败：{error:#}"));
+                }
             }
             app.state();
         }
         if let Err(e) = &result {
             let text = format!("{e:#}");
             if busy {
-                app.reports.capture(
-                    if msg["op"] == "submit" { "submit" } else { s(&msg["name"]) },
-                    &text,
-                );
+                app.reports.capture(operation, &text);
             } else if msg["op"] == "tool" || (msg["op"] == "action" && msg["name"] == "shortcut") {
                 app.reports.capture("tool", &text);
             }
@@ -774,6 +877,19 @@ pub fn run(
                     .push(json!({"event":"tool_log","text":format!("启动失败：{text}")}));
             }
             app.out.log(&text);
+            if shell::interactive() {
+                let title = match (s(&msg["op"]), s(&msg["name"]), s(&msg["action"])) {
+                    ("action", "start_game", _) => Some("启动失败"),
+                    ("dict", _, "apply") => Some("操作失败"),
+                    ("action", "browse", _) => Some("选择游戏目录"),
+                    ("action", "release_json", _) => Some("释放翻译文件"),
+                    ("picture", _, "report") => Some("导出清单失败"),
+                    _ => None,
+                };
+                if let Some(title) = title {
+                    builtin::message(title, &text, false);
+                }
+            }
             app.out.push(json!({"event":"failed","text":text}));
         }
         if let Some(id) = msg.get("request_id") {

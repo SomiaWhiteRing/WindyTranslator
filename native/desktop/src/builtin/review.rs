@@ -14,6 +14,7 @@ struct Editor {
     language: String,
     loading: Option<Loading>,
     book: Option<Book>,
+    exported: Vec<(usize, String)>,
     visible: Vec<usize>,
     selected: Option<usize>,
     editing: Option<usize>,
@@ -64,6 +65,7 @@ impl Editor {
             .into(),
         );
         self.book = Some(book);
+        self.exported.clear();
         self.selected = None;
         self.rules_dirty = false;
         w.set_selected_rule(-1);
@@ -263,8 +265,26 @@ impl Editor {
             self.select(w, index as usize)
         }
     }
+    // Save As leaves the source and the review's original diff intact.
+    // Only changes made since the last successful export need a warning.
+    fn edits(book: &Book) -> impl Iterator<Item = (usize, &str)> {
+        book.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.dirty())
+            .map(|(i, e)| (i, e.text.as_str()))
+    }
+    fn needs_export(&self) -> bool {
+        self.book.as_ref().is_some_and(|b| {
+            Self::edits(b).ne(self.exported.iter().map(|(i, text)| (*i, text.as_str())))
+        })
+    }
     fn save(&mut self, w: &ReviewWindow) -> Result<bool> {
-        if let Some(i) = self.selected {
+        if !w.get_integrated() {
+            if !self.resolve(w, false)? {
+                return Ok(false);
+            }
+        } else if let Some(i) = self.selected {
             if self.book.as_ref().unwrap().entries[i].text != w.get_translation().as_str() {
                 self.apply(w)?;
             }
@@ -275,14 +295,26 @@ impl Editor {
         let file = if w.get_integrated() {
             b.path.clone()
         } else if let Some(path) =
-            tools::choose_json(Some(&b.path.with_extension("linecheck_reviewed.json")))
+            tools::choose_json(Some(&b.path.with_extension("linecheck_reviewed.json")))?
         {
             path
         } else {
             return Ok(false);
         };
         w.set_status(b.save(&file, w.get_integrated())?.into());
+        if !w.get_integrated() {
+            self.exported = Self::edits(b)
+                .map(|(i, text)| (i, text.to_owned()))
+                .collect();
+        }
         self.filter(w)?;
+        if !w.get_integrated() {
+            tools::message(
+                "导出完成",
+                &format!("已保存到：\n{}", file.display()),
+                false,
+            );
+        }
         Ok(true)
     }
     fn leave(&mut self, w: &ReviewWindow) -> Result<bool> {
@@ -298,19 +330,11 @@ impl Editor {
             if !self.resolve(w, false)? {
                 return Ok(false);
             }
-            if self
-                .book
-                .as_ref()
-                .is_some_and(|b| b.entries.iter().any(|e| e.dirty()))
-            {
+            if self.needs_export() {
                 match tools::message("未保存修改", "是否将当前修改另存为？", true) {
                     None => return Ok(false),
-                    Some(true) => {
-                        if !self.save(w)? {
-                            return Ok(false);
-                        }
-                    }
-                    Some(false) => {}
+                    Some(true) if !self.save(w)? => return Ok(false),
+                    _ => {}
                 }
             }
         }
@@ -351,12 +375,23 @@ impl Editor {
             "load" | "browse" => {
                 let path = if op == "load" {
                     PathBuf::from(w.get_path().as_str())
-                } else if let Some(f) = tools::choose_json(None) {
+                } else if let Some(f) = tools::choose_json(None)? {
                     f
                 } else {
                     return Ok(());
                 };
-                if self.leave(w)? {
+                let changed =
+                    self.rules_dirty
+                        || self.needs_export()
+                        || self.book.as_ref().zip(self.selected).is_some_and(|(b, i)| {
+                            b.entries[i].text != w.get_translation().as_str()
+                        });
+                if !changed
+                    || tools::confirm(
+                        "确认切换",
+                        "当前存在未导出的修改或未保存的规则。切换文件将放弃这些修改，是否继续？",
+                    )
+                {
                     self.load(w, path);
                 }
                 return Ok(());
@@ -533,6 +568,7 @@ pub fn run(args: &Args) -> Result<()> {
         language: args.get("--font-language").unwrap_or("").into(),
         loading: None,
         book: None,
+        exported: vec![],
         visible: vec![],
         selected: None,
         editing: None,

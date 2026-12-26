@@ -27,49 +27,16 @@ pub fn confirm(title: &str, message: &str) -> bool {
     // SAFETY: both UTF-16 strings are terminated and live through MessageBoxW.
     unsafe {
         MessageBoxW(
-            std::ptr::null_mut(),
+            crate::shell::owner(),
             wide(message).as_ptr(),
             wide(title).as_ptr(),
             MB_YESNO | MB_DEFBUTTON2 | MB_SETFOREGROUND,
         ) == IDYES
     }
 }
-#[cfg(windows)]
-pub fn browse() -> Option<String> {
-    use windows_sys::Win32::{System::Com::*, UI::Shell::*};
-    let title = wide("选择游戏目录");
-    let mut buffer = [0u16; 260];
-    // SAFETY: the shell owns the PIDL until CoTaskMemFree. Both buffers live
-    // for the entire modal call on the session thread.
-    unsafe {
-        let initialized = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) >= 0;
-        let info = BROWSEINFOW {
-            lpszTitle: title.as_ptr(),
-            ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-            ..Default::default()
-        };
-        let id = SHBrowseForFolderW(&info);
-        let ok = !id.is_null() && SHGetPathFromIDListW(id, buffer.as_mut_ptr()) != 0;
-        if !id.is_null() {
-            CoTaskMemFree(id.cast());
-        }
-        if initialized {
-            CoUninitialize();
-        }
-        ok.then(|| {
-            String::from_utf16_lossy(
-                &buffer[..buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len())],
-            )
-        })
-    }
-}
 #[cfg(not(windows))]
 pub fn confirm(_: &str, _: &str) -> bool {
     false
-}
-#[cfg(not(windows))]
-pub fn browse() -> Option<String> {
-    None
 }
 pub fn detect_encoding(p: &Paths, modules: &Path) -> Result<String> {
     detect_with_player(&p.game, &modules.join("EasyRPG/Player.exe"))
@@ -760,6 +727,7 @@ fn import(
     cfg: &Value,
     src: &str,
     target: &str,
+    restore: bool,
     out: &Events,
 ) -> Result<()> {
     let temp = tempfile::tempdir_in(&p.game)?;
@@ -806,7 +774,7 @@ fn import(
         } else {
             project.album.read_scripts(p, &project.catalog)?;
             let mut glyphs = Glyphs::new(p, modules, target, settings::language(cfg));
-            let plan = import_images::Plan::inspect(&project, &mut glyphs, false, true, out)?;
+            let plan = import_images::Plan::inspect(&project, &mut glyphs, restore, true, out)?;
             let count = plan
                 .outcomes
                 .values()
@@ -1013,10 +981,12 @@ pub fn task(
                 .find(|f| f.is_file())
                 .context("未在游戏目录中找到 Player.exe、Game.exe 或 RPG_RT.exe。")?
         };
+        out.log(&format!("尝试启动游戏: {}", program.display()));
         Command::new(&program)
             .current_dir(&p.game)
             .spawn()
             .with_context(|| format!("启动游戏失败：{}", program.display()))?;
+        out.log("游戏已启动（在单独进程中）。");
         return Ok(());
     }
     let _lock = p.lock()?;
@@ -1067,8 +1037,16 @@ pub fn task(
             export(p, modules, cfg, &src, out)?;
             out.status("导出文本完成");
         }
-        "import" => {
-            import(p, modules, cfg, &src, target, out)?;
+        "import" | "import_originals" => {
+            import(
+                p,
+                modules,
+                cfg,
+                &src,
+                target,
+                name == "import_originals",
+                out,
+            )?;
             out.status("导入文本完成");
         }
         "rename" if target == "65001" => out.status("已保留原文件名"),
@@ -1080,48 +1058,3 @@ pub fn task(
     }
     Ok(())
 }
-
-#[cfg(windows)]
-pub fn notify(success: bool) {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::Shell::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    unsafe extern "system" fn visit(hwnd: HWND, flag: isize) -> i32 {
-        let mut pid = 0;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid != std::process::id() || IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            if GetForegroundWindow() == hwnd {
-                return 0;
-            }
-            let mut data = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: 1,
-                uFlags: NIF_INFO | NIF_TIP,
-                dwInfoFlags: if flag != 0 { NIIF_INFO } else { NIIF_WARNING },
-                ..Default::default()
-            };
-            let title = wide("WindyTranslator");
-            let message = wide(if flag != 0 {
-                "当前任务已完成"
-            } else {
-                "当前任务出现问题"
-            });
-            data.szTip[..title.len()].copy_from_slice(&title);
-            data.szInfoTitle[..title.len()].copy_from_slice(&title);
-            data.szInfo[..message.len()].copy_from_slice(&message);
-            Shell_NotifyIconW(NIM_DELETE, &data);
-            Shell_NotifyIconW(NIM_ADD, &data);
-            FlashWindow(hwnd, 1);
-        }
-        0
-    }
-    unsafe {
-        EnumWindows(Some(visit), success as isize);
-    }
-}
-#[cfg(not(windows))]
-pub fn notify(_: bool) {}

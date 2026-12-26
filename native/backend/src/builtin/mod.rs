@@ -175,56 +175,7 @@ pub fn count(args: &Args) -> i32 {
     0
 }
 
-#[cfg(windows)]
-pub fn choose_json(save_as: Option<&Path>) -> Option<PathBuf> {
-    use windows_sys::Win32::UI::Controls::Dialogs::*;
-    let mut buf = vec![0u16; 32768];
-    if let Some(path) = save_as {
-        for (slot, c) in buf
-            .iter_mut()
-            .take(32767)
-            .zip(path.to_string_lossy().encode_utf16())
-        {
-            *slot = c;
-        }
-    }
-    let filter: Vec<_> = "JSON files\0*.json\0All files\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let ext: Vec<_> = "json\0".encode_utf16().collect();
-    let mut info = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        lpstrFile: buf.as_mut_ptr(),
-        nMaxFile: buf.len() as u32,
-        lpstrFilter: filter.as_ptr(),
-        lpstrDefExt: ext.as_ptr(),
-        Flags: OFN_NOCHANGEDIR
-            | OFN_PATHMUSTEXIST
-            | if save_as.is_some() {
-                OFN_OVERWRITEPROMPT
-            } else {
-                OFN_FILEMUSTEXIST
-            },
-        ..Default::default()
-    };
-    // All buffers stay alive through the synchronous common dialog.
-    let ok = unsafe {
-        if save_as.is_some() {
-            GetSaveFileNameW(&mut info)
-        } else {
-            GetOpenFileNameW(&mut info)
-        }
-    };
-    (ok != 0).then(|| {
-        PathBuf::from(String::from_utf16_lossy(
-            &buf[..buf.iter().position(|v| *v == 0).unwrap_or(buf.len())],
-        ))
-    })
-}
-#[cfg(not(windows))]
-pub fn choose_json(_: Option<&Path>) -> Option<PathBuf> {
-    None
-}
+pub use crate::shell::choose_json;
 
 #[cfg(windows)]
 pub fn message(title: &str, text: &str, question: bool) -> Option<bool> {
@@ -238,7 +189,7 @@ pub fn message(title: &str, text: &str, question: bool) -> Option<bool> {
     // MessageBoxW reads both null-terminated strings synchronously.
     match unsafe {
         MessageBoxW(
-            std::ptr::null_mut(),
+            crate::shell::owner(),
             wide(text).as_ptr(),
             wide(title).as_ptr(),
             style | MB_SETFOREGROUND,

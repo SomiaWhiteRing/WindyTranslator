@@ -1,4 +1,4 @@
-//! Validate full release archives before handing the staged files to the
+//! Validate indexed or full release archives before handing the staged files to the
 //! existing Windows updater. Source checkouts never replace themselves.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -9,7 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 const SITE: &str = "https://viprpg.org";
+mod delta;
+#[cfg(windows)]
+mod recovery;
+#[cfg(windows)]
+pub use recovery::Installation;
 const MANIFEST: &str = "package-files.json";
+const BUILD: &str = "_internal/build-info.json";
+const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 const HELPER: &str = "_internal/WindyUpdater.exe";
 pub(crate) fn site_url(value: &str) -> Result<String> {
     if value.starts_with('/') && !value.starts_with("//") {
@@ -73,7 +80,11 @@ pub fn check(root: &Path) -> Result<Value> {
         return Ok(Value::Null);
     }
     let old = &data["installedRelease"];
-    if old.is_null() || build.is_empty() {
+    ensure!(
+        old.is_null() || (old.is_object() && !build.is_empty()),
+        "已安装版本与当前程序不匹配"
+    );
+    if old.is_null() {
         return Ok(data);
     }
     ensure!(
@@ -93,12 +104,13 @@ fn managed(name: &str) -> Result<()> {
     ensure!(
         (name == MANIFEST
             || name == "WindyTranslator.exe"
+            || name == "WindyUpdater.exe"
             || name.starts_with("_internal/")
             || name.starts_with("tools/"))
             && !name.contains(['\\', ':', '*', '?', '<', '>', '|', '"'])
-            && name
-                .split('/')
-                .all(|s| !s.is_empty() && !s.ends_with([' ', '.'])),
+            && name.split('/').all(|s| !s.is_empty()
+                && !s.ends_with([' ', '.'])
+                && !s.chars().any(char::is_control)),
         "更新包路径无效：{name}"
     );
     Ok(())
@@ -108,42 +120,80 @@ fn digest(path: &Path) -> Result<String> {
     std::io::copy(&mut fs::File::open(path)?, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
 }
-fn verify(dir: &Path) -> Result<Value> {
-    let manifest = object(&dir.join(MANIFEST))?;
-    let files = &manifest["files"];
+fn manifest(dir: &Path) -> Result<Value> {
+    let file = dir.join(MANIFEST);
+    ensure!(fs::metadata(&file)?.len() <= MAX_MANIFEST, "更新清单过大");
+    let data = object(&file)?;
+    let files = data["files"].as_object().context("缺少程序清单")?;
     ensure!(
-        manifest["schemaVersion"] == 1
-            && files.get("WindyTranslator.exe").is_some()
-            && files.get(HELPER).is_some(),
+        data["schemaVersion"] == 1
+            && files.len() <= 40000
+            && files.contains_key("WindyTranslator.exe")
+            && files.contains_key(BUILD)
+            && (files.contains_key(HELPER) || files.contains_key("WindyUpdater.exe")),
         "缺少程序清单"
     );
-    for (name, entry) in map(files) {
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    for (name, entry) in files {
         managed(name)?;
+        let hash = s(&entry["sha256"]);
+        let size = entry["size"].as_u64().context("无效文件大小")?;
+        total = total.checked_add(size).context("文件过大")?;
+        ensure!(
+            name != MANIFEST
+                && seen.insert(fold(name))
+                && total <= 2 * 1024 * 1024 * 1024
+                && hash.len() == 64
+                && hash.bytes().all(|c| c.is_ascii_hexdigit()),
+            "无效的更新文件记录：{name}"
+        );
+    }
+    Ok(data)
+}
+
+fn verify(dir: &Path, previous: Option<&Value>) -> Result<Value> {
+    let data = manifest(dir)?;
+    let base = dir.canonicalize()?;
+    for (name, entry) in map(&data["files"]) {
+        // The installed tree was verified before fetching the delta. The
+        // updater reads staged bytes only for changed files and build metadata.
+        if name != BUILD && previous.is_some_and(|old| old["files"][name] == *entry) {
+            continue;
+        }
         let file = child(dir, name)?;
         ensure!(
-            file.canonicalize()?.starts_with(dir.canonicalize()?)
-                && fs::metadata(&file)?.len() == entry["size"].as_u64().context("文件长度无效")?
+            file.canonicalize()?.starts_with(&base)
+                && fs::metadata(&file)?.len() == entry["size"].as_u64().unwrap()
                 && digest(&file)? == entry["sha256"],
             "更新文件校验失败：{name}"
         );
     }
-    Ok(manifest)
+    let build = object(&dir.join(BUILD))?;
+    ensure!(
+        build["autoUpdateProtocol"] == 1
+            && build["applicationBuildId"] == data["applicationBuildId"],
+        "更新清单身份不匹配"
+    );
+    Ok(data)
 }
-pub fn prepare(root: &Path, info: &Value, out: &Events) -> Result<()> {
-    let id = installed(root)?;
+fn extract<R: Read>(mut entry: zip::read::ZipFile<'_, R>, stage: &Path, name: &str) -> Result<()> {
+    let path = child(stage, name)?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let mut file = fs::File::create_new(path)?;
+    let bytes = entry.size();
     ensure!(
-        !id.is_empty() && info["installedRelease"]["applicationBuildId"] == id,
-        "源码运行不支持替换程序，请使用完整 Windows 安装包。"
+        std::io::copy(&mut entry.by_ref().take(bytes + 1), &mut file)? == bytes,
+        "解压长度不符"
     );
-    let old = verify(root)?;
-    let artifact = &info["artifact"];
-    let next = s(&artifact["applicationBuildId"]);
-    let size = artifact["sizeBytes"].as_u64().context("缺少更新大小")?;
-    ensure!(
-        artifact["format"] == "zip" && (1..=95_000_000).contains(&size) && !next.is_empty(),
-        "更新包参数无效"
-    );
-    let mut response = api::agent(180).get(site_url(s(&artifact["url"]))?).call()?;
+    file.flush()?;
+    Ok(())
+}
+fn full(stage: &Path, artifact: &Value, size: u64) -> Result<Value> {
+    let mut response = api::agent(1800)
+        .get(site_url(s(&artifact["url"]))?)
+        .header("Accept-Encoding", "identity")
+        .call()?;
     let mut data = vec![];
     response
         .body_mut()
@@ -155,17 +205,12 @@ pub fn prepare(root: &Path, info: &Value, out: &Events) -> Result<()> {
             && format!("{:x}", Sha256::digest(&data)) == s(&artifact["sha256"]).to_lowercase(),
         "更新包校验失败"
     );
-    let work = tempfile::Builder::new()
-        .prefix(".windy-update-")
-        .tempdir_in(root)?;
-    let stage = work.path().join("staged");
-    let backup = work.path().join("backup");
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data))?;
     let mut seen = HashSet::new();
     let mut total = 0u64;
     ensure!(zip.len() <= 80000, "更新包文件数量过多");
     for i in 0..zip.len() {
-        let mut entry = zip.by_index(i)?;
+        let entry = zip.by_index(i)?;
         if entry.is_dir() {
             continue;
         }
@@ -175,26 +220,78 @@ pub fn prepare(root: &Path, info: &Value, out: &Events) -> Result<()> {
             .context("无效安装包")?
             .to_owned();
         managed(&name)?;
-        ensure!(seen.insert(name.to_lowercase()), "重复文件");
+        ensure!(seen.insert(fold(&name)), "重复文件");
         total = total.checked_add(entry.size()).context("文件过大")?;
         ensure!(total <= 2 * 1024 * 1024 * 1024, "更新包过大");
-        let path = child(&stage, &name)?;
-        fs::create_dir_all(path.parent().unwrap())?;
-        let mut file = fs::File::create_new(path)?;
-        let bytes = entry.size();
-        ensure!(
-            std::io::copy(&mut entry.by_ref().take(bytes + 1), &mut file)? == bytes,
-            "解压长度不符"
-        );
-        file.flush()?;
+        extract(entry, stage, &name)?;
     }
-    let new = verify(&stage)?;
+    let new = verify(stage, None)?;
     ensure!(
-        installed(&stage)? == next
-            && new["applicationBuildId"] == next
-            && old["applicationBuildId"] == id,
+        seen.len() == map(&new["files"]).count() + 1,
+        "压缩包和清单不一致"
+    );
+    Ok(new)
+}
+fn stage(work: &Path, artifact: &Value, size: u64, old: &Value, out: &Events) -> Result<Value> {
+    let stage = work.join("staged");
+    if !s(&artifact["fileIndexUrl"]).is_empty() {
+        let partial = tempfile::tempdir_in(work)?;
+        match delta::download(partial.path(), artifact, size, old, out) {
+            Ok(data) => {
+                fs::rename(partial.path(), &stage)?;
+                return Ok(data);
+            }
+            Err(error) => {
+                out.running()?;
+                out.log(&format!("差量更新不可用，回退完整 ZIP：{error:#}"));
+            }
+        }
+    }
+    full(&stage, artifact, size)
+}
+fn lock_key(root: &Path) -> String {
+    format!("{:x}", Sha256::digest(fold(&display_path(root)).as_bytes()))
+}
+pub fn install(root: &Path, info: &Value, out: &Events) -> Result<()> {
+    // Selection may have changed while the update window was open.
+    let fresh = check(root)?;
+    ensure!(
+        fresh["releaseId"] == info["releaseId"]
+            && fresh["releaseSequence"] == info["releaseSequence"]
+            && fresh["artifact"] == info["artifact"]
+            && !fresh.is_null(),
+        "推荐版本已改变，请重新检查更新。"
+    );
+    prepare(root, &fresh, out)
+}
+
+fn prepare(root: &Path, info: &Value, out: &Events) -> Result<()> {
+    let id = installed(root)?;
+    ensure!(
+        !id.is_empty() && info["installedRelease"]["applicationBuildId"] == id,
+        "源码运行不支持替换程序，请使用完整 Windows 安装包。"
+    );
+    let old = verify(root, None)?;
+    ensure!(old["applicationBuildId"] == id, "当前清单身份不匹配");
+    let old_hash = digest(&root.join(MANIFEST))?;
+    let artifact = &info["artifact"];
+    let next = s(&artifact["applicationBuildId"]);
+    let size = artifact["sizeBytes"].as_u64().context("缺少更新大小")?;
+    ensure!(
+        artifact["format"] == "zip" && (1..=95_000_000).contains(&size) && !next.is_empty(),
+        "更新包参数无效"
+    );
+    let work = tempfile::Builder::new()
+        .prefix(".windy-update-")
+        .tempdir_in(root)?;
+    let new = stage(work.path(), artifact, size, &old, out)?;
+    let stage = work.path().join("staged");
+    let backup = work.path().join("backup");
+    ensure!(
+        new["applicationBuildId"] == next && digest(&root.join(MANIFEST))? == old_hash,
         "更新清单身份不匹配"
     );
+    out.running()?;
     for (name, _) in map(&new["files"]) {
         ensure!(
             old["files"].get(name).is_some() || !root.join(name).try_exists()?,
@@ -209,15 +306,26 @@ pub fn prepare(root: &Path, info: &Value, out: &Events) -> Result<()> {
         let dest = child(&backup, name)?;
         fs::create_dir_all(dest.parent().unwrap())?;
         fs::copy(root.join(name), &dest)?;
-        ensure!(digest(&dest)? == digest(&root.join(name))?, "备份校验失败");
+        let expected = if name == MANIFEST {
+            &old_hash
+        } else {
+            s(&old["files"][name]["sha256"])
+        };
+        ensure!(digest(&dest)? == expected, "备份校验失败");
     }
     let helper = work.path().join("WindyUpdater.exe");
-    fs::copy(root.join(HELPER), &helper)?;
-    let key = format!(
-        "{:x}",
-        Sha256::digest(fold(&root.to_string_lossy()).as_bytes())
+    let source = if old["files"][HELPER].is_object() {
+        HELPER
+    } else {
+        "WindyUpdater.exe"
+    };
+    fs::copy(root.join(source), &helper)?;
+    ensure!(
+        digest(&helper)? == old["files"][source]["sha256"],
+        "更新助手校验失败"
     );
-    let task = json!({"schemaVersion":1,"install":root,"parentPid":std::process::id(),"oldManifestHash":digest(&root.join(MANIFEST))?,"newManifestHash":digest(&stage.join(MANIFEST))?,"buildId":next,"lockKey":key,"state":"prepared"});
+    let key = lock_key(root);
+    let task = json!({"schemaVersion":1,"install":root,"parentPid":std::process::id(),"oldManifestHash":old_hash,"newManifestHash":digest(&stage.join(MANIFEST))?,"buildId":next,"lockKey":key,"state":"prepared"});
     save(&work.path().join("task.json"), &task)?;
     let mut child = engine::command(&helper)
         .arg(work.path())
@@ -225,7 +333,7 @@ pub fn prepare(root: &Path, info: &Value, out: &Events) -> Result<()> {
         .spawn()?;
     let kept = work.keep();
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(15) {
+    while start.elapsed() < Duration::from_secs(45) {
         if object(&kept.join("ready.json"))?["pid"] == child.id() {
             out.status("准备完成，正在重启更新…");
             return Ok(());

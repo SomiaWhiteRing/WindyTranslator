@@ -71,9 +71,11 @@ pub fn spawn(queue: Sender<Event>) -> io::Result<Link> {
         writer,
     };
     let events = queue.clone();
+    let ui = windy_backend::shell::thread_id();
     thread::Builder::new()
         .name("windy-session".into())
         .spawn(move || {
+            windy_backend::shell::attach_desktop(ui);
             let result = windy_backend::run(root, requests, move |msg, pixels| {
                 let _ = events.send(Event::Data(msg, pixels));
             });

@@ -49,6 +49,7 @@ pub struct Fonts {
     available: Vec<Candidate>,
     checks: String,
     required: BTreeSet<char>,
+    from_scripts: bool,
 }
 impl Fonts {
     pub fn load(p: &Paths, modules: &Path) -> Result<Option<Self>> {
@@ -99,7 +100,7 @@ impl Fonts {
         let sample =
             "中文：风雪之夜，勇者获得新技能。  日本語：風雪の夜、勇者は新しい技を覚えた。  ABC 123"
                 .to_string();
-        let required = font_files::required(p, &sample);
+        let (required, from_scripts) = font_files::required(p, &sample);
         let mut obj = Self {
             original,
             current,
@@ -109,6 +110,7 @@ impl Fonts {
             available,
             checks: String::new(),
             required,
+            from_scripts,
         };
         obj.checks = font_files::verify_managed(p, revision)
             .err()
@@ -179,7 +181,7 @@ impl Fonts {
             "sample" => {
                 self.sample = s(&m["value"]).into();
                 self.size = raster::num(&m["size"]).clamp(8, 48);
-                self.required = font_files::required(p, &self.sample);
+                (self.required, self.from_scripts) = font_files::required(p, &self.sample);
             }
             "apply" => {
                 let _lock = p.lock()?;
@@ -197,19 +199,52 @@ impl Fonts {
                 save(&path, &data)?;
                 let file = folder.join("manifest.json");
                 let mut manifest = object(&file)?;
-                let mut ack: BTreeSet<String> = serde_json::from_value(
-                    manifest["font_revision"]["system_font_copy_ack"].clone(),
-                )
-                .unwrap_or_default();
                 let choices: [Option<&Candidate>; 4] = std::array::from_fn(|i| {
                     self.selected[i]
                         .checked_sub(2)
                         .and_then(|j| self.available.get(j))
                 });
-                for c in choices.iter().flatten().filter(|c| c.kind == "system") {
-                    if !ack.contains(&c.family) {
-                        ensure!(engine::confirm("复制系统字体",&format!("将 {} 的字体文件复制到游戏目录。请先确认有权复制与分发该字体。继续？",c.family)),"未授权复制系统字体");
-                        ack.insert(c.family.clone());
+                let ack: BTreeSet<_> = choices
+                    .iter()
+                    .flatten()
+                    .filter(|c| c.kind == "system")
+                    .map(|c| c.family.clone())
+                    .collect();
+                if !ack.is_empty() {
+                    let names = ack.iter().cloned().collect::<Vec<_>>().join("\n");
+                    ensure!(shell::interactive(), "复制系统字体前必须确认字体授权");
+                    if !engine::confirm("系统字体授权确认",&format!("将把以下系统字体复制到游戏目录：\n{names}\n\n请确认你有权随译版分发这些字体。")) {
+                        return Ok(());
+                    }
+                }
+                if self.from_scripts {
+                    let mut problems = Vec::new();
+                    for (i, family) in values.iter().enumerate().filter(|(_, v)| !v.is_empty()) {
+                        let Some(c) = choices[i]
+                            .or_else(|| self.available.iter().find(|c| c.family == *family))
+                        else {
+                            continue;
+                        };
+                        if let Ok(missing) = font_files::coverage(c, &self.required) {
+                            if !missing.is_empty() {
+                                problems.push(format!(
+                                    "槽位 {} {}：缺少 {} 字 {}",
+                                    i + 1,
+                                    family,
+                                    missing.len(),
+                                    missing.iter().take(20).collect::<String>()
+                                ));
+                            }
+                        }
+                    }
+                    if !problems.is_empty()
+                        && shell::interactive()
+                        && !engine::confirm(
+                            "字体仍有缺字",
+                            &format!("{}\n\n仍要应用该字体方案吗？", problems.join("\n")),
+                        )
+                    {
+                        return Ok(());
                     }
                 }
                 let (mut extra, mut revision) =

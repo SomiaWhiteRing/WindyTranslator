@@ -9,6 +9,25 @@ use std::{
     thread,
 };
 
+// Built-ins and the bundled host use UTF-8. Standalone console tools may
+// still emit the current Windows ANSI code page, like the old Python host.
+fn log_line(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.into();
+    }
+    #[cfg(windows)]
+    if let Ok(len) = i32::try_from(bytes.len()) {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+        let mut wide = vec![0u16; bytes.len()];
+        let n =
+            unsafe { MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+        if n > 0 {
+            return String::from_utf16_lossy(&wide[..n as usize]).into();
+        }
+    }
+    String::from_utf8_lossy(bytes)
+}
+
 fn identifier(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
@@ -176,6 +195,9 @@ impl Tools {
             "未找到独立工具程序"
         );
         Ok(crate::engine::command(&exe))
+    }
+    pub fn any_running(&self) -> bool {
+        !self.running.is_empty()
     }
     pub fn finished(&mut self, id: &str, result: &str, root: &Path, cfg: &Value, out: &Events) {
         self.running.remove(id);
@@ -350,12 +372,14 @@ impl Tools {
             out.push(json!({"event":"tool_args","entry":script,"cwd":cwd,"args":args}));
             return Ok(());
         }
+        // One pipe preserves the child's write order across both streams.
+        let (reader, writer) = std::io::pipe()?;
         let mut process = Self::command(root, &dir, m)?
             .current_dir(cwd)
             .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(writer.try_clone()?)
+            .stderr(writer)
             .spawn()?;
         let display = s(&m["name"]).to_owned();
         self.running.insert(id.into());
@@ -369,27 +393,15 @@ impl Tools {
         let id = id.to_owned();
         let game = p.map(|p| p.game.clone());
         let queue = out.queue.clone();
-        let stdout = process.stdout.take().unwrap();
-        let stderr = process.stderr.take().unwrap();
         thread::spawn(move || {
-            let read = |pipe: Box<dyn std::io::Read + Send>| {
-                let queue = queue.clone();
-                let tag = display.clone();
-                thread::spawn(move || {
-                    for bytes in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
-                        let line = String::from_utf8_lossy(&bytes);
-                        let _ = queue.send(Incoming::ToolLog(
-                            format!("[{tag}] {}", line.trim_end()),
-                            to_main,
-                        ));
-                    }
-                })
-            };
-            let a = read(Box::new(stdout));
-            let b = read(Box::new(stderr));
+            for bytes in BufReader::new(reader).split(b'\n').map_while(Result::ok) {
+                let line = log_line(&bytes);
+                let _ = queue.send(Incoming::ToolLog(
+                    format!("[{display}] {}", line.trim_end()),
+                    to_main,
+                ));
+            }
             let code = process.wait().ok().and_then(|v| v.code()).unwrap_or(-1);
-            let _ = a.join();
-            let _ = b.join();
             let _ = queue.send(Incoming::ToolFinished {
                 id,
                 game,
@@ -423,9 +435,7 @@ impl Tools {
             }
             "tools_folder" => {
                 fs::create_dir_all(root.join("tools"))?;
-                std::process::Command::new("explorer.exe")
-                    .arg(root.join("tools"))
-                    .spawn()?;
+                shell::open(root.join("tools").as_os_str())?;
             }
             "tools_help" => out.push(
                 json!({"event":"tools_help","text":"该页面展示的是tools文件夹下的翻译辅助工具。\n如果你有自己在用的RM2K翻译辅助工具，只需要按照tools文件夹下的`小工具文档.md`填写manifest.json后放入tools就可以让其通过WindyTranslator启动~\n（可以把文档发给AI帮忙写）"}),

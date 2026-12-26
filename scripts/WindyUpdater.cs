@@ -327,6 +327,15 @@ internal static class WindyUpdater
 
         if (recover)
         {
+            // The restarting client may itself be one of the files to restore.
+            int launcher;
+            if (Int32.TryParse(Environment.GetEnvironmentVariable("WINDY_RECOVERY_PARENT_PID"), out launcher))
+            {
+                Environment.SetEnvironmentVariable("WINDY_RECOVERY_PARENT_PID", null);
+                var wait = Stopwatch.StartNew();
+                while (Alive(launcher) && wait.ElapsedMilliseconds < 60000) Thread.Sleep(100);
+                Require(!Alive(launcher), "恢复启动程序未正常退出。");
+            }
             using (new InstallLock(key)) { Restore(work, install, task); State(work, task, "restored"); }
             Restart(install, work, false);
             return;
