@@ -486,7 +486,9 @@ impl<'a> Painter<'a> {
         if casts && self.l.outline_count == 0 {
             let shade = shade(self.region, "shadow").unwrap();
             let projected: Vec<_> = target.iter().map(|&(y, x)| (y + 1, x + 1)).collect();
-            if !self.l.same_letters {
+            // Fixed UI fields can share a border with the next row. Neighbouring
+            // paper is not part of the target glyph's one-pixel drop shadow.
+            if !self.l.same_letters && self.region["kind"] != "fixed" {
                 self.draw_margin_shadow(
                     &projected
                         .iter()

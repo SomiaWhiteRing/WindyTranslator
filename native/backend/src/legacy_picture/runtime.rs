@@ -71,7 +71,6 @@ pub(crate) fn read_fresh(
     let index = LegacyFontIndex::from_cells(&cells);
     let mut supplement = super::residual_truecolor::Collector::new(cells);
     let total = inputs.files.len();
-    let mut scanned = 0usize;
     let mut roles =
         std::collections::BTreeMap::<String, Vec<super::native_source_types::Rect>>::new();
     let mut result = project_scan::scan_project_with_context(
@@ -80,11 +79,7 @@ pub(crate) fn read_fresh(
         code,
         japanese,
         true,
-        || {
-            progress(scanned, total)?;
-            scanned += 1;
-            Ok(())
-        },
+        |scanned| progress(scanned, total),
         |im, call| {
             let mut pending = Vec::new();
             let mut review = Vec::new();
@@ -654,10 +649,12 @@ fn fresh_catalog_with_manual(
     let receipts = source_receipts(p)?;
     let known = known_rendered(p, &receipts)?;
     catalog_export::verify_project_originals(&inputs, &originals, &known, &receipts)?;
+    let mut last_progress = None;
     let (raw, tables, profiles, index) =
         read_fresh(&inputs, &originals, modules, code, japanese, |i, n| {
-            if i % 64 == 0 {
-                out.running()?;
+            out.running()?;
+            if (i % 64 == 0 || i == n) && last_progress != Some(i) {
+                last_progress = Some(i);
                 out.status(&format!("正在识别图片文字… {i}/{n}"));
             }
             Ok(())
@@ -863,7 +860,11 @@ pub(crate) fn prepare(
     usages: project::Usages,
     out: &Events,
 ) -> Result<(Value, SourceSnapshot)> {
-    let (catalog, before) = fresh_catalog(p, modules, code, japanese, usages, out)?;
+    let (mut catalog, before) = fresh_catalog(p, modules, code, japanese, usages, out)?;
+    #[cfg(windows)]
+    if japanese {
+        super::panel_ocr::supplement(p, &mut catalog, out)?;
+    }
     publish_original_backups(p, &catalog)?;
     let after = verify_after_backups(&before, p, modules, code, &catalog)?;
     crate::save(&folder.join("layout.json"), &catalog.layout)?;
@@ -1411,10 +1412,12 @@ pub(crate) fn stage_rename_catalog(
         .as_bool()
         .ok_or_else(|| anyhow::anyhow!("缺少原识别语言凭据"))?;
     catalog_export::verify_project_originals(&inputs, &originals, &known, &receipts)?;
+    let mut last_progress = None;
     let (raw, tables, profiles, index) =
         read_fresh(&inputs, &originals, modules, code, japanese, |i, n| {
-            if i % 64 == 0 {
-                out.running()?;
+            out.running()?;
+            if (i % 64 == 0 || i == n) && last_progress != Some(i) {
+                last_progress = Some(i);
                 out.status(&format!("核对重命名后的实际图片 {i}/{n}"));
             }
             Ok(())

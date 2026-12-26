@@ -2368,6 +2368,58 @@ pub(crate) fn recognize(
                 })
         });
     }
+    // Numeric HUD values can end in an icon or an unrecognised operator.
+    // Prove the complete label independently and leave the value untouched.
+    if !sheet && r.scale == 1 && !regions.is_empty() {
+        let alpha = super::bitmap::transparency_mask(&r.transparency, image.mode);
+        let mut occupied: Vec<_> = regions.iter().map(region_bounds).collect();
+        for candidate in uncovered(&candidates, &regions) {
+            let mut line = joining::unresolved(candidate, &r.pixels);
+            let Some(end) = line
+                .letters
+                .iter()
+                .position(|c| matches!(c.variant.ch, '：' | ':'))
+            else {
+                continue;
+            };
+            if end < 3
+                || end + 1 == line.letters.len()
+                || line.letters[..end]
+                    .iter()
+                    .any(|c| !is_japanese(c.variant.ch) && c.variant.ch != 'ー')
+                || !line.letters[end + 1..]
+                    .iter()
+                    .all(|c| c.variant.ch.is_ascii_digit() || matches!(c.variant.ch, '０'..='９'))
+            {
+                continue;
+            }
+            let stop = line.letters[end + 1].origin();
+            if stop < line.letters[end].hit.right || stop >= r.pixels.width as i32 {
+                continue;
+            }
+            line.letters.truncate(end + 1);
+            line.column_end = Some(stop);
+            if let Some(proved) = prove_line(
+                &line,
+                &r.pixels,
+                &r.palette,
+                &occupied,
+                &alpha,
+                None,
+                Some(tables),
+            ) {
+                if proved.bounds[2] > stop || proved.line.text() != line.text() {
+                    continue;
+                }
+                if let Some(row) =
+                    super::region::region(&[proved], &r.pixels, &r.palette, tables, "left", 16)
+                {
+                    occupied.push(region_bounds(&row));
+                    regions.push(row);
+                }
+            }
+        }
+    }
     if let Some(review) = review {
         review.extend(unread(&candidates, &regions, r.scale, &r.pixels));
     }

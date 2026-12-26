@@ -397,7 +397,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
         &cfg.encoding,
         cfg.japanese,
         true,
-        || Ok(()),
+        |_| Ok(()),
         |im, call| {
             let reader =
                 || trace_with_result(im, &tables, &index, call.sheet, call.pending, call.review);

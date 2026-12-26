@@ -176,6 +176,80 @@ fn prepare_text(
         automatic,
     }))
 }
+// Keep the source hue where possible. For a small patterned panel with a
+// single low-contrast foreground, choose an existing opaque palette entry
+// which remains legible over every measured paper colour. Explicit recolouring,
+// multi-colour runs, sprites and source replays remain authoritative.
+fn legible_ink(
+    region: &Value,
+    text: &PreparedText,
+    surface: &IndexedCanvas,
+) -> Option<(String, u8)> {
+    if text.same
+        || !text.sprites.is_empty()
+        || region["kind"] != "fixed"
+        || !region["shadow"].is_null()
+        || region["height"].as_u64()? > 16
+        || region["styles"].as_object()?.len() != 1
+    {
+        return None;
+    }
+    let tag = region["styles"].as_object()?.keys().next()?;
+    if !tag.starts_with('#') || !text.target.iter().flatten().all(|(_, t)| t == tag) {
+        return None;
+    }
+    let inks = layout::unpack_pixels(&region["ink_palette"]).ok()?;
+    let index = *inks.first()?;
+    if !inks.iter().all(|&i| i == index) {
+        return None;
+    }
+    let ink = *surface.colors.get(index as usize)?;
+    let paper = layout::unpack_pixels(&region["background"])
+        .ok()?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    if !(2..=4).contains(&paper.len()) {
+        return None;
+    }
+    fn light(rgb: Rgb) -> f64 {
+        let [r, g, b] = rgb.map(|v| {
+            let x = v as f64 / 255.;
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+    }
+    let levels = paper
+        .iter()
+        .map(|&i| surface.colors.get(i as usize).copied().map(light))
+        .collect::<Option<Vec<_>>>()?;
+    let contrast = |c| {
+        let a = light(c);
+        levels
+            .iter()
+            .map(|&b| a.max(b) / a.min(b))
+            .fold(f64::INFINITY, f64::min)
+    };
+    if contrast(ink) >= 3.0 {
+        return None;
+    }
+    let best = surface
+        .used
+        .iter()
+        .copied()
+        .filter(|i| !surface.reserved.contains(i) && contrast(surface.colors[*i as usize]) >= 4.5)
+        .min_by_key(|&i| {
+            surface.colors[i as usize]
+                .iter()
+                .zip(ink)
+                .map(|(&a, b)| (a as i32 - b as i32).pow(2))
+                .sum::<i32>()
+        })?;
+    Some((tag.clone(), best))
+}
 // render.py:837–877. The existing original measured-ramp and capacity
 // fallback helpers choose source indices; no recoding or nearest face.
 fn select_colors(
@@ -256,6 +330,11 @@ fn select_colors(
             for (_, tag) in prepared.target.iter_mut().flatten() {
                 *tag = style.clone();
             }
+        }
+    }
+    if opaque && original.mode == Mode::P && override_setting.is_none() {
+        if let Some((tag, index)) = legible_ink(region, prepared, surface) {
+            plan.retained_ramps.insert(tag, vec![index]);
         }
     }
     Ok(plan)

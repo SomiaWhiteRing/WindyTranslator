@@ -34,4 +34,5 @@ unicode-general-category = "1"
 icu_properties = "2"
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Globalization", "Media_Ocr", "Graphics_Imaging", "Storage_Streams"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_SystemInformation","Win32_Graphics_Gdi","Win32_Storage_FileSystem","Win32_System_IO","Win32_UI_Controls_Dialogs","Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_System_Com"] }

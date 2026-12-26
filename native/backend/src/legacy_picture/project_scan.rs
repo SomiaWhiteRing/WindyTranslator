@@ -161,7 +161,7 @@ pub(crate) fn scan_project<P, K, Paper>(
     code: &str,
     japanese_source: bool,
     report_issues: bool,
-    running: impl FnMut() -> Result<()>,
+    mut running: impl FnMut() -> Result<()>,
     mut read: impl FnMut(&DecodedBitmap, bool, bool) -> Result<FreshRecognition<P>>,
     key: impl Fn(&P) -> K,
     combine: impl FnMut(&[&P]) -> Option<Paper>,
@@ -176,12 +176,99 @@ where
         code,
         japanese_source,
         report_issues,
-        running,
+        |_| running(),
         |image, c| read(image, c.sheet, c.pending),
         key,
         combine,
         finish,
     )
+}
+// Kai uses integer cell extents. For ambiguous grids inspect the actual
+// views separately; the unused right/bottom remainders and overlapping
+// interpretations must never grant a writable owner.
+fn inspect_grid_views<P>(
+    image: &DecodedBitmap,
+    name: &str,
+    uses: &BTreeSet<project::FrameUse>,
+    info: &mut Value,
+    read: &mut impl FnMut(&DecodedBitmap, NaturalCall<'_>) -> Result<FreshRecognition<P>>,
+    running: &mut impl FnMut() -> Result<()>,
+) -> Result<()> {
+    let (w, h) = (image.rgba.width, image.rgba.height);
+    let mut views = BTreeSet::new();
+    let mut incomplete = false;
+    for &(cols, rows, frame) in uses {
+        if (cols, rows) == (0, 0) {
+            views.insert(([0, 0, w, h], false));
+            continue;
+        }
+        if cols <= 0 || rows <= 0 || cols as usize > w || rows as usize > h || frame < 0 {
+            incomplete = true;
+            continue;
+        }
+        let (c, r) = (cols as usize, rows as usize);
+        let (fw, fh) = (w / c, h / r);
+        let n = c * r;
+        if frame as usize > n {
+            incomplete = true;
+            continue;
+        }
+        let requested = if frame == 0 {
+            0..n
+        } else {
+            frame as usize - 1..frame as usize
+        };
+        for i in requested {
+            if views.len() >= 4096 {
+                incomplete = true;
+                break;
+            }
+            let (x, y) = (i % c * fw, i / c * fh);
+            views.insert(([x, y, x + fw, y + fh], true));
+        }
+    }
+    let mut observations = vec![];
+    let mut seen = BTreeSet::new();
+    for &(rect, sheet) in &views {
+        running()?;
+        let crop = decode::crop_image(image, rect)?;
+        let found = fresh_probe(read(
+            &crop,
+            NaturalCall {
+                source: name,
+                kind: CallKind::GridDiagnostic,
+                sheet,
+                pending: false,
+                review: false,
+                frame: None,
+                grid: None,
+                rect,
+            },
+        )?)?;
+        for r in found.regions {
+            let Some(txt) = r["text"].as_str() else {
+                continue;
+            };
+            let text = crate::raster::strip_colors(txt);
+            if text.trim().is_empty() {
+                continue;
+            }
+            let [l, t, x, y] = ["x", "y", "width", "height"]
+                .map(|k| r[k].as_u64().unwrap_or(0) as usize * found.scale as usize);
+            if x == 0 || y == 0 || l + x > rect[2] - rect[0] || t + y > rect[3] - rect[1] {
+                continue;
+            }
+            let area = [l + rect[0], t + rect[1], l + x + rect[0], t + y + rect[1]];
+            if seen.insert((area, text.clone())) {
+                observations.push(json!({"origin":"supplemental-grid-view","scope":"frame","box":area,"frame_rect":rect,"text":text,"size":y,"scale":found.scale,"write_authorized":false,"blocking":false}));
+            }
+        }
+    }
+    info["grid_review"] = json!({"uses":uses,"views":views.len(),"complete":!incomplete});
+    if !observations.is_empty() {
+        info["candidates"] = Value::Array(observations)
+    }
+    Ok(())
 }
 pub(crate) fn scan_project_with_context<P, K, Paper>(
     inputs: &ProjectInputs,
@@ -189,7 +276,7 @@ pub(crate) fn scan_project_with_context<P, K, Paper>(
     code: &str,
     japanese_source: bool,
     report_issues: bool,
-    mut running: impl FnMut() -> Result<()>,
+    mut progress: impl FnMut(usize) -> Result<()>,
     mut read: impl FnMut(&DecodedBitmap, NaturalCall<'_>) -> Result<FreshRecognition<P>>,
     key: impl Fn(&P) -> K,
     mut combine: impl FnMut(&[&P]) -> Option<Paper>,
@@ -217,70 +304,13 @@ where
     } else {
         (BTreeSet::new(), BTreeSet::new())
     };
-    for name in inputs.files.keys() {
+    for (file_index, name) in inputs.files.keys().enumerate() {
+        let mut running = || progress(file_index);
         running()?;
         let physical = inputs.files.get(name).unwrap();
         let source = actual_source(inputs, name, originals)?;
         let uses = inputs.uses(name)?;
         let mut info = json!({"used":!uses.is_empty()});
-        // f788 validates conflicting/negative layouts before ordinary source
-        // decode. Optional conflict probes only change diagnostic messages,
-        // never grant a write-capable inferred frame.
-        if !project::valid_grid(&uses) {
-            info["issue"] = "invalid-grid".into();
-            if report_issues {
-                let grids = uses
-                    .iter()
-                    .map(|&(c, r, _)| (c, r))
-                    .collect::<BTreeSet<_>>();
-                let mut report = true;
-                if grids.iter().all(|&(c, r)| c >= 0 && r >= 0) {
-                    match fs::read(&source)
-                        .ok()
-                        .context("read source")
-                        .and_then(|raw| decode::load_image(&raw))
-                    {
-                        Ok(image) => {
-                            report = project::grid_conflict_has_text_with_context(
-                                &image,
-                                &uses,
-                                |crop, sheet, rect| {
-                                    fresh_probe(read(
-                                        crop,
-                                        NaturalCall {
-                                            source: name,
-                                            kind: CallKind::GridDiagnostic,
-                                            sheet,
-                                            pending: false,
-                                            review: false,
-                                            frame: None,
-                                            grid: None,
-                                            rect,
-                                        },
-                                    )?)
-                                },
-                            )?;
-                        }
-                        Err(_) => {
-                            info["issue"] = "decode".into();
-                            diagnostic(&mut out, name, "decode", json!({}));
-                            out.inventory.insert(name.clone(), info);
-                            continue;
-                        }
-                    }
-                }
-                if report {
-                    diagnostic(
-                        &mut out,
-                        name,
-                        "invalid-grid",
-                        json!({"grid_count":grids.len(),"grids":grids.iter().take(4).copied().collect::<Vec<_>>()}),
-                    );
-                }
-            }
-            out.inventory.insert(name.clone(), info);
-            continue;
-        }
         let raw = match fs::read(&source) {
             Ok(v) => v,
             Err(_) => {
@@ -307,6 +337,24 @@ where
         let (w, h) = (image.rgba.width, image.rgba.height);
         info["size"] = json!([w, h]);
         out.source_paths.insert(name.clone(), source);
+        if !project::valid_grid(&uses) {
+            info["issue"] = "invalid-grid".into();
+            inspect_grid_views(&image, name, &uses, &mut info, &mut read, &mut running)?;
+            if report_issues {
+                let grids = uses
+                    .iter()
+                    .map(|&(c, r, _)| (c, r))
+                    .collect::<BTreeSet<_>>();
+                diagnostic(
+                    &mut out,
+                    name,
+                    "invalid-grid",
+                    json!({"grid_count":grids.len(),"grids":grids}),
+                );
+            }
+            out.inventory.insert(name.clone(), info);
+            continue;
+        }
         let effective = project::effective_uses(inputs, name, &image, &vertical)?;
         let (c, r) = effective.iter().next().map_or((0, 0), |&(c, r, _)| (c, r));
         let (scale, regions) = if c != 0 && r != 0 {
@@ -342,6 +390,16 @@ where
             }
             if let Some(issue) = result.issue {
                 info["issue"] = issue.into();
+                if issue == "grid-size" {
+                    inspect_grid_views(
+                        &image,
+                        name,
+                        &effective,
+                        &mut info,
+                        &mut read,
+                        &mut running,
+                    )?;
+                }
                 if report_issues {
                     diagnostic(
                         &mut out,
@@ -438,6 +496,8 @@ where
         out.measured.insert(name.clone(), measured.into());
         out.inventory.insert(name.clone(), info);
     }
+    let mut running = || progress(inputs.files.len());
+    running()?;
     // Old scan() finishes only pending background proofs, never reruns
     // locator, joining or full recognition on any reconstructed asset.
     for records in pending.into_values() {
@@ -1009,7 +1069,7 @@ mod tests {
             "932",
             true,
             true,
-            || Ok(()),
+            |_| Ok(()),
             |im, c| {
                 assert_eq!(
                     (im.rgba.width, im.rgba.height),

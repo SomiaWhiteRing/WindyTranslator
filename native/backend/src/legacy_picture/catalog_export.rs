@@ -978,7 +978,7 @@ mod tests {
             "932",
             true,
             true,
-            || Ok(()),
+            |_| Ok(()),
             |im, call| {
                 let mut fields = vec![];
                 let mut review = vec![];

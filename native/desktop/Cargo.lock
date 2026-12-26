@@ -5536,6 +5536,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "ureq",
+ "windows",
  "windows-sys 0.61.2",
  "windy-project-index",
  "zip",
