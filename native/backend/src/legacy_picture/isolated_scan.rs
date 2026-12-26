@@ -406,10 +406,15 @@ fn run(cfg: ScanConfig) -> Result<Value> {
             } else {
                 (reader(), vec![])
             };
-            let (returned, mut pending, review, trace) = traced?;
+            let (mut returned, mut pending, mut review, trace) = traced?;
             // Without final exclusion capture this run only receipts the frozen reader.
-            if cfg.catalog {
-                supplement.observe(im, call, cfg.japanese, returned.is_none() && review.is_empty() && pending.is_empty());
+            if cfg.catalog
+                && returned.is_none()
+                && review.is_empty()
+                && pending.is_empty()
+                && exclusions.is_empty()
+            {
+                returned = supplement.observe(im, call, cfg.japanese, Some(&tables), &mut review);
             }
             if !matches!(call.kind, super::project_scan::CallKind::GridDiagnostic) {
                 for b in exclusions {
@@ -617,7 +622,7 @@ fn run(cfg: ScanConfig) -> Result<Value> {
             old_formal == authorized + pending_fields,
             "fresh original reader accounting differs from actual catalog"
         );
-        catalog_summary = json!({"schema":3,"scope":"actual independent native source write authority after unmodified f788 reader; no translated target write attempted","reader_formal":old_formal,"write_authorized":authorized,"write_pending":pending_fields,"reader_review":pending_reviews,"supplemental_readonly":supplemental_by_kind.iter().sum::<usize>(),"full_band_all_five":supplemental_by_kind[0],"full_band_limited_profiles":supplemental_by_kind[1],"isolated_palette_span":supplemental_by_kind[2],"pending_reasons":reasons,"pending_by_resource":per_resource,"block_key_count":catalog.blocks.len(),"source_roles_count":result.protected_roles.values().map(Vec::len).sum::<usize>(),"blocking_review_rect_count":protected.values().map(Vec::len).sum::<usize>()});
+        catalog_summary = json!({"schema":3,"scope":"native source write authority after original reader and verified whole bands; no translated target write attempted","reader_formal":old_formal,"write_authorized":authorized,"write_pending":pending_fields,"reader_review":pending_reviews,"supplemental_readonly":supplemental_by_kind.iter().sum::<usize>(),"full_band_all_five":supplemental_by_kind[0],"full_band_limited_profiles":supplemental_by_kind[1],"isolated_palette_span":supplemental_by_kind[2],"pending_reasons":reasons,"pending_by_resource":per_resource,"block_key_count":catalog.blocks.len(),"source_roles_count":result.protected_roles.values().map(Vec::len).sum::<usize>(),"blocking_review_rect_count":protected.values().map(Vec::len).sum::<usize>()});
         // Every actual resource/formal/pending count can be reconciled with
         // the raw scanner. Keep this list separately from the short receipt.
         let mut resource_counts = BTreeMap::<String, [usize; 4]>::new();

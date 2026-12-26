@@ -1,9 +1,12 @@
-//! Supplement to (not a fallback inside) the frozen f788 reader. On a real
-//! high-colour RGB(A) whole image only, discover *complete* ruled, row-flat
-//! text bands. A source-backed reading is for review only, never a write slot.
+//! Find complete ruled text bands on high-colour RGB(A) pictures. Only
+//! unique cells with measured backing and effects can enter the native
+//! verification path. Palette fragments remain read-only.
 use super::{
+    bitmap, decode,
     font::{is_japanese, LegacyGlyphCell},
-    types::{DecodedBitmap, Matrix, Mode, Rgba},
+    region::{pack_mask, pack_pixels},
+    style::{self, StyleSample},
+    types::{DecodedBitmap, Matrix, Mode, Rgba, SystemTables},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -245,13 +248,25 @@ fn mask_sha(cols: &[u16], h: usize) -> String {
     }
     format!("{:x}", sha.finalize())
 }
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Reading {
     b: [usize; 4],
     cells: Vec<(char, usize)>,
     faces: BTreeSet<u8>,
-    ink: String,
-    shadow: String,
+    ink: Vec<u16>,
+    shadow: Vec<u16>,
+}
+impl Reading {
+    fn hint(&self) -> Value {
+        let height = self.b[3] - self.b[1];
+        json!({
+            "box":self.b,"text":self.cells.iter().map(|c|c.0).collect::<String>(),"size":height,"scale":1,
+            "origin":"supplemental-truecolor","scope":"whole-closed-band","complete_field":true,
+            "reason":"full-frame-not-indexable","write_authorized":false,"blocking":true,
+            "advances":self.cells.iter().map(|c|c.1).collect::<Vec<_>>(),"source_faces":self.faces,
+            "primary_sha256":mask_sha(&self.ink,height),"cast_sha256":mask_sha(&self.shadow,height)
+        })
+    }
 }
 fn intersects(a: [usize; 4], b: [usize; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
@@ -266,8 +281,18 @@ pub(super) fn scan(im: &DecodedBitmap, fonts: &RawFonts) -> Vec<Value> {
 fn scan_with_evidence(
     im: &DecodedBitmap,
     fonts: &RawFonts,
-    mut observe: impl FnMut([usize; 4], &[u16], usize, &'static str),
+    observe: impl FnMut([usize; 4], &[u16], usize, &'static str),
 ) -> Vec<Value> {
+    read_bands(im, fonts, observe)
+        .iter()
+        .map(Reading::hint)
+        .collect()
+}
+fn read_bands(
+    im: &DecodedBitmap,
+    fonts: &RawFonts,
+    mut observe: impl FnMut([usize; 4], &[u16], usize, &'static str),
+) -> Vec<Reading> {
     if !over_palette(im) {
         return vec![];
     }
@@ -349,8 +374,8 @@ fn scan_with_evidence(
                                             b,
                                             cells: row.cells,
                                             faces,
-                                            ink: mask_sha(&v.ink[row.start..row.end], h),
-                                            shadow: mask_sha(&v.shadow[row.start..row.end], h),
+                                            ink: v.ink[row.start..row.end].to_vec(),
+                                            shadow: v.shadow[row.start..row.end].to_vec(),
                                         });
                                     } else {
                                         competing.insert(occupied);
@@ -369,15 +394,90 @@ fn scan_with_evidence(
         }
     }
     let rows: Vec<_> = reads.into_iter().collect();
-    rows.iter().enumerate().filter(|(i,row)| !competing.iter().any(|b|intersects(row.b,*b)) && !rows.iter().enumerate().any(|(j,b)|*i!=j && intersects(row.b,b.b))).map(|(_,r)| json!({
-        "box":r.b,"text":r.cells.iter().map(|c|c.0).collect::<String>(),"size":r.b[3]-r.b[1],"scale":1,
-        "origin":"supplemental-truecolor","scope":"whole-closed-band","complete_field":true,"reason":"full-frame-not-indexable","write_authorized":false,"blocking":true,
-        "advances":r.cells.iter().map(|c|c.1).collect::<Vec<_>>(),"source_faces":r.faces,"primary_sha256":r.ink,"cast_sha256":r.shadow
-    })).collect()
+    rows.iter()
+        .filter(|row| {
+            !competing.iter().any(|b| intersects(row.b, *b))
+                && !rows
+                    .iter()
+                    .any(|other| *row != other && intersects(row.b, other.b))
+        })
+        .cloned()
+        .collect()
 }
 
-/// Separate side channel, attached only *after* f788's project-wide roles and
-/// deferred reads are final. No input to original joining/proof/manual/writer.
+// Preserve the exact columns selected above. Only the glyph rectangle
+// contributes to the local palette. Its exposed margins stay outside.
+fn band_region(im: &DecodedBitmap, row: &Reading, tables: &SystemTables) -> Option<Value> {
+    let [x, y, r, b] = row.b;
+    let (width, height) = (r - x, b - y);
+    let crop = decode::crop_image(im, [x, y, r, b]).ok()?;
+    let raster = bitmap::indexed(&crop).ok()??;
+    let mut ink = Matrix::filled(width, 16, false);
+    let mut shadow = Matrix::filled(width, 16, false);
+    let mut ink_codes = Vec::new();
+    let mut paper = Vec::with_capacity(16);
+    let mut shade = None;
+    for dy in 0..height {
+        let background = im.rgba[(y + dy, x - GUARD)];
+        // Also require a physical witness inside each scanline.
+        let px = crop.rgba.row(dy).iter().position(|&p| p == background)?;
+        paper.push(raster.pixels[(dy, px)]);
+        for dx in 0..width {
+            let code = raster.pixels[(dy, dx)];
+            if row.ink[dx] & (1 << dy) != 0 {
+                ink[(dy, dx)] = true;
+                ink_codes.push(code);
+            } else if row.shadow[dx] & (1 << dy) != 0 {
+                shadow[(dy, dx)] = true;
+                if shade.replace(code).is_some_and(|old| old != code) {
+                    return None;
+                }
+            }
+        }
+    }
+    paper.resize(16, *paper.last()?);
+    let advances = [row.cells.iter().map(|c| c.1).collect::<Vec<_>>()];
+    let mut start = 0;
+    let mut samples = Vec::new();
+    for &step in &advances[0] {
+        let (yy, xx) = style::glyph_pixels(&ink, 0, start, step);
+        if yy.is_empty() {
+            return None;
+        }
+        let colors = yy
+            .iter()
+            .zip(&xx)
+            .map(|(&y, &x)| raster.palette[raster.pixels[(y, start + x)] as usize])
+            .collect();
+        samples.push(StyleSample {
+            line: 0,
+            start,
+            yy,
+            xx,
+            colors,
+        });
+        start += step;
+    }
+    let (mut lines, atlas, custom) =
+        style::styled_runs([row.cells.iter().map(|c| c.0)], &samples, &advances, tables);
+    let mut field = json!({
+        "kind":"fixed","truecolor_band":true,"x":x,"y":y,"width":width,"height":height,
+        "limits":row.b,"placement":{"bounds":row.b,"align":"left"},
+        "text":lines.pop()?,"advances":advances,
+        "ink":pack_mask(&ink.data)?,"ink_palette":pack_pixels(&ink_codes)?,
+        "shadow":shade?,"source_shadow":pack_mask(&shadow.data)?,
+        "background":pack_pixels(&paper)?,"atlas":atlas,"styles":custom
+    });
+    // Kai uses the default glyph key for 12px, the same convention as region().
+    if height != 12 {
+        field["font_size"] = json!(height);
+    }
+    if atlas.is_none() && custom.len() == 1 {
+        field["source_default_style"] = json!(custom.first()?.0);
+    }
+    Some(field)
+}
+
 pub(super) struct Collector {
     cells: Vec<LegacyGlyphCell>,
     fonts: Option<RawFonts>,
@@ -396,41 +496,58 @@ impl Collector {
         im: &DecodedBitmap,
         call: super::project_scan::NaturalCall<'_>,
         japanese: bool,
-        empty: bool,
-    ) {
+        tables: Option<&SystemTables>,
+        review: &mut Vec<Value>,
+    ) -> Option<(u8, Vec<Value>)> {
         if !japanese
-            || !empty
             || call.kind != super::project_scan::CallKind::Whole
             || call.sheet
             || call.frame.is_some()
             || call.grid.is_some()
             || call.rect != [0, 0, im.rgba.width, im.rgba.height]
         {
-            return;
+            return None;
         }
         let indexed = im.mode == Mode::P
             && im.transparency == super::types::Transparency::None
             && im.palette.len() > 8
             && im.rgba.len() <= MAX_PIXELS;
         if !indexed && !over_palette(im) {
-            return;
+            return None;
         }
         let fonts = self
             .fonts
             .get_or_insert_with(|| RawFonts::new(&std::mem::take(&mut self.cells)));
+        let faces = fonts.measured_faces();
+        let mut fields = Vec::new();
         let mut rows = if indexed {
             super::residual_indexed::scan(im, fonts)
+        } else if let Some(tables) = tables.filter(|_| faces == BTreeSet::from([0, 1, 2, 3, 4])) {
+            // Only freshly measured, unambiguous bands can become fields.
+            // A failed paper witness in one band does not veto its siblings.
+            let mut hints = Vec::new();
+            for band in read_bands(im, fonts, |_, _, _, _| {}) {
+                if let Some(field) = band_region(im, &band, tables) {
+                    fields.push(field);
+                } else {
+                    hints.push(band.hint());
+                }
+            }
+            hints
         } else {
             scan(im, fonts)
         };
-        let faces = fonts.measured_faces();
         for row in &mut rows {
             row["measured_source_faces"] = json!(faces);
         }
-
+        if !fields.is_empty() {
+            review.extend(rows);
+            return Some((1, fields));
+        }
         if !rows.is_empty() {
             self.found.insert(call.source.into(), rows);
         }
+        None
     }
     pub(super) fn finish(self, fresh: &mut super::project_scan::FreshProject) {
         for (name, rows) in self.found {

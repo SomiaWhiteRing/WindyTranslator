@@ -31,6 +31,7 @@ pub(crate) fn read_fresh(
     modules: &Path,
     code: &str,
     japanese: bool,
+    include_bands: bool,
     mut progress: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<(
     FreshProject,
@@ -93,8 +94,17 @@ pub(crate) fn read_fresh(
                     &index,
                 )
             });
-            let returned = returned?;
-            supplement.observe(im, call, japanese, returned.is_none() && review.is_empty() && pending.is_empty());
+            let mut returned = returned?;
+            if returned.is_none() && review.is_empty() && pending.is_empty() && excluded.is_empty()
+            {
+                returned = supplement.observe(
+                    im,
+                    call,
+                    japanese,
+                    include_bands.then_some(&tables),
+                    &mut review,
+                );
+            }
             if !matches!(call.kind, project_scan::CallKind::GridDiagnostic) {
                 for b in excluded {
                     if b[0] >= 0 && b[1] >= 0 && b[2] > b[0] && b[3] > b[1] {
@@ -622,6 +632,10 @@ pub(crate) fn source_environment(
     serde_json::json!({"measured_fonts":profiles,"ordered_system_sha256":system_digest(tables),
         "font_source_fingerprints":fonts.iter().map(|(p,h)|(p.file_name().unwrap().to_string_lossy().into_owned(),h.clone())).collect::<BTreeMap<_,_>>()})
 }
+// Pre-band schema 3 layouts must replay with their original owner set.
+fn uses_bands(layout: &Value) -> bool {
+    crate::map(&layout["assets"]).any(|(_, field)| field["truecolor_band"] == true)
+}
 pub(crate) fn fresh_catalog(
     p: &Paths,
     modules: &Path,
@@ -631,7 +645,7 @@ pub(crate) fn fresh_catalog(
     out: &Events,
 ) -> Result<(FreshCatalog, SourceSnapshot)> {
     let (catalog, snapshot, _) =
-        fresh_catalog_with_manual(p, modules, code, japanese, usages, out, None)?;
+        fresh_catalog_with_manual(p, modules, code, japanese, usages, out, true, None)?;
     Ok((catalog, snapshot))
 }
 fn fresh_catalog_with_manual(
@@ -641,6 +655,7 @@ fn fresh_catalog_with_manual(
     japanese: bool,
     usages: project::Usages,
     out: &Events,
+    include_bands: bool,
     action: Option<(&str, Vec<super::manual::ManualAction>, &Value)>,
 ) -> Result<(FreshCatalog, SourceSnapshot, BTreeMap<String, ManualRecord>)> {
     let snapshot = SourceSnapshot::capture(p, modules, code)?;
@@ -650,8 +665,14 @@ fn fresh_catalog_with_manual(
     let known = known_rendered(p, &receipts)?;
     catalog_export::verify_project_originals(&inputs, &originals, &known, &receipts)?;
     let mut last_progress = None;
-    let (raw, tables, profiles, index) =
-        read_fresh(&inputs, &originals, modules, code, japanese, |i, n| {
+    let (raw, tables, profiles, index) = read_fresh(
+        &inputs,
+        &originals,
+        modules,
+        code,
+        japanese,
+        include_bands,
+        |i, n| {
             out.running()?;
             if (i % 64 == 0 || i == n) && last_progress != Some(i) {
                 last_progress = Some(i);
@@ -860,11 +881,7 @@ pub(crate) fn prepare(
     usages: project::Usages,
     out: &Events,
 ) -> Result<(Value, SourceSnapshot)> {
-    let (mut catalog, before) = fresh_catalog(p, modules, code, japanese, usages, out)?;
-    #[cfg(windows)]
-    if japanese {
-        super::panel_ocr::supplement(p, &mut catalog, out)?;
-    }
+    let (catalog, before) = fresh_catalog(p, modules, code, japanese, usages, out)?;
     publish_original_backups(p, &catalog)?;
     let after = verify_after_backups(&before, p, modules, code, &catalog)?;
     crate::save(&folder.join("layout.json"), &catalog.layout)?;
@@ -956,7 +973,16 @@ pub(crate) fn verify_live_catalog(
         .ok_or_else(|| anyhow::anyhow!("缺少本次原图片识别语言凭据，请重新导出"))?;
     let lcf = lcf_identity(p)?;
     let usages = actual_frame_usages(p, modules, &code)?;
-    let (catalog, snapshot) = fresh_catalog(p, modules, &code, japanese, usages, out)?;
+    let (catalog, snapshot, _) = fresh_catalog_with_manual(
+        p,
+        modules,
+        &code,
+        japanese,
+        usages,
+        out,
+        uses_bands(saved),
+        None,
+    )?;
     ensure!(lcf_identity(p)? == lcf, "源工程帧数据在读取过程中已变化");
     ensure!(
         &catalog.layout == saved,
@@ -996,6 +1022,7 @@ pub(crate) fn manual_preview(
         japanese,
         usages,
         out,
+        uses_bands(saved),
         Some((name, actions, saved)),
     )?;
     ensure!(lcf_identity(p)? == before, "实际校正来源帧数据已变化");
@@ -1413,8 +1440,14 @@ pub(crate) fn stage_rename_catalog(
         .ok_or_else(|| anyhow::anyhow!("缺少原识别语言凭据"))?;
     catalog_export::verify_project_originals(&inputs, &originals, &known, &receipts)?;
     let mut last_progress = None;
-    let (raw, tables, profiles, index) =
-        read_fresh(&inputs, &originals, modules, code, japanese, |i, n| {
+    let (raw, tables, profiles, index) = read_fresh(
+        &inputs,
+        &originals,
+        modules,
+        code,
+        japanese,
+        uses_bands(saved),
+        |i, n| {
             out.running()?;
             if (i % 64 == 0 || i == n) && last_progress != Some(i) {
                 last_progress = Some(i);

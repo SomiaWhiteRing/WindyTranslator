@@ -347,36 +347,7 @@ pub(crate) fn verify_field_native(
         decoded.rgba.width == source.width && decoded.rgba.height == source.height,
         "old decoder/current immutable original geometry differs"
     );
-    let scoped = if whole {
-        decoded
-    } else {
-        decode::crop_image(&decoded, real_frame.xyxy())?
-    };
-    let old = bitmap::raster(&scoped, whole)?
-        .context("fresh reader's original local/native indexed palette unavailable")?;
-    let view = lease.view(real_frame, whole)?;
     let scale = usize_v(&region["scale"])?;
-    ensure!(
-        scale > 0
-            && scale == old.scale as usize
-            && scale == view.transform.scale
-            && old.pixels.width == view.width
-            && old.pixels.height == view.height,
-        "fresh row scale differs from exact old/current original projection"
-    );
-    ensure!(
-        view.indices.as_deref() == Some(old.pixels.data.as_slice()),
-        "old local/native source indices differ from exact physical source projection"
-    );
-    ensure!(
-        view.palette.len() == old.palette.len()
-            && view
-                .palette
-                .iter()
-                .zip(&old.palette)
-                .all(|(a, b)| a[..3] == b[..]),
-        "old source local/native RGB palette differs from physical projection"
-    );
     let (x, y, w, h) = (
         usize_v(&region["x"])?,
         usize_v(&region["y"])?,
@@ -404,6 +375,53 @@ pub(crate) fn verify_field_native(
     ensure!(
         real_frame.contains_rect(limits),
         "fresh original limits cross actual source frame"
+    );
+    // For an unframed high-colour band the temporary palette has
+    // field-local indices. Keep the real frame and every ownership check
+    // in original coordinates, including the independent native comparison.
+    let local = region["truecolor_band"] == true;
+    let scope = if local {
+        ensure!(
+            whole
+                && scale == 1
+                && b == limits
+                && region["kind"] == "fixed"
+                && region.get("text_space").is_none()
+                && super::residual_truecolor::over_palette(&decoded),
+            "invalid truecolour band source or geometry"
+        );
+        b
+    } else {
+        real_frame
+    };
+    let scoped = if whole && !local {
+        decoded
+    } else {
+        decode::crop_image(&decoded, scope.xyxy())?
+    };
+    let old = bitmap::raster(&scoped, whole && !local)?
+        .context("fresh reader's original local/native indexed palette unavailable")?;
+    let view = lease.view(scope, whole && !local)?;
+    ensure!(
+        scale > 0
+            && scale == old.scale as usize
+            && scale == view.transform.scale
+            && old.pixels.width == view.width
+            && old.pixels.height == view.height,
+        "fresh row scale differs from exact old/current original projection"
+    );
+    ensure!(
+        view.indices.as_deref() == Some(old.pixels.data.as_slice()),
+        "old local/native source indices differ from exact physical source projection"
+    );
+    ensure!(
+        view.palette.len() == old.palette.len()
+            && view
+                .palette
+                .iter()
+                .zip(&old.palette)
+                .all(|(a, b)| a[..3] == b[..]),
+        "old source local/native RGB palette differs from physical projection"
     );
     let (pbody, pidx, pshadow, sidx, paper_idx) = packed_layers(region, w, h)?;
     let blank = PixelColor {
@@ -467,8 +485,8 @@ pub(crate) fn verify_field_native(
                     || protected_roles.iter().any(|r| r.contains(px, py));
                 // Validate actual source projection in every physical subcell,
                 // not merely sampled top-left or same visible RGB.
-                let vy = (py - real_frame.top) / scale;
-                let vx = (px - real_frame.left) / scale;
+                let vy = (py - scope.top) / scale;
+                let vx = (px - scope.left) / scale;
                 ensure!(
                     view.pixel(vx, vy) == Some(real),
                     "original scale cell is not physically identical"

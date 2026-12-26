@@ -18,8 +18,6 @@ pub(crate) mod roles;
 pub(crate) mod system_tables;
 
 pub(crate) mod recognition;
-#[cfg(windows)]
-mod panel_ocr;
 pub(crate) mod region;
 
 #[cfg(test)]

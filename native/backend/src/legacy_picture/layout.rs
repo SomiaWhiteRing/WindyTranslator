@@ -298,6 +298,7 @@ pub(crate) fn verify_file_spaces(
         let b = boxes[i];
         let placement = bounds(&default_placement(region)["bounds"])?;
         if region["kind"] != "fixed"
+            || region["truecolor_band"] == true
             || b != [x, y, right, bottom]
             || (placement != b && placement != [x, y, right, bottom - 1])
         {

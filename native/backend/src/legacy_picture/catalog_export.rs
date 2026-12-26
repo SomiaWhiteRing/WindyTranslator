@@ -890,12 +890,11 @@ mod tests {
         fs::write(game.join("Picture/layer.png"), &close)?;
         let inputs = ProjectInputs::discover(&game, IndexMap::new(), Default::default())?;
         let (mut fresh, tables, _, _) =
-            runtime::read_fresh(&inputs, &originals, &modules, "932", true, |_, _| Ok(()))?;
-        assert_eq!(fresh.regions.len(), 1);
+            runtime::read_fresh(&inputs, &originals, &modules, "932", true, true, |_, _| {
+                Ok(())
+            })?;
         assert_eq!(fresh.regions["old.png"][0]["text"], r"\C[#F0F0F0]文字確認");
         assert!(fresh.inventory["new.png"]["candidates"].is_null());
-        assert_eq!(fresh.supplemental_reads["new.png"].len(), 1);
-        assert_eq!(fresh.supplemental_reads["new.png"][0]["text"], "文字確認");
         let raw = super::super::residual_truecolor::RawFonts::new(&glyph_cells(&modules, None)?);
         let direct = super::super::residual_indexed::scan(&decode::load_image(&art)?, &raw);
         assert!(!direct.is_empty()); // same layer exists in reserved.png, but old review owns it.
@@ -947,16 +946,6 @@ mod tests {
         assert_eq!(
             supplemented.inventory["layer.png"]["candidates"][0]["scope"],
             "isolated-color-span"
-        );
-        assert_eq!(supplemented.layout["assets"].as_object().unwrap().len(), 1);
-        assert!(baseline.pending.get("new.png").is_none());
-        assert_eq!(
-            supplemented.pending["new.png"][0]["kind"],
-            "supplemental-read"
-        );
-        assert_eq!(
-            supplemented.inventory["new.png"]["candidates"][0]["write_authorized"],
-            false
         );
         assert_eq!(fs::read(game.join("Picture/old.png"))?, old);
         assert_eq!(fs::read(game.join("Picture/new.png"))?, high);

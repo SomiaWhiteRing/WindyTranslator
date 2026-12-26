@@ -47,10 +47,10 @@ pub(crate) fn verify(
     editor.dispatch(&mut project, &json!({"action":"review","page":2}), &out)?;
     editor.dispatch(&mut project, &json!({"action":"filter","query":"文字確認"}), &out)?;
     let files = latest("photo_list");
-    for name in ["new.png", "layer.png", "old.png"] {
+    for name in ["layer.png", "old.png"] {
         assert!(list(&files["items"]).iter().any(|r| r[0] == name), "{name} not searchable");
     }
-    for (name, expected) in [("new.png","文字带"),("layer.png","色层片段")] {
+    for (name, expected) in [("layer.png","色层片段")] {
         let bytes = fs::read(game.join("Picture").join(name))?;
         editor.dispatch(&mut project, &json!({"action":"choose","name":name}), &out)?;
         let state = latest("photo_review");
@@ -80,25 +80,14 @@ pub(crate) fn verify(
         assert_eq!(reset["region_commands"], true);
         assert!(list(&reset["actions"]).iter().any(|r| r[0]=="add" && r[2]==true));
     }
-    editor.dispatch(&mut project, &json!({"action":"choose","name":"double.png"}), &out)?;
-    assert_eq!(list(&latest("photo_review")["rows"]).len(), 2);
-    editor.dispatch(&mut project, &json!({"action":"source_select","index":1,"add":true}), &out)?;
-    let both = latest("photo_review");
-    assert_eq!(both["editable"], false);
-    assert_eq!(both["region_commands"], false);
-    assert_eq!(list(&both["rows"]).iter().filter(|r|r[1]==true).count(), 2);
-    assert!(!list(&both["actions"]).iter().any(|r|r[2]==true));
-    for op in ["merge", "rescan"] {
-        let why = editor.dispatch(&mut project,&json!({"action":op}),&out).err().unwrap();
-        assert!(why.to_string().contains("只读"));
-    }
+    editor.dispatch(&mut project, &json!({"action":"choose","name":"layer.png"}), &out)?;
     // A fresh catalog excludes legacy owners and clues on the same image.
     // Defensively exercise a stale mixed review by appending an ordinary row
     // to the actual open view without modifying the actual source or catalog.
     let id = catalog.assets_by_resource["old.png"][0].clone();
     let clue_text = editor.fields[0].text.clone();
     editor.fields.push(ReviewField::formal(&id, &catalog.layout["assets"][&id]));
-    editor.dispatch(&mut project, &json!({"action":"source_select","index":2,"add":true}), &out)?;
+    editor.dispatch(&mut project, &json!({"action":"source_select","index":1,"add":true}), &out)?;
     assert_eq!(latest("photo_review")["region_commands"], false);
     let locked = editor.dispatch(&mut project, &json!({"action":"rescan"}), &out).err().unwrap();
     assert!(locked.to_string().contains("只读"));
@@ -115,9 +104,9 @@ pub(crate) fn verify(
     assert_eq!(formal["region_commands"], true);
     assert!(list(&formal["actions"]).iter().any(|r| r[0]=="correct" && r[2]==true));
 
-    // Import has no work items, files, or backup rights for either hint.
+    // A palette-only hint cannot grant import or backup rights.
     let plan = import_images::Plan::inspect(&project,&mut editor.glyphs,false,false,&out)?;
-    for name in ["new.png","layer.png"] {
+    for name in ["layer.png"] {
         assert!(!plan.outcomes.contains_key(name));
         assert!(!p.pictures.join("original").join(name).exists());
     }

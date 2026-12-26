@@ -178,21 +178,35 @@ pub(crate) fn styled_text(
     advances: &[Vec<usize>],
     tables: &SystemTables,
 ) -> (Vec<String>, Option<usize>, CustomStyles) {
+    styled_runs(
+        lines.iter().map(|l| l.letters.iter().map(|c| c.variant.ch)),
+        samples,
+        advances,
+        tables,
+    )
+}
+
+pub(super) fn styled_runs(
+    lines: impl IntoIterator<Item = impl Iterator<Item = char>>,
+    samples: &[StyleSample],
+    advances: &[Vec<usize>],
+    tables: &SystemTables,
+) -> (Vec<String>, Option<usize>, CustomStyles) {
     let (atlas, styles, custom) = sample_style_slots(samples, tables);
     let mut output = vec![];
     let mut active = "0".to_string();
     let mut sprite = 0usize;
-    for (i, line) in lines.iter().enumerate() {
+    for (i, line) in lines.into_iter().enumerate() {
         let mut text = String::new();
         let mut start = 0usize;
-        for (letter, &step) in line.letters.iter().zip(&advances[i]) {
+        for (letter, &step) in line.zip(&advances[i]) {
             if let Some(marker) = styles.get(&(i, start)) {
                 if marker != &active {
                     text.push_str(&format!("\\C[{marker}]"));
                     active = marker.clone();
                 }
             }
-            match letter.variant.ch {
+            match letter {
                 '\u{fffc}' => {
                     sprite += 1;
                     text.push_str(&format!("⟦{sprite}⟧"));
