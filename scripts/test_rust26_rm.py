@@ -150,6 +150,9 @@ elif "--measure-widths" in args:
 else: (r/"launched").write_text("bundled|"+os.getcwd())
 ''')
     make_exe(modules/"RPGRewriter/RPGRewriter.exe",env+f"real={mono_cmd(a)!r}\n"+'''args=sys.argv[1:]; here=Path.cwd(); stage=here/"StringScripts"
+if args==["-rm3020-format"]:
+ result=subprocess.run(real+args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+ sys.stdout.buffer.write(result.stdout);sys.exit(result.returncode)
 with log.open("a") as f:f.write(json.dumps(["rw",str(here),args,bytes(here.joinpath("RPG_RT.ldb").read_bytes()).hex(),here.joinpath("Map0001.lmu").read_bytes().hex()])+"\\n")
 if (r/"fail-rewriter").exists(): sys.exit(29)
 if "-import" in args:
@@ -542,7 +545,7 @@ def main():
     parser.add_argument("--detect-only",action="store_true")
     parser.add_argument("--player",type=Path)
     parser.add_argument("--expect-commit")
-    parser.add_argument("--keep",type=Path);parser.add_argument("--cases",default="14,15,15r,16,16r,17a,17b,17r")
+    parser.add_argument("--keep",type=Path);parser.add_argument("--cases",default="14,15,15r,16,16r,17a,17b,17r,3020")
     args=parser.parse_args()
     if args.detect_only:
         if os.name!="nt" or not args.player:
@@ -550,7 +553,8 @@ def main():
     elif not args.backend or not (args.mono or args.package) or args.player:
         parser.error("full suite requires --backend and --mono or --package")
     os.environ["NO_PROXY"]="localhost,127.0.0.1"; os.environ["no_proxy"]=os.environ["NO_PROXY"]
-    funcs={"14":proof14,"15":proof15,"15r":proof15_reextract,"16":proof16,"16r":proof16_unbound_extra,"17a":proof17_launch,"17b":proof17_easy,"17r":proof17_reextract_launch}
+    from test_rm3020_windy import proof as proof3020
+    funcs={"3020":proof3020,"14":proof14,"15":proof15,"15r":proof15_reextract,"16":proof16,"16r":proof16_unbound_extra,"17a":proof17_launch,"17b":proof17_easy,"17r":proof17_reextract_launch}
     def run(d):
         if args.detect_only:
             detector_preflight(d,args.player.resolve())

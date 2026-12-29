@@ -221,6 +221,7 @@ fn extend_catalog(
             &name,
             raw.trim_start_matches('\u{feff}'),
             false,
+            true,
             layout,
             &mut owners,
         )?;

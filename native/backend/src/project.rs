@@ -42,6 +42,7 @@ pub fn reuse(row: &mut Value, meta: &Value, text: &str, manual: bool) {
         "picture_type",
         "picture_id",
         "picture_source_receipt",
+        "rm3020_receipt",
         "wolf_codes",
         "wolf_export_schema",
     ] {
@@ -408,7 +409,7 @@ impl Project {
                     (
                         if draft.trim().is_empty() || draft.contains("[[C") || draft.contains("[[W")
                         {
-                            key.clone()
+                            catalog.original(file, key).to_owned()
                         } else {
                             draft.into()
                         },
@@ -550,7 +551,7 @@ impl Project {
             let src = fs::read_to_string(&path)?;
             let raw = src.trim_start_matches('\u{feff}');
             let blocks = scripts::parse(raw, false)?;
-            let (mut next, changed) = scripts::patch(raw, &blocks, &Value::Null, &pics);
+            let (mut next, changed) = scripts::patch(raw, &blocks, &Value::Null, &pics)?;
             ensure!(changed > 0, "{name} 缺少图片文字块");
             if raw.len() != src.len() {
                 next.insert(0, '\u{feff}');

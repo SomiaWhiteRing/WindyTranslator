@@ -20,6 +20,7 @@ mod picture_upgrade;
 pub mod project;
 mod raster;
 mod reports;
+mod rm3020;
 pub mod scripts;
 mod settings;
 pub mod shell;

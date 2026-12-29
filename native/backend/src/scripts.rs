@@ -1,5 +1,5 @@
 //! StringScripts <-> ordered JSON. Counted picture blocks can contain literal marker lines.
-use crate::storage::*;
+use crate::{rm3020, storage::*};
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rayon::prelude::*;
@@ -7,7 +7,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -107,8 +107,14 @@ pub struct Block<'a> {
     wolf: Option<String>,
     pub span: std::ops::Range<usize>,
     multi: bool,
+    pub(crate) rm: Option<rm3020::Record>,
 }
 pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
+    parse_mode(text, wolf_required, false)
+}
+
+pub(crate) fn parse_mode(text: &str, wolf_required: bool, rm: bool) -> Result<Vec<Block<'_>>> {
+    let mut owners = HashSet::new();
     let mut counts = HashMap::<&str, usize>::new();
     let mut result = Vec::new();
     let mut speaker = "NARRATION".to_string();
@@ -123,6 +129,16 @@ pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
         let start = i;
         let line = lines[i].trim_end_matches(['\n', '\r']);
         i += 1;
+        if rm && line.trim_start().starts_with("@RM3020") {
+            let record = rm3020::Record::decode(line).with_context(||format!("3020 记录无效，行 {i}"))?;
+            ensure!(owners.insert(record.owner()), "3020 记录身份重复，行 {i}");
+            result.push(Block {
+                marker: rm3020::MARKER, key: String::new(), text: String::new(),
+                picture: None, speaker: "SYSTEM".into(), wolf: None,
+                span: offsets[start]..offsets[i], multi: false, rm: Some(record),
+            });
+            continue;
+        }
         if let Some(header) = line.strip_prefix("#PictureText# ") {
             let (n, id) = header.split_once(' ').context("无效的 PictureText 标题")?;
             ensure!(
@@ -158,6 +174,7 @@ pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
                 wolf: None,
                 span: offsets[start]..offsets[i],
                 multi: true,
+                rm: None,
             });
             continue;
         }
@@ -203,6 +220,8 @@ pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
         } else {
             None
         };
+        ensure!(!rm || marker != rm3020::MARKER,
+            "旧版 3020 脚本不能无损识别换行，请使用完整原工程重新导出翻译文本");
         let multi = matches!(
             marker,
             "Message" | "StringPicture" | "ScrollText" | "MonsterBookDescription" | "WOLFText" | "WOLFLogic"
@@ -240,6 +259,7 @@ pub fn parse(text: &str, wolf_required: bool) -> Result<Vec<Block<'_>>> {
                     wolf: code.clone(),
                     span,
                     multi,
+                    rm: None,
                 });
             }
             i = stop;
@@ -256,15 +276,23 @@ pub(crate) fn catalog_rows(
     name: &str,
     raw: &str,
     wolf: bool,
+    rm: bool,
     layout: &Value,
     owners: &mut HashMap<String, (String, String)>,
 ) -> Result<serde_json::Map<String, Value>> {
     let source = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let blocks = parse(&source, wolf).with_context(|| name.to_string())?;
+    let blocks = parse_mode(&source, wolf, rm).with_context(|| name.to_string())?;
     let contracts=if wolf{crate::wolf::source_metadata(&source)?}else{Default::default()};
     let indexed = blocks.iter().any(|b| b.picture.is_some());
     let mut rows = serde_json::Map::new();
     for (i, b) in blocks.into_iter().enumerate() {
+        if let Some(record) = &b.rm {
+            for (key, mut row) in record.source_rows()? {
+                if indexed { row["source_positions"] = json!([i]); }
+                ensure!(rows.insert(key, row).is_none(), "3020 来源键重复：{name}");
+            }
+            continue;
+        }
         if let Some(id) = b.picture {
             if !crate::legacy_picture::runtime::active_layout(layout) {
                 // Retired picture layout cannot produce current translation
@@ -279,6 +307,8 @@ pub(crate) fn catalog_rows(
                 "图片脚本原文不符完整实际字段：{name}"
             );
         }
+        ensure!(!rows.get(&b.key).is_some_and(|r| r.get("rm3020_receipt").is_some()),
+            "普通文本与 3020 来源键冲突：{name}");
         let row=rows.entry(&b.key).or_insert_with(||json!({"text_to_translate":b.text,"original_marker":b.marker,"speaker_id":b.speaker}));
         if let Some(w)=contracts.get(&b.key){for(k,v)in w.as_object().unwrap(){row[k]=v.clone();}}
         if let Some(id) = b.picture {
@@ -352,6 +382,7 @@ pub fn create(paths: &Paths) -> Result<usize> {
                 &name,
                 &raw,
                 paths.engine == Engine::Wolf || lower.starts_with("wolf/"),
+                paths.engine == Engine::Rm,
                 &layout,
                 &mut owners,
             )?;
@@ -398,8 +429,8 @@ pub fn patch(
     blocks: &[Block<'_>],
     values: &Value,
     pics: &HashMap<String, String>,
-) -> (String, usize) {
-    patch_with_format(text, blocks, values, pics, false)
+) -> Result<(String, usize)> {
+    patch_with_format(text, blocks, values, pics, false, None)
 }
 fn patch_with_format(
     text: &str,
@@ -407,12 +438,34 @@ fn patch_with_format(
     values: &Value,
     pics: &HashMap<String, String>,
     mvmz: bool,
-) -> (String, usize) {
+    rm_catalog: Option<(&Value,&rm3020::applied::State)>,
+) -> Result<(String, usize)> {
+    let mut found = HashSet::new();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     let mut n = 0;
     let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
     for b in blocks {
+        if let Some(record) = &b.rm {
+            if let Some((catalog, applied)) = rm_catalog {
+                if let Some((line, changed)) = record.render(values, catalog, &mut found, applied.previous(record))? {
+                    let original = &text[b.span.clone()];
+                    out.push_str(&text[last..b.span.start]);
+                    out.push_str(&line);
+                    out.push_str(&original[original.trim_end_matches(['\r','\n']).len()..]);
+                    last = b.span.end;
+                    n += changed;
+                }
+            }
+            continue;
+        }
+        if rm_catalog.is_some() {
+            if let Some(row)=values.get(&b.key) {
+                ensure!(row.get("rm3020_receipt").is_none() && row["original_marker"]!=rm3020::MARKER,
+                    "3020 译文错误地指向普通文本");
+                found.insert(b.key.clone());
+            }
+        }
         let value = if let Some(id) = b.picture {
             pics.get(id).map(String::as_str)
         } else {
@@ -461,7 +514,8 @@ fn patch_with_format(
         }
     }
     out.push_str(&text[last..]);
-    (out, n)
+    if rm_catalog.is_some() { rm3020::Record::validate_orphans(values, &found)?; }
+    Ok((out, n))
 }
 pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     fs::create_dir_all(to)?;
@@ -505,6 +559,7 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
     let layout = object(&stage.join("PictureText/layout.json"))?;
     let fresh_picture_layout = crate::legacy_picture::runtime::active_layout(&layout);
     let original_catalog = object(&paths.source)?;
+    let applied_state = if paths.engine==Engine::Rm {Some(rm3020::applied::State::load(paths)?)} else {None};
     let editor = object(&paths.scripts.join("PictureText/editor.json"))?;
     let mut fit: BTreeSet<String> =
         serde_json::from_value(editor["fit_width"].clone()).unwrap_or_default();
@@ -514,7 +569,8 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
         let name = file.strip_prefix(&stage)?.to_string_lossy();
         let name=if paths.engine==Engine::Wolf { std::borrow::Cow::Owned(name.replace('\\',"/")) } else { name };
         let src = read(file)?;
-        for b in parse(&src, false)? {
+        for b in parse_mode(&src, false, paths.engine == Engine::Rm)? {
+            if b.rm.is_some() { continue; }
             let entry = &values[name.as_ref()][&b.key];
             if paths.engine == Engine::Mv && (b.multi || b.marker == "Choice") {
                 ensure!(
@@ -593,11 +649,12 @@ pub fn release(paths: &Paths, selected: &Path) -> Result<usize> {
         let src = read(&file)?;
         let (output, n) = patch_with_format(
             &src,
-            &parse(&src, false)?,
+            &parse_mode(&src, false, paths.engine == Engine::Rm)?,
             &values[name.as_ref()],
             &pics,
             paths.engine == Engine::Mv,
-        );
+            applied_state.as_ref().map(|state| (&original_catalog[name.as_ref()],state)),
+        )?;
         if n > 0 {
             atomic(&file, |w| {
                 w.write_all(output.as_bytes())?;

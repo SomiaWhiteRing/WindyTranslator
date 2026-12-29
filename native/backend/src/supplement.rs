@@ -389,8 +389,10 @@ fn verify_unbound(p: &Paths, source: &Value) -> Result<()> {
             continue;
         }
         let raw = read(&doc)?;
-        for b in scripts::parse(&raw, false)? {
-            if b.picture.is_none() {
+        for b in scripts::parse_mode(&raw, false, true)? {
+            if let Some(record) = b.rm {
+                for (k, _) in record.source_rows()? { expected.insert((name.to_owned(), k)); }
+            } else if b.picture.is_none() {
                 expected.insert((name.to_owned(), b.key));
             }
         }

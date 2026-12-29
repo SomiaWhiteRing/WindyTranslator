@@ -240,6 +240,10 @@ pub(crate) fn wolf_release_quality(
     protocol::quality(source, target, cfg, literals)
 }
 pub fn validate(meta: &Value, original: &str, value: &str) -> Result<()> {
+    if meta["rm3020_receipt"].is_string() {
+        ensure!(!value.is_empty(), "模型返回空译文");
+        return crate::rm3020::Record::validate_prose(value);
+    }
     if meta["original_marker"] == "PictureText" {
         ensure!(!value.contains('\r'), "图片文字包含无效换行");
         return Ok(());
@@ -887,8 +891,10 @@ fn plan(
                     continue;
                 }
             } else {
+                // A 3020 key binds one exact occurrence; built-in terms still
+                // match the decoded prose, never its transport identity.
                 let prefill = db
-                    .get(&key)
+                    .get(if m["rm3020_receipt"].is_string() { text } else { &key })
                     .map(|v| if v.is_empty() { text } else { v.as_str() })
                     .or_else(|| protocol::unchanged(&file, &key, m, worker.cfg));
                 if let Some(v) = prefill {

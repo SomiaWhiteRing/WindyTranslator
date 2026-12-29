@@ -1,4 +1,4 @@
-use crate::{api::validate, project::*};
+use crate::project::*;
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
@@ -7,6 +7,13 @@ use std::{
     io::{BufRead, BufReader},
 };
 use windy_project_index::Pair;
+
+fn validate(meta: &Value, original: &str, value: &str) -> Result<()> {
+    if value.is_empty() && meta["rm3020_receipt"].is_string() {
+        return Ok(()); // Explicit manual clear; an absent translation is not an edit.
+    }
+    crate::api::validate(meta, original, value)
+}
 
 #[derive(Default)]
 pub struct Editor {
@@ -33,11 +40,7 @@ impl Editor {
                 results.insert(f.clone(), document(&p.catalog, true, &f)?);
             }
             let row = &results[&f][&k];
-            let original = if m["original_marker"] == "PictureText" {
-                s(&m["text_to_translate"])
-            } else {
-                key
-            };
+            let original = p.catalog.original(file, key);
             let id = s(&m["picture_id"]);
             let typ = match s(&m["picture_type"]) {
                 "dialogue" => "图片对白框",

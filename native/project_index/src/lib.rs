@@ -59,6 +59,7 @@ struct Row {
     picture: Option<Box<Picture>>,
     wolf: Option<Box<(Value, Option<Value>)>>,
     is_picture: bool,
+    is_rm3020: bool,
     is_wolf_logic: bool,
     success: bool,
     fallback: bool,
@@ -98,6 +99,7 @@ impl Row {
         let marker = meta.original_marker.as_deref();
         let status = meta.status.as_deref();
         let is_picture = marker == Some("PictureText");
+        let is_rm3020 = marker == Some("ManiacsStringVariable");
         let wolf = meta.wolf_codes.filter(|value| match value {
             Value::Object(o) => !o.is_empty(),
             Value::Array(a) => !a.is_empty(),
@@ -108,7 +110,7 @@ impl Row {
         });
         Row {
             text: if source {
-                if is_picture || meta.picture_id.is_some() {
+                if is_picture || is_rm3020 || meta.picture_id.is_some() {
                     meta.text_to_translate
                 } else {
                     None
@@ -124,6 +126,7 @@ impl Row {
             }),
             wolf: wolf.map(|codes| Box::new((codes, meta.wolf_export_schema))),
             is_picture,
+            is_rm3020,
             is_wolf_logic: marker == Some("WOLFLogic"),
             success: status == Some("success"),
             fallback: status == Some("fallback"),
@@ -140,7 +143,7 @@ impl Row {
         }
         result.success
             && result.text.as_ref().is_some_and(|s| {
-                (self.is_picture && result.manual)
+                ((self.is_picture || self.is_rm3020) && result.manual)
                     || s.chars()
                         .any(|c| !c.is_whitespace() && !('\x1c'..='\x1f').contains(&c))
             })
@@ -217,6 +220,12 @@ impl Catalog {
             .get(name)
             .and_then(|d| d.rows.get(key))
             .is_some_and(|r| r.completed(self.result(name, key)))
+    }
+
+    /// User-visible prose; transport/occurrence identifiers stay private to the catalog.
+    pub fn original<'a>(&'a self, name: &str, key: &'a str) -> &'a str {
+        self.source.get(name).and_then(|doc| doc.rows.get(key))
+            .and_then(|row| row.text.as_deref()).unwrap_or(key)
     }
 
     fn result(&self, name: &str, key: &str) -> &Row {
@@ -410,11 +419,7 @@ impl Catalog {
                     section.new.push((fi, ri));
                 }
                 section.entries.push((fi, ri));
-                let original = if row.is_picture {
-                    row.text.as_deref().unwrap_or(key)
-                } else {
-                    key
-                };
+                let original = row.text.as_deref().unwrap_or(key);
                 for field in [
                     name.as_str(),
                     original,

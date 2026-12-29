@@ -253,7 +253,7 @@ impl Harness {
         for (f, rows) in scan_origin(&self.p).unwrap() {
             let raw = read(&self.p.game.join("StringScripts_Origin").join(&f)).unwrap();
             let catalog =
-                scripts::catalog_rows(&f, &raw, true, &Value::Null, &mut HashMap::new()).unwrap();
+                scripts::catalog_rows(&f, &raw, true, false, &Value::Null, &mut HashMap::new()).unwrap();
             for (m, k) in rows {
                 if m["marker"] == "WOLFLogic" {
                     continue;

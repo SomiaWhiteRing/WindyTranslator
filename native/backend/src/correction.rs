@@ -346,6 +346,7 @@ pub fn publish(
             &file,
             raw.trim_start_matches('\u{feff}'),
             false,
+            true,
             picture_layout,
             &mut owners,
         )?;

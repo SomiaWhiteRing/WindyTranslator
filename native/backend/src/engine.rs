@@ -311,6 +311,12 @@ fn rewrite(modules: &Path, dir: &Path, args: &[&str], answer: bool) -> Result<()
         answer,
     )
 }
+fn check_rm3020_capability(exe: &Path) -> Result<()> {
+    let check = command(exe).arg("-rm3020-format").stdin(Stdio::null()).output()?;
+    ensure!(check.status.success() && String::from_utf8_lossy(&check.stdout).lines().any(|l| l.trim() == "RM3020V2"),
+        "当前 RPGRewriter 不支持无损 3020 文本，未导入。请使用配套版本");
+    Ok(())
+}
 pub(crate) fn run_rewriter(exe: &Path, dir: &Path, args: &[&str], answer: bool) -> Result<()> {
     let mut cmd = command(exe);
     // RPGRewriter rejects Win32 verbatim paths but still exits with code zero.
@@ -467,6 +473,16 @@ fn export(p: &Paths, modules: &Path, cfg: &Value, code: &str, out: &Events) -> R
         crate::legacy_picture::runtime::lcf_identity(p)? == lcf_snapshot,
         "实际帧/源工程在导出时变化，请重试"
     );
+    let mut has_3020 = false;
+    for file in scripts::files(&scripts)? {
+        let raw = read(&file)?;
+        if raw.contains("@RM3020") || raw.contains("#ManiacsStringVariable#") {
+            for block in scripts::parse_mode(&raw, false, true)? {
+                if let Some(record) = block.rm { record.source_rows()?; has_3020 = true; }
+            }
+        }
+    }
+    if has_3020 { check_rm3020_capability(&modules.join("RPGRewriter/RPGRewriter.exe"))?; }
     supplement::subtract_existing(&mut inventory, &scripts)?;
     publish(p, &scripts)?;
     inventory["origin"] = supplement::identity(p)?;
@@ -744,14 +760,29 @@ fn import(
     let mut changes = BTreeMap::new();
     // Kai and the staged writer must see the same actual text. The structural
     // prefix/suffix, event headers, resource names and comments are not text.
+    let mut applied = None;
     let mut chars = std::collections::BTreeSet::from([' ', '\\']);
     for f in scripts::files(&scripts)? {
         let raw = read(&f)?;
         let mut staged = String::with_capacity(raw.len());
         let mut last = 0;
-        for block in scripts::parse(&raw, false)? {
+        for block in scripts::parse_mode(&raw, false, true)? {
             staged.push_str(&raw[last..block.span.start]);
-            if block.picture.is_none() {
+            if let Some(rec) = block.rm {
+                if applied.is_none() {
+                    let state=crate::rm3020::applied::State::load(p)?;
+                    state.restore(&scripts)?;
+                    applied=Some(state);
+                }
+                applied.as_mut().unwrap().observe(&rec);
+                let original = &raw[block.span.clone()];
+                if let Some(line) = rec.stage(target != "65001", &mut chars) {
+                    staged.push_str(&line);
+                    staged.push_str(&original[original.trim_end_matches(['\r','\n']).len()..]);
+                } else {
+                    staged.push_str(original);
+                }
+            } else if block.picture.is_none() {
                 for c in raw[block.span.clone()].chars() {
                     let c = if target == "65001" { c } else { compatible(c) };
                     staged.push(c);
@@ -767,6 +798,7 @@ fn import(
             fs::write(f, staged)?;
         }
     }
+    if applied.is_some() { check_rm3020_capability(&modules.join("RPGRewriter/RPGRewriter.exe"))?; }
     if p.scripts.join("PictureText/layout.json").exists() {
         let mut project = Project::open(p)?;
         if project.album.stale {
@@ -874,6 +906,7 @@ fn import(
         ],
         false,
     )?;
+    if let Some(state) = applied { state.capture(p,&scripts,&mut changes)?; }
     for path in paths {
         let bytes = fs::read(dir.join(path.file_name().unwrap()))?;
         ensure!(!bytes.is_empty(), "游戏数据为空，已停止写回");
